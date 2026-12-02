@@ -175,14 +175,21 @@ class Edge:
     dst: str
     kind: str = KIND_DEPENDENCY
     violating: bool = False
+    type_only: bool = False
+    lazy: bool = False
 
     def as_json(self) -> dict:
-        return {
+        payload = {
             "from": self.src,
             "to": self.dst,
             "kind": self.kind,
             "violating": self.violating,
         }
+        if self.type_only:
+            payload["type_only"] = True
+        if self.lazy:
+            payload["lazy"] = True
+        return payload
 
     @classmethod
     def from_json(cls, data: dict) -> Edge:
@@ -191,6 +198,8 @@ class Edge:
             dst=data["to"],
             kind=data.get("kind", KIND_DEPENDENCY),
             violating=bool(data.get("violating", False)),
+            type_only=bool(data.get("type_only", False)),
+            lazy=bool(data.get("lazy", False)),
         )
 
 
@@ -210,12 +219,13 @@ class Model:
     packages: list[Package] = field(default_factory=list)
     foreign_classes: list[Node] = field(default_factory=list)
     mutation_present: bool = False
+    arch_metrics: dict = field(default_factory=dict)
 
     def index(self) -> dict[str, Node]:
         return {node.id: node for node in self.nodes}
 
     def as_json(self) -> dict:
-        return {
+        payload = {
             "title": self.title,
             "prefix": self.prefix,
             "nodes": [node.as_json() for node in self.nodes],
@@ -229,6 +239,9 @@ class Model:
             "foreign_classes": [node.as_json() for node in self.foreign_classes],
             "mutation_present": self.mutation_present,
         }
+        if self.arch_metrics:
+            payload["arch_metrics"] = self.arch_metrics
+        return payload
 
     def to_path(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -249,11 +262,14 @@ class Model:
             levels=[list(level) for level in data.get("levels", [])],
             unassigned=list(data.get("unassigned", [])),
             mode=data.get("mode", "hierarchy"),
-            packages=[Package.from_json(package) for package in data.get("packages", [])],
+            packages=[
+                Package.from_json(package) for package in data.get("packages", [])
+            ],
             foreign_classes=[
                 Node.from_json(node) for node in data.get("foreign_classes", [])
             ],
             mutation_present=bool(data.get("mutation_present", False)),
+            arch_metrics=dict(data.get("arch_metrics") or {}),
         )
 
     @classmethod
@@ -339,7 +355,9 @@ def crap_risk(summary: Summary | None) -> float | None:
     return summary.mu + summary.sigma
 
 
-def _along(x: float, x0: float, x1: float, x2: float, y0: float, y1: float, y2: float) -> float:
+def _along(
+    x: float, x0: float, x1: float, x2: float, y0: float, y1: float, y2: float
+) -> float:
     if x <= x0:
         return y0
     if x <= x1:
@@ -372,7 +390,10 @@ class Document:
     diagrams: list[Model] = field(default_factory=list)
 
     def as_json(self) -> dict:
-        return {"title": self.title, "diagrams": [item.as_json() for item in self.diagrams]}
+        return {
+            "title": self.title,
+            "diagrams": [item.as_json() for item in self.diagrams],
+        }
 
     @classmethod
     def from_json(cls, data: dict) -> Document:
@@ -403,8 +424,15 @@ def mutation_grade(score: float | None) -> float:
     """Mutation ratio on 1..10. Missing counts as red (1)."""
     if score is None:
         return GRADE_WORST
-    return _along(score, MUTATION_RED, MUTATION_YELLOW, MUTATION_GREEN,
-                  GRADE_WORST, GRADE_MID, GRADE_BEST)
+    return _along(
+        score,
+        MUTATION_RED,
+        MUTATION_YELLOW,
+        MUTATION_GREEN,
+        GRADE_WORST,
+        GRADE_MID,
+        GRADE_BEST,
+    )
 
 
 def combined_grade(crap: float, mutation: float) -> float:

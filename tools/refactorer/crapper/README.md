@@ -1,39 +1,29 @@
-# crapper (vendored)
+# crapper (pure-Python stdlib shim)
 
-CRAP scores for Clojure, Java, Go, TypeScript, Rust, and Python. The pack runs
-the Python path: it turns each Python function into a complexity and a coverage
-score, `CRAP = CC^2 * (1 - coverage)^3 + CC`.
+CRAP scores for Python functions and methods:
+`CRAP = CC^2 * (1 - coverage)^3 + CC`.
 
-## Provenance
+## Implementation
 
-Vendored unmodified from [`unclebob/crapper`](https://github.com/unclebob/crapper)
-at version 0.1.0 (commit `master`), licence 0BSD. The `LICENSE` file beside this
-note is upstream's. Every `*.py` file is byte-identical to upstream `src/crapper`.
-The pack does not pip-install the tool and does not point at an upstream
-checkout.
-
-Upstream runtime dependencies: `tree-sitter` and `tree-sitter-language-pack`;
-`requires-python >= 3.11`.
+As of SwarmForge Lite v2, `python3 -m crapper` delegates directly to
+[`tools/metrics/crap.py`](../../metrics/crap.py), which uses Python 3.11+
+stdlib `ast` only — zero `tree-sitter` or `tree-sitter-language-pack`
+dependencies are required.
 
 ## Run
 
-The package is importable when `<pack>/tools/refactorer` is on `PYTHONPATH`, so
-the entry point is `python3 -m crapper`:
+When `<pack>/tools/refactorer` is on `PYTHONPATH`, the entry point is
+`python3 -m crapper` (or `<pack>/tools` on `PYTHONPATH` for `python3 -m metrics.crap`):
 
 ```bash
 PYTHONPATH=<pack>/tools/refactorer python3 -m crapper --root <root> \
-  --source-root <source> --threshold 10
+  --source-root <source> --use-existing-coverage --threshold 10
 ```
 
-`--root` is the project root: crapper writes the `.metrics/crap.edn` snapshot
-there and reads coverage reports from `target/coverage/**` and `coverage/**`
-under it. `--threshold 10` is the pack's CRAP ceiling; the tool exits 2 when the
-worst score is above it. A function the coverage report does not mention scores
-0%.
+`--root` is the project/artifacts root where `.metrics/crap.edn` is written and
+where existing LCOV reports are read from (`lcov.info`, `target/coverage/**/lcov.info`,
+`coverage/**/lcov.info`).
 
-Run it exactly as `tools/README.md` documents. This pack has no wrapper layer.
-
-## Scope
-
-Only the Python path is used. The Clojure, Java, Go, TypeScript, and Rust paths
-are vendored but not exercised by the pack.
+Additional v2 options: `--baseline <path>`, `--write-baseline <path>`,
+`--strict-changed`, `--changed` (anchored at `--source-root`), `--no-coverage`,
+and `--coverage-command <cmd>`.

@@ -16,13 +16,20 @@ PACK = Path(__file__).resolve().parents[2]
 TOOLS = sorted(
     [
         *(PACK / "tools").glob("*.py"),
+        *(PACK / "tools" / "aps").glob("*.py"),
+        *(PACK / "tools" / "arch").glob("*.py"),
         *(PACK / "tools" / "design").glob("*.py"),
+        *(PACK / "tools" / "metrics").glob("*.py"),
         *(PACK / "tools" / "umlview").glob("*.py"),
         PACK / "tools" / "shared" / "packconfig.py",
         PACK / "tools" / "shared" / "packschema.py",
     ]
 )
-LOCAL = {path.stem for path in TOOLS} | {"paths", "class_model", "overlay", "runtime_view"}
+LOCAL = (
+    {path.stem for path in TOOLS}
+    | {sub.name for sub in (PACK / "tools").iterdir() if sub.is_dir()}
+    | {"tools", "paths", "class_model", "overlay", "runtime_view"}
+)
 
 
 def _imports(path: Path) -> set[str]:

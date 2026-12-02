@@ -8,7 +8,7 @@ from pathlib import Path
 PACK = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACK / "tools" / "shared"))
 
-import packschema  # noqa: E402
+import packschema
 
 
 def _valid() -> dict:
@@ -54,3 +54,41 @@ def test_an_unknown_key_warns_but_does_not_fail():
 
     assert errors == []
     assert any("typo_key" in warning for warning in warnings)
+
+
+def test_toolchains_concurrency_and_example_config_are_valid():
+    import json
+
+    schema = packschema.load(PACK)
+    example = json.loads(
+        (PACK / "config" / "pack.example.json").read_text(encoding="utf-8")
+    )
+    errors, warnings = packschema.validate(example, schema)
+
+    assert errors == []
+    assert warnings == []
+
+    cfg = _valid()
+    cfg["toolchains"] = {
+        "py312": {"python": "python3", "extra_path": ["/usr/local/bin"]}
+    }
+    cfg["concurrency"] = {"max_agents": 4, "pytest_workers_per_agent": 2}
+    cfg["projects"]["demo"].update(
+        {
+            "toolchain": "py312",
+            "baseline_file": "baseline.json",
+            "crap_args": ["--no-coverage"],
+            "dry_args": ["--changed"],
+        }
+    )
+    errors, warnings = packschema.validate(cfg, schema)
+    assert errors == []
+    assert warnings == []
+
+
+def test_concurrency_minimum_is_enforced():
+    cfg = _valid()
+    cfg["concurrency"] = {"max_agents": 0}
+    errors, _ = packschema.validate(cfg, packschema.load(PACK))
+
+    assert any("max_agents" in err for err in errors)

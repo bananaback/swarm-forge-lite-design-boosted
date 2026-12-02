@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.3.0 — 2026-12-02
+
+### Added
+- `tools/sf.py`: unified `sf` CLI dispatching `doctor`, `gate`, `spec check`,
+  `arch`, `uml`, `board`, `wb`, `brief`, `clean`, `update`, and `selftest`.
+- `tools/aps/`: pure Python 3.11+ stdlib Gherkin parser and IR DRY checker
+  (zero Babashka required), wired through `tools/shared/gherkin-parser` and
+  `sf spec check`.
+- `tools/metrics/`: pure Python 3.11+ stdlib AST `crap.py` (body-only,
+  `DA`+`BRDA` branch coverage, `--baseline` ratchet), `dry.py` (Python operator
+  preservation, docstring stripping, `--baseline` ratchet), and `baseline.py`
+  (zero `tree_sitter_language_pack` required).
+- `tools/arch/`: unified AST architecture scanner and Uncle Bob validator
+  enforcing the Dependency Rule across all edge kinds, Tarjan SCC cycle
+  detection (**ADP**), **SDP** (`Ca`, `Ce`, `I`), **SAP** (`Na`, `Nc`, `A`,
+  `D`), `strict_unranked`, and `forbid_foreign_in`.
+- `tools/umlview/`: upgraded zero-build interactive HTML viewer with
+  layer-banded Sugiyama layout, Main Sequence (`A` vs `I`) plot, violation/cycle
+  drawers, and cursor zoom.
+- `tools/board.py`, `tools/workbench.py`, `tools/brief.py`: plain-folder Swarm
+  Board (`local/boards/<goal-id>/`), worktree-free per-task `$SWARM_WB`
+  workbenches (`tmp/wb/<task-id>/`), and compact role briefs.
+- `protocol/planner-lead.md` and `protocol/consultant.md`: 5-role pipeline with
+  optional manual Frontier Consultant handoff and preserved orchestrator
+  warm-up trigger.
+- Config layering (`.swarmforge.json` beneath `config/pack.local.json`),
+  `toolchains`, `concurrency`, `thresholds`, `SWARM_WB` isolation, `--branch`
+  coverage, and `gate.py` JSON receipts.
+
+### Changed
+- Consolidated 7 roles (`orchestrator`, `designer`, `specifier`, `coder`,
+  `test-reviewer`, `refactorer`, `architect`) into 5 active roles
+  (`planner-lead`, `coder`, `test-reviewer`, `refactorer`, `architect`) plus
+  optional `consultant`.
+- Eliminated the spec-vs-note chasm: structural `NN-*.md` specs stay strictly
+  structural (6 sections); behavioral intent lives on the Swarm Board and in
+  `*.feature`.
+- Fixed `tools/update.py` merge-before-migrate ordering, added tag awareness,
+  `BREAKING CHANGE` guard, and `rollback`.
+- Updated `.github/workflows/harness.yml` to run `python3 tools/selftest.py
+  --coverage` with zero third-party parser dependencies.
+- Tightened `tests/contract/test_instruction_hygiene.py` to cover
+  `tools/README.md` and `tools/design/README.md` and guard against host leaks,
+  `rm -f`, git worktree advocacy, and primary `config/pack.json` edits.
+
+### Removed
+- Runtime requirements on Babashka (`bb`) and `tree_sitter_language_pack`, plus
+  non-Python analyzer dead weight.
+
+### Deprecated
+- `protocol/orchestrator.md`, `protocol/designer.md`, and
+  `protocol/specifier.md` replaced by redirect notices pointing to
+  `protocol/planner-lead.md` for one release.
+
 ## 0.2.0 — 2026-11-01
 
 ### Added

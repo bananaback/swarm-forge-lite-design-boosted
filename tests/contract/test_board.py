@@ -1,0 +1,766 @@
+"""Contract tests for ``tools/board.py``."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+PACK = Path(__file__).resolve().parents[2]
+
+
+def _board_module():
+    spec = importlib.util.spec_from_file_location("board", PACK / "tools" / "board.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_pack(tmp_path: Path, *, git_proj: bool = False) -> tuple[Path, Path]:
+    pack = tmp_path / "pack"
+    proj = tmp_path / "proj"
+    (proj / "app").mkdir(parents=True, exist_ok=True)
+    (proj / "tests" / "unit").mkdir(parents=True, exist_ok=True)
+    (proj / "app" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (proj / "app" / "b.py").write_text("y = 2\n", encoding="utf-8")
+    (proj / "tests" / "unit" / "test_a.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    if git_proj:
+        subprocess.run(["git", "init"], cwd=proj, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=proj,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Test"],
+            cwd=proj,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "add", "."], cwd=proj, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "init"],
+            cwd=proj,
+            check=True,
+            capture_output=True,
+        )
+
+    cfg_path = pack / "config" / "pack.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "selector_env": "PACK_PROJECT",
+                "default_project": "demo",
+                "projects": {
+                    "demo": {
+                        "project_root": str(proj),
+                        "source_roots": ["app"],
+                        "unit_paths": "tests/unit",
+                        "artifacts_root": "<PACK>/tmp/demo",
+                    }
+                },
+                "concurrency": {"max_agents": 3, "pytest_workers_per_agent": 2},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return pack, proj
+
+
+def test_help_exits_zero(run_tool):
+    result = run_tool("tools/board.py", "--help")
+    assert result.returncode == 0, result.stderr
+    for cmd in ("init", "add-task", "validate", "next", "claim", "verify", "status"):
+        assert cmd in result.stdout
+
+
+def test_init_add_task_validate_cycle_and_path_checks(tmp_path, monkeypatch, capsys):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["init", "g1", "--project", "demo", "--mode", "deepseek"]) == 0
+    capsys.readouterr()
+    bdir = pack / "local" / "boards" / "g1"
+    assert (bdir / "board.json").is_file()
+    assert (bdir / "PLAN.md").is_file()
+
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g1",
+                "T01",
+                "--title",
+                "Task one",
+                "--project",
+                "demo",
+                "--depends-on",
+                "T02",
+                "--write-scope",
+                "app/a.py",
+            ]
+        )
+        == 0
+    )
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g1",
+                "T02",
+                "--title",
+                "Task two",
+                "--project",
+                "demo",
+                "--depends-on",
+                "T01",
+                "--write-scope",
+                "app/b.py",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert board.main(["validate", "g1", "--json"]) == 1
+    cycle_report = json.loads(capsys.readouterr().out)
+    assert any("DAG cycle detected" in err for err in cycle_report["errors"])
+
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g1",
+                "T03",
+                "--title",
+                "Bad path",
+                "--project",
+                "demo",
+                "--write-scope",
+                "../escape.py",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    t03_path = bdir / "tasks" / "T03.json"
+    t03_path.write_text(
+        json.dumps(
+            {
+                "id": "T03",
+                "title": "Hand edited escape",
+                "project": "demo",
+                "depends_on": [],
+                "write_scope": ["app/../../secret.py"],
+                "test_scope": [],
+                "scenarios": [],
+                "toolchain": "python",
+                "gates": [],
+                "status": "queued",
+                "owner": "",
+                "rejects": 0,
+                "max_rejects": 2,
+                "notes": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert board.main(["validate", "g1", "--json"]) == 1
+    path_report = json.loads(capsys.readouterr().out)
+    assert any("escape" in err for err in path_report["errors"])
+
+
+def test_disjoint_write_scope_scheduling_and_claim_overlap_refusal(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["init", "g2", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g2",
+                "T01",
+                "--title",
+                "Edit a",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+                "--test-scope",
+                "tests/unit/test_a.py",
+            ]
+        )
+        == 0
+    )
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g2",
+                "T02",
+                "--title",
+                "Edit b",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/b.py",
+                "--test-scope",
+                "tests/unit/test_b.py",
+            ]
+        )
+        == 0
+    )
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g2",
+                "T03",
+                "--title",
+                "Overlaps T01 via dir",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+            ]
+        )
+        == 0
+    )
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g2",
+                "T04",
+                "--title",
+                "Depends on T01",
+                "--project",
+                "demo",
+                "--depends-on",
+                "T01",
+                "--write-scope",
+                "app/c.py",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert board.main(["approve", "g2"]) == 0
+    capsys.readouterr()
+
+    assert board.main(["next", "g2", "--json"]) == 0
+    wave1 = json.loads(capsys.readouterr().out)
+    assert wave1["ready_ids"] == ["T01", "T02"]
+    assert [h["id"] for h in wave1["held_back"]] == ["T03"]
+
+    assert board.main(["claim", "g2", "T01", "--owner", "coder-1", "--wb"]) == 0
+    capsys.readouterr()
+    assert (pack / "tmp" / "wb" / "g2-T01").is_dir()
+
+    assert board.main(["claim", "g2", "T03", "--owner", "coder-2"]) == 1
+    assert "overlap" in capsys.readouterr().err
+
+    assert board.main(["next", "g2", "--json"]) == 0
+    wave_mid = json.loads(capsys.readouterr().out)
+    assert wave_mid["ready_ids"] == ["T02"]
+    assert [h["id"] for h in wave_mid["held_back"]] == ["T03"]
+
+    assert board.main(["complete", "g2", "T01"]) == 0
+    capsys.readouterr()
+
+    assert board.main(["next", "g2", "--json"]) == 0
+    wave2 = json.loads(capsys.readouterr().out)
+    assert wave2["ready_ids"] == ["T02", "T03", "T04"]
+
+
+def test_atomic_concurrent_claim_allows_only_one_overlapping_owner(
+    tmp_path, monkeypatch
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    board.init_board(pack, "g-race", project="demo")
+    board.add_task(
+        pack, "g-race", "T01", title="One", project="demo", write_scope=["app/shared"]
+    )
+    board.add_task(
+        pack,
+        "g-race",
+        "T02",
+        title="Two",
+        project="demo",
+        write_scope=["app/shared/sub.py"],
+    )
+
+    def try_claim(tid: str) -> bool:
+        try:
+            board.claim_task(pack, "g-race", tid, owner=f"agent-{tid}")
+            return True
+        except board.BoardError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(try_claim, ("T01", "T02")))
+
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 1
+
+
+def test_verify_catches_out_of_scope_failing_receipts_and_rejects(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_pack(tmp_path, git_proj=True)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["init", "g3", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g3",
+                "T01",
+                "--title",
+                "Verified task",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+                "--test-scope",
+                "tests/unit/test_a.py",
+                "--gates",
+                "lint",
+                "unit",
+            ]
+        )
+        == 0
+    )
+    assert board.main(["claim", "g3", "T01", "--owner", "coder", "--wb"]) == 0
+    capsys.readouterr()
+
+    receipts_dir = pack / "tmp" / "wb" / "g3-T01" / "artifacts" / "receipts"
+    (receipts_dir / "lint.json").write_text('{"exit_code": 0}\n', encoding="utf-8")
+    (receipts_dir / "unit.json").write_text('{"exit_code": 1}\n', encoding="utf-8")
+
+    assert (
+        board.main(
+            [
+                "verify",
+                "g3",
+                "T01",
+                "--changed-file",
+                "app/a.py",
+                "app/b.py",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    fail_res = json.loads(capsys.readouterr().out)
+    assert fail_res["out_of_scope"] == ["app/b.py"]
+    assert fail_res["checked_gates"]["unit"] == 1
+
+    (receipts_dir / "unit.json").write_text('{"exit_code": 0}\n', encoding="utf-8")
+    assert (
+        board.main(
+            [
+                "receipt",
+                "g3",
+                "T01",
+                "test-reviewer",
+                "--verdict",
+                "reject",
+                "--notes",
+                "weak oracle",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        board.main(["verify", "g3", "T01", "--changed-file", "app/a.py", "--json"]) == 1
+    )
+    rej_res = json.loads(capsys.readouterr().out)
+    assert rej_res["reviewer_verdict"] == "reject"
+
+    assert (
+        board.main(["receipt", "g3", "T01", "test-reviewer", "--verdict", "accept"])
+        == 0
+    )
+    capsys.readouterr()
+
+    (proj / "app" / "a.py").write_text("x = 2\n", encoding="utf-8")
+    assert board.main(["verify", "g3", "T01", "--require-reviewer", "--json"]) == 0
+    ok_res = json.loads(capsys.readouterr().out)
+    assert ok_res["ok"] is True
+    assert ok_res["changed_files"] == ["app/a.py"]
+
+    (proj / "app" / "b.py").write_text("y = 99\n", encoding="utf-8")
+    assert board.main(["verify", "g3", "T01", "--json"]) == 1
+    git_oob = json.loads(capsys.readouterr().out)
+    assert git_oob["out_of_scope"] == ["app/b.py"]
+
+
+def test_block_status_and_max_rejects_auto_block(tmp_path, monkeypatch, capsys):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["init", "g4", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g4",
+                "T01",
+                "--title",
+                "Flaky",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+                "--max-rejects",
+                "2",
+            ]
+        )
+        == 0
+    )
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g4",
+                "T02",
+                "--title",
+                "Blocked manually",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/b.py",
+            ]
+        )
+        == 0
+    )
+    assert board.main(["block", "g4", "T02", "--reason", "waiting on hardware"]) == 0
+    assert (
+        board.main(["receipt", "g4", "T01", "test-reviewer", "--verdict", "reject"])
+        == 0
+    )
+    assert (
+        board.main(["receipt", "g4", "T01", "test-reviewer", "--verdict", "reject"])
+        == 0
+    )
+    capsys.readouterr()
+
+    assert board.main(["status", "g4"]) == 0
+    md = capsys.readouterr().out
+    assert "blocked=2" in md
+    assert "T01" in md
+    assert "T02" in md
+
+
+def test_board_cli_text_json_and_error_paths(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    pack, _proj = _make_pack(tmp_path, git_proj=True)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    # status with no boards yet
+    assert board.main(["status"]) == 0
+    assert "No boards." in capsys.readouterr().out
+    assert board.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    # Invalid IDs and path normalization guards
+    with pytest.raises(board.BoardError):
+        board.normalize_scope_path(123)  # type: ignore[arg-type]
+    for bad_scope in ("", "a\\b", "/abs/path"):
+        with pytest.raises(board.BoardError):
+            board.normalize_scope_path(bad_scope)
+    assert board.normalize_scope_path(".") == "."
+    assert board.paths_overlap(".", "app/a.py") is True
+    assert board.path_within_scope("app/a.py", ["."]) is True
+    assert board.path_within_scope("app/a.py", []) is False
+
+    # init --json, duplicate init error, empty board status
+    assert board.main(["init", "g5", "--project", "demo", "--json"]) == 0
+    init_data = json.loads(capsys.readouterr().out)
+    assert init_data["goal_id"] == "g5"
+    assert board.main(["init", "g5", "--project", "demo"]) == 1
+    assert "already exists" in capsys.readouterr().err
+
+    assert board.main(["status", "g5"]) == 0
+    assert "_No tasks yet._" in capsys.readouterr().out
+    assert board.main(["status"]) == 0
+    assert "| g5 |" in capsys.readouterr().out
+
+    # add-task error cases & --json
+    assert (
+        board.main(["add-task", "g5", "T01", "--title", "", "--project", "demo"]) == 1
+    )
+    capsys.readouterr()
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g5",
+                "T01",
+                "--title",
+                "Self dep",
+                "--project",
+                "demo",
+                "--depends-on",
+                "T01",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g5",
+                "T01",
+                "--title",
+                "Bad rejects",
+                "--project",
+                "demo",
+                "--max-rejects",
+                "0",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g5",
+                "T01",
+                "--title",
+                "First",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["id"] == "T01"
+    assert (
+        board.main(["add-task", "g5", "T01", "--title", "Dup", "--project", "demo"])
+        == 1
+    )
+    capsys.readouterr()
+
+    # Non-json validate, approve, next, claim, verify, block, complete, receipt
+    assert board.main(["validate", "g5"]) == 0
+    assert "valid (1 task(s))" in capsys.readouterr().out
+    assert board.main(["approve", "g5", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "approved"
+    assert board.main(["next", "g5"]) == 0
+    assert "| T01 |" in capsys.readouterr().out
+
+    assert board.main(["claim", "g5", "T01", "--owner", "dev", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "in_progress"
+    assert board.main(["claim", "g5", "T01", "--owner", "dev2"]) == 1
+    assert "expected 'queued'" in capsys.readouterr().err
+    assert board.main(["claim", "g5", "NOPE"]) == 1
+    capsys.readouterr()
+
+    # next with no ready tasks (T01 is in_progress)
+    assert board.main(["next", "g5"]) == 0
+    assert "No ready non-overlapping tasks." in capsys.readouterr().out
+
+    # verify non-json ok with SWARM_ARTIFACTS_DIR fallback & all-receipts scan
+    art_dir = tmp_path / "ext_art"
+    (art_dir / "receipts").mkdir(parents=True)
+    (art_dir / "receipts" / "unit.json").write_text(
+        '{"exit_code": 0}\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("SWARM_ARTIFACTS_DIR", str(art_dir))
+    monkeypatch.delenv("SWARM_WB", raising=False)
+    assert board.main(["verify", "g5", "T01", "--changed-file", "app/a.py"]) == 0
+    assert "verified g5/T01" in capsys.readouterr().out
+
+    # Invalid receipt JSON & --require-reviewer missing
+    (art_dir / "receipts" / "broken.json").write_text("{bad", encoding="utf-8")
+    assert (
+        board.main(
+            [
+                "verify",
+                "g5",
+                "T01",
+                "--changed-file",
+                "../bad.py",
+                "--require-reviewer",
+            ]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert "verify:" in err
+
+    # block error & --json, complete --json, receipt --json
+    assert board.main(["block", "g5", "T01", "--reason", "  "]) == 1
+    capsys.readouterr()
+    assert board.main(["block", "g5", "T01", "--reason", "blocked", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+    assert board.main(["complete", "g5", "T01", "--notes", "finished", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "done"
+    assert board.main(["status", "g5", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["board"]["status"] == "done"
+    assert (
+        board.main(["receipt", "g5", "T01", "coder", "--verdict", "accept", "--json"])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["verdict"] == "accept"
+    with pytest.raises(board.BoardError):
+        board.record_receipt(pack, "g5", "T01", "coder", verdict="maybe")
+
+
+def test_board_validation_catches_corrupt_files_and_bad_schemas(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    board.init_board(pack, "g6", project="demo")
+    bdir = pack / "local" / "boards" / "g6"
+    (bdir / "PLAN.md").unlink()
+    (bdir / "board.json").write_text(
+        json.dumps(
+            {"goal_id": "wrong", "mode": "bad", "status": "bad", "project": 123}
+        ),
+        encoding="utf-8",
+    )
+    (bdir / "tasks" / "T01.json").write_text("{corrupt", encoding="utf-8")
+    (bdir / "tasks" / "T02.json").write_text(
+        json.dumps(
+            {
+                "id": "WRONG",
+                "status": "invalid",
+                "depends_on": ["T02", "MISSING"],
+                "write_scope": "not-a-list",
+                "test_scope": [],
+                "scenarios": [],
+                "gates": [],
+                "rejects": True,
+                "max_rejects": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert board.main(["validate", "g6"]) == 1
+    err = capsys.readouterr().err
+    assert "missing PLAN.md" in err
+    assert "cannot read" in err
+    assert board.main(["approve", "g6"]) == 1
+    assert "cannot approve invalid board" in capsys.readouterr().err
+
+
+def test_board_clean_single_all_dry_run_and_active_guard(tmp_path, monkeypatch, capsys):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["clean"]) == 1
+    assert "provide <goal-id> or --all" in capsys.readouterr().err
+    assert board.main(["clean", "missing-goal"]) == 1
+    assert "board not found" in capsys.readouterr().err
+
+    assert board.main(["init", "g-done", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g-done",
+                "T01",
+                "--title",
+                "Finished task",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+            ]
+        )
+        == 0
+    )
+    assert board.main(["claim", "g-done", "T01", "--owner", "coder", "--wb"]) == 0
+    assert board.main(["complete", "g-done", "T01"]) == 0
+
+    assert board.main(["init", "g-active", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g-active",
+                "T01",
+                "--title",
+                "Working task",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/b.py",
+            ]
+        )
+        == 0
+    )
+    assert board.main(["claim", "g-active", "T01", "--owner", "coder", "--wb"]) == 0
+    capsys.readouterr()
+
+    # Refuses removing an in_progress board without --force
+    assert board.main(["clean", "g-active"]) == 1
+    assert "in_progress task" in capsys.readouterr().err
+
+    # --dry-run previews removal without deleting files
+    assert board.main(["clean", "g-done", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert "would remove board(s): g-done" in dry_out
+    assert "would remove workbench(es): g-done-T01" in dry_out
+    assert (pack / "local" / "boards" / "g-done").is_dir()
+    assert (pack / "tmp" / "wb" / "g-done-T01").is_dir()
+
+    # clean --all removes inactive board + workbench and skips in_progress board
+    assert board.main(["clean", "--all", "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["removed"] == ["g-done"]
+    assert summary["removed_workbenches"] == ["g-done-T01"]
+    assert summary["skipped"] == ["g-active"]
+    assert not (pack / "local" / "boards" / "g-done").exists()
+    assert not (pack / "tmp" / "wb" / "g-done-T01").exists()
+    assert (pack / "local" / "boards" / "g-active").is_dir()
+    assert (pack / "tmp" / "wb" / "g-active-T01").is_dir()
+
+    # --force removes active board + its workbench cleanly
+    assert board.main(["clean", "g-active", "--force"]) == 0
+    out = capsys.readouterr().out
+    assert "removed board(s): g-active" in out
+    assert "removed workbench(es): g-active-T01" in out
+    assert not (pack / "local" / "boards" / "g-active").exists()
+    assert not (pack / "tmp" / "wb" / "g-active-T01").exists()
+
+    # clean --all when no boards exist prints nothing to remove
+    assert board.main(["clean", "--all"]) == 0
+    assert "clean: nothing to remove" in capsys.readouterr().out

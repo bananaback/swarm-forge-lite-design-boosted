@@ -29,7 +29,9 @@ def derive_prefix(names: list[str]) -> str:
     depth_limit = max(len(parts) for parts in split)
     best = ""
     for depth in range(1, depth_limit):
-        prefixes = Counter(".".join(parts[:depth]) for parts in split if len(parts) >= depth)
+        prefixes = Counter(
+            ".".join(parts[:depth]) for parts in split if len(parts) >= depth
+        )
         prefix, covered = prefixes.most_common(1)[0]
         if covered < total * 0.9:
             break
@@ -64,7 +66,7 @@ def _condense(segments: list[str], edges: list[Edge]) -> dict[str, int]:
         counter[0] += 1
         stack.append(vertex)
         on_stack.add(vertex)
-        for neighbour in graph.get(vertex, ()):  # noqa: B007
+        for neighbour in graph.get(vertex, ()):
             if neighbour not in index:
                 visit(neighbour)
                 low[vertex] = min(low[vertex], low[neighbour])
@@ -132,11 +134,19 @@ def initial_policy(
 ) -> Policy:
     prefix = derive_prefix([node.ns for node in nodes])
     segments = _segments(nodes)
-    order = sorted(segments, key=lambda name: (name not in edges, name))
+    connected = {segment(edge.src) for edge in edges} | {
+        segment(edge.dst) for edge in edges
+    }
     levels = derive_levels(nodes, edges)
     ranked = {name for level in levels for name in level}
-    order = [name for level in levels for name in sorted(level)]
-    order += sorted(set(segments) - ranked)
+    order = [
+        name
+        for level in levels
+        for name in sorted(level, key=lambda item: (item not in connected, item))
+    ]
+    order += sorted(
+        set(segments) - ranked, key=lambda item: (item not in connected, item)
+    )
     return Policy(
         title=title,
         root=root,

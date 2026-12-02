@@ -17,10 +17,23 @@ graph rather than a hand-packed grid. Output: ``<PROJECT>/<docs_root>/diagrams.h
 from __future__ import annotations
 
 import argparse
-import ast
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_PACK = Path(__file__).resolve().parents[2]
+if str(_PACK) not in sys.path:
+    sys.path.append(str(_PACK))
+
+from tools.arch.scan import (  # noqa: E402
+    ClassEdge,
+    ClassSymbol,
+    MethodSig,
+    method_sigs_compatible,
+    prepare_tree,
+    scan_class_packages,
+)
 
 DIAGRAMS = (
     ("01 · 02", "detector", ("detector",)),
@@ -63,6 +76,9 @@ class ClassInfo:
     depended: list[str] = field(default_factory=list)
     note: str = ""
     layer_override: str | None = None
+    method_sigs: dict[str, MethodSig] = field(default_factory=dict)
+    type_only_deps: set[str] = field(default_factory=set)
+    lazy_deps: set[str] = field(default_factory=set)
 
     @property
     def layer(self) -> str:
@@ -71,206 +87,175 @@ class ClassInfo:
         return "shell" if "shell" in self.module.split("/") else "core"
 
 
-def _name(node: ast.AST | None) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _name(node.left) or _name(node.right)
-    if isinstance(node, ast.Subscript):
-        return _name(node.value)
-    if isinstance(node, ast.Call):
-        return _name(node.func)
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.split(".")[-1].split("|")[0].strip()
-    return None
-
-
-def _call(node: ast.AST | None) -> str | None:
-    return _name(node.func) if isinstance(node, ast.Call) else None
-
-
-def _decorators(node: ast.ClassDef) -> set[str]:
-    return {name for name in (_name(d) for d in node.decorator_list) if name}
-
-
-def _stereotype(node: ast.ClassDef, bases: list[str]) -> str:
-    base_set = set(bases)
-    if "dataclass" in _decorators(node):
-        return "data"
-    if base_set & ENUMS:
-        return "enum"
-    if base_set & EXCEPTIONS:
-        return "exception"
-    if base_set & PROTOCOLS:
-        return "interface"
-    if base_set & ABSTRACTS:
-        return "abstract"
-    for child in ast.walk(node):
-        if isinstance(child, ast.FunctionDef) and any(
-            _name(d) == "abstractmethod" for d in child.decorator_list
-        ):
-            return "abstract"
-    return "concrete"
-
-
-def _is_self_attr(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-    )
-
-
-def _init_of(node: ast.ClassDef) -> ast.FunctionDef | None:
-    return next(
-        (x for x in node.body if isinstance(x, ast.FunctionDef) and x.name == "__init__"),
-        None,
-    )
-
-
-def _scan_relations(cls: ast.ClassDef, info: ClassInfo, known: set[str]) -> None:
-    init = _init_of(cls)
-    params: dict[str, str | None] = {}
-    if init is not None:
-        for arg in (*init.args.posonlyargs, *init.args.args, *init.args.kwonlyargs):
-            params[arg.arg] = _name(arg.annotation)
-        for node in ast.walk(init):
-            targets: list[ast.AST] = []
-            value: ast.AST | None = None
-            if isinstance(node, ast.Assign):
-                targets, value = list(node.targets), node.value
-            elif isinstance(node, ast.AnnAssign):
-                targets, value = [node.target], node.value
-            if value is None:
-                continue
-            for target in targets:
-                if not _is_self_attr(target):
-                    continue
-                if isinstance(value, ast.IfExp):
-                    injected, built = _name(value.body), _call(value.orelse)
-                    if injected in params and params[injected] in known:
-                        info.aggregated.append(params[injected])
-                    elif built in known:
-                        info.composed.append(built)
-                    continue
-                built = _call(value)
-                if built in known and built != info.name:
-                    info.composed.append(built)
-                    continue
-                if isinstance(value, ast.Name) and value.id in params:
-                    declared = params[value.id]
-                    if declared in known and declared != info.name:
-                        info.aggregated.append(declared)
-
-    seen = set(info.bases) | set(info.composed) | set(info.aggregated) | {info.name}
-    for node in ast.walk(cls):
-        if isinstance(node, ast.Name) and node.id in known and node.id not in seen:
-            if node.id not in info.depended:
-                info.depended.append(node.id)
-
-
 def _group_of(module: str, prefix: str) -> str:
     rest = module[len(prefix) :].lstrip("/") if prefix else module
     return rest.split("/")[0] if "/" in rest else "root"
 
 
-def scan(
-    root: Path, packages: tuple[str, ...], layer: str | None = None
+def _from_symbol(sym: ClassSymbol) -> ClassInfo:
+    return ClassInfo(
+        name=sym.name,
+        module=sym.module_path,
+        group=sym.group,
+        methods=list(sym.methods),
+        bases=list(sym.bases),
+        stereotype=sym.stereotype,
+        composed=list(sym.composed),
+        aggregated=list(sym.aggregated),
+        depended=list(sym.depended),
+        note=sym.note,
+        layer_override=sym.layer_override,
+        method_sigs=dict(sym.method_sigs),
+        type_only_deps=set(sym.type_only_deps),
+        lazy_deps=set(sym.lazy_deps),
+    )
+
+
+def _remap_info_refs(info: ClassInfo, id_to_key: dict[str, str]) -> ClassInfo:
+    def map_list(items: list[str]) -> list[str]:
+        return [id_to_key.get(item, item) for item in items]
+
+    return ClassInfo(
+        name=info.name,
+        module=info.module,
+        group=info.group,
+        methods=list(info.methods),
+        bases=map_list(info.bases),
+        stereotype=info.stereotype,
+        composed=map_list(info.composed),
+        aggregated=map_list(info.aggregated),
+        depended=map_list(info.depended),
+        note=info.note,
+        layer_override=info.layer_override,
+        method_sigs=dict(info.method_sigs),
+        type_only_deps={id_to_key.get(x, x) for x in info.type_only_deps},
+        lazy_deps={id_to_key.get(x, x) for x in info.lazy_deps},
+    )
+
+
+def scan_qualified(
+    root: Path,
+    packages: tuple[str, ...],
+    layer: str | None = None,
+    *,
+    prepared=None,
 ) -> dict[str, ClassInfo]:
-    trees: list[ast.AST] = []
-    classes: dict[str, ClassInfo] = {}
-    order: list[str] = []
-    prefix = packages[0].split("/")[0] if packages else ""
-    for package in packages:
-        target = root / package
-        paths = [target] if target.is_file() else sorted(target.rglob("*.py"))
-        for path in paths:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            trees.append(tree)
-            module = "/".join(
-                p for p in path.relative_to(root).with_suffix("").parts if p != "__init__"
-            )
-            for node in tree.body:
-                if not isinstance(node, ast.ClassDef):
-                    continue
-                info = ClassInfo(
-                    name=node.name,
-                    module=module,
-                    group=_group_of(module, prefix),
-                    methods=[
-                        x.name
-                        for x in node.body
-                        if isinstance(x, ast.FunctionDef) and not x.name.startswith("_")
-                    ],
-                    bases=[b for b in (_name(x) for x in node.bases) if b],
-                )
-                info.stereotype = _stereotype(node, info.bases)
-                if layer:
-                    info.layer_override = layer
-                classes[node.name] = info
-                order.append(node.name)
-    known = set(classes)
-    for tree in trees:
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef) and node.name in classes:
-                _scan_relations(node, classes[node.name], known)
-    for info in classes.values():
-        info.bases = [b for b in info.bases if b in known]
-        info.composed = sorted({b for b in info.composed if b in known and b != info.name})
-        info.aggregated = sorted(
-            {b for b in info.aggregated if b in known and b != info.name}
-        )
-        excluded = set(info.bases) | set(info.composed) | set(info.aggregated)
-        info.depended = sorted(
-            {b for b in info.depended if b in known and b != info.name and b not in excluded}
-        )
-    return {name: classes[name] for name in order}
+    """Scan *packages* under *root*, always keying classes by full module-qualified ID."""
+    symbols, _ = scan_class_packages(root, packages, layer=layer, prepared=prepared)
+    return {cid: _from_symbol(sym) for cid, sym in symbols.items()}
 
 
-def relations(classes: dict[str, ClassInfo]) -> list[tuple[str, str, str]]:
+def scan(
+    root: Path,
+    packages: tuple[str, ...],
+    layer: str | None = None,
+    *,
+    prepared=None,
+) -> dict[str, ClassInfo]:
+    """Scan *packages* under *root*; keys by bare name when unique, else full ID."""
+    qualified = scan_qualified(root, packages, layer, prepared=prepared)
+    name_counts: dict[str, int] = {}
+    for info in qualified.values():
+        name_counts[info.name] = name_counts.get(info.name, 0) + 1
+    id_to_key = {
+        cid: (info.name if name_counts[info.name] == 1 else cid)
+        for cid, info in qualified.items()
+    }
+    return {
+        id_to_key[cid]: _remap_info_refs(info, id_to_key)
+        for cid, info in qualified.items()
+    }
+
+
+def relations_with_flags(classes: dict[str, ClassInfo]) -> list[ClassEdge]:
+    """Compute UML relation edges (preserving ``type_only``/``lazy`` flags)."""
     found: dict[tuple[str, str], str] = {}
-    for info in classes.values():
+    subclass_pairs: set[tuple[str, str]] = set()
+    for _key, info in classes.items():
         for base in info.bases:
+            if base in classes:
+                subclass_pairs.add((info.name, classes[base].name))
+
+    for key, info in classes.items():
+        for base in info.bases:
+            if base not in classes:
+                continue
             kind = (
                 "implements"
                 if classes[base].stereotype in {"interface", "abstract"}
                 else "extends"
             )
-            found[(info.name, base)] = kind
+            found[(key, base)] = kind
         for part in info.composed:
-            found[(info.name, part)] = "composition"
+            if part in classes:
+                found[(key, part)] = "composition"
         for part in info.aggregated:
-            found.setdefault((info.name, part), "aggregation")
+            if part in classes:
+                found.setdefault((key, part), "aggregation")
         for other in info.depended:
-            found.setdefault((info.name, other), "dependency")
-    # Python protocols are structural: a class that carries every method of a
-    # protocol implements it even when it does not list it as a base.
-    for proto in classes.values():
-        if proto.stereotype not in {"interface", "abstract"} or not proto.methods:
+            if other in classes:
+                found.setdefault((key, other), "dependency")
+
+    # Structural Protocol matching: signature-compatible public methods on Protocol.
+    def all_sigs(key: str, _seen: set[str] | None = None) -> dict[str, MethodSig]:
+        seen = _seen if _seen is not None else set()
+        if key in seen or key not in classes:
+            return {}
+        seen.add(key)
+        merged_sigs: dict[str, MethodSig] = {}
+        for base_key in classes[key].bases:
+            merged_sigs.update(all_sigs(base_key, seen))
+        merged_sigs.update(classes[key].method_sigs)
+        return merged_sigs
+
+    for proto_key, proto in classes.items():
+        if proto.stereotype != "interface" or not proto.methods:
             continue
-        wanted = set(proto.methods)
-        for candidate in classes.values():
-            if candidate.name == proto.name or candidate.stereotype in {"interface", "abstract"}:
+        for cand_key, cand in classes.items():
+            if cand_key == proto_key or cand.stereotype in {"interface", "abstract"}:
                 continue
-            if (candidate.name, proto.name) in found:
+            if (cand_key, proto_key) in found:
                 continue
-            if wanted <= set(candidate.methods) and candidate.name.endswith(proto.name):
-                found[(candidate.name, proto.name)] = "implements"
-    return [(a, b, k) for (a, b), k in sorted(found.items())]
+            if proto.method_sigs and cand.method_sigs:
+                cand_sigs = all_sigs(cand_key)
+                if all(
+                    mname in cand_sigs
+                    and method_sigs_compatible(psig, cand_sigs[mname], subclass_pairs)
+                    for mname, psig in proto.method_sigs.items()
+                ):
+                    found[(cand_key, proto_key)] = "implements"
+            elif set(proto.methods) <= set(cand.methods) and cand.name.endswith(
+                proto.name
+            ):
+                found[(cand_key, proto_key)] = "implements"
+
+    edges: list[ClassEdge] = []
+    for (src, dst), kind in sorted(found.items()):
+        src_info = classes[src]
+        tc = dst in src_info.type_only_deps and kind in {"dependency", "aggregation"}
+        lz = dst in src_info.lazy_deps
+        edges.append(ClassEdge(src=src, dst=dst, kind=kind, type_only=tc, lazy=lz))
+    return edges
 
 
-def _elements(classes: dict[str, ClassInfo], edges: list[tuple[str, str, str]]) -> list[dict]:
+def relations(classes: dict[str, ClassInfo]) -> list[tuple[str, str, str]]:
+    return [(edge.src, edge.dst, edge.kind) for edge in relations_with_flags(classes)]
+
+
+def _elements(
+    classes: dict[str, ClassInfo], edges: list[tuple[str, str, str]]
+) -> list[dict]:
     elements: list[dict] = []
-    for info in classes.values():
-        stereo = "" if info.stereotype == "concrete" else STEREOTYPES[info.stereotype][0]
+    for key, info in classes.items():
+        stereo = (
+            "" if info.stereotype == "concrete" else STEREOTYPES[info.stereotype][0]
+        )
         methods = ", ".join(info.methods[:3]) + ("…" if len(info.methods) > 3 else "")
         label = "\n".join(x for x in (info.name, stereo, methods) if x)
         elements.append(
             {
                 "data": {
-                    "id": info.name,
+                    "id": key,
                     "label": label,
                     "name": info.name,
                     "stereotype": info.stereotype,
@@ -290,9 +275,13 @@ def _elements(classes: dict[str, ClassInfo], edges: list[tuple[str, str, str]]) 
                     "source": src,
                     "target": dst,
                     "kind": kind,
-                    "detail": {"extends": "extends", "implements": "implements",
-                               "composition": "composition", "aggregation": "aggregation",
-                               "dependency": "dependency"}[kind],
+                    "detail": {
+                        "extends": "extends",
+                        "implements": "implements",
+                        "composition": "composition",
+                        "aggregation": "aggregation",
+                        "dependency": "dependency",
+                    }[kind],
                 }
             }
         )
@@ -311,37 +300,83 @@ def _vendor_scripts() -> str:
     return "\n".join(blocks)
 
 
+def _merge_subsystem(
+    root: Path,
+    packages: tuple[str, ...],
+    label: str,
+    layer: str | None,
+    overlays: dict,
+    *,
+    qualified: bool,
+    prepared=None,
+) -> tuple[dict[str, ClassInfo], list[ClassEdge]]:
+    import overlay as overlay_module
+
+    classes = (
+        scan_qualified(root, packages, layer, prepared=prepared)
+        if qualified
+        else scan(root, packages, layer, prepared=prepared)
+    )
+    class_edges = relations_with_flags(classes)
+    raw_edges = [(e.src, e.dst, e.kind) for e in class_edges]
+    prefix = packages[0].split("/")[0] if packages else ""
+    if overlays["nodes"] or overlays["edges"] or overlays["annotations"]:
+        before_count = len(raw_edges)
+        overlay_module.merge(
+            classes,
+            raw_edges,
+            overlays,
+            label,
+            lambda node, name: ClassInfo(
+                name=name,
+                module=node.get("module")
+                or node["id"].rsplit(".", 1)[0].replace(".", "/"),
+                group=_group_of(node.get("module") or "", prefix),
+                stereotype=node.get("stereotype", "class"),
+                note=node.get("note", ""),
+                layer_override=node.get("layer"),
+            ),
+        )
+        for src, dst, kind in raw_edges[before_count:]:
+            class_edges.append(ClassEdge(src=src, dst=dst, kind=kind))
+    return classes, class_edges
+
+
+def merged_qualified(
+    root: Path, data: dict | None = None, diagrams: tuple | None = None
+) -> dict[str, tuple[str, dict[str, ClassInfo], list[ClassEdge]]]:
+    """Per subsystem: number, qualified classes, and ClassEdge objects."""
+    overlays = (
+        data if data is not None else {"nodes": [], "edges": [], "annotations": {}}
+    )
+    result: dict[str, tuple[str, dict[str, ClassInfo], list[ClassEdge]]] = {}
+    prepared = prepare_tree(root) if root.is_dir() else None
+    for entry in DIAGRAMS if diagrams is None else diagrams:
+        number, label, packages = entry[0], entry[1], entry[2]
+        layer = entry[3] if len(entry) > 3 else None
+        classes, class_edges = _merge_subsystem(
+            root, packages, label, layer, overlays, qualified=True, prepared=prepared
+        )
+        result[label] = (number, classes, class_edges)
+    return result
+
+
 def merged(
     root: Path, data: dict | None = None, diagrams: tuple | None = None
 ) -> dict[str, tuple[str, dict[str, ClassInfo], list]]:
     """Per subsystem: number, classes and edges, with the design overlay folded in."""
-    import overlay as overlay_module
-
-    overlays = data if data is not None else {"nodes": [], "edges": [], "annotations": {}}
+    overlays = (
+        data if data is not None else {"nodes": [], "edges": [], "annotations": {}}
+    )
     result: dict[str, tuple[str, dict[str, ClassInfo], list]] = {}
-    for entry in (DIAGRAMS if diagrams is None else diagrams):
+    prepared = prepare_tree(root) if root.is_dir() else None
+    for entry in DIAGRAMS if diagrams is None else diagrams:
         number, label, packages = entry[0], entry[1], entry[2]
         layer = entry[3] if len(entry) > 3 else None
-        classes = scan(root, packages, layer)
-        edges = relations(classes)
-        prefix = packages[0].split("/")[0]
-        if overlays["nodes"] or overlays["edges"] or overlays["annotations"]:
-            overlay_module.merge(
-                classes, edges, overlays, label,
-                lambda node, name: ClassInfo(
-                    name=name,
-                    module=node.get("module") or node["id"].rsplit(".", 1)[0].replace(".", "/"),
-                    group=_group_of(node.get("module") or "", prefix),
-                    stereotype=node.get("stereotype", "class"),
-                    note=node.get("note", ""),
-                    layer_override=node.get("layer"),
-                ),
-            )
-            for class_id, meta in overlays.get("annotations", {}).items():
-                name = class_id.rsplit(".", 1)[-1]
-                if name in classes and meta.get("note"):
-                    classes[name].note = meta["note"]
-        result[label] = (number, classes, edges)
+        classes, class_edges = _merge_subsystem(
+            root, packages, label, layer, overlays, qualified=False, prepared=prepared
+        )
+        result[label] = (number, classes, [(e.src, e.dst, e.kind) for e in class_edges])
     return result
 
 
@@ -413,7 +448,7 @@ def render(
 </style></head><body>
 <h1>{project} — class diagrams</h1>
 <p class="lede">One subsystem per tab. Boxes are real classes with their UML stereotype; arrows are real references. Click a box or an arrow for details. The note says why a subsystem is shaped this way.</p>
-<nav>{''.join(buttons)}</nav>
+<nav>{"".join(buttons)}</nav>
 <div class="bar">
   <label><input type="checkbox" id="deps"> show dependency edges</label>
   <button class="ctl" id="zin">+</button>
@@ -422,7 +457,7 @@ def render(
   <span>drag to pan · scroll to zoom · click a class to isolate it</span>
   <span id="zoom" class="zoom">100%</span>
 </div>
-{''.join(panels)}
+{"".join(panels)}
 <div id="info"></div>
 <div class="legend">
   <span><i class="dot" style="background:#e8f0fb;border-color:#4a7bd0"></i>«interface»</span>
@@ -540,7 +575,9 @@ else {{
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(__import__("paths").PIPELINE), type=Path)
-    parser.add_argument("--out", default=str(__import__("paths").DOCS / "diagrams.html"), type=Path)
+    parser.add_argument(
+        "--out", default=str(__import__("paths").DOCS / "diagrams.html"), type=Path
+    )
     args = parser.parse_args()
     render(args.root.resolve(), args.out.resolve())
     return 0

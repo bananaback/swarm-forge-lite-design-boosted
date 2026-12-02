@@ -24,12 +24,23 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+PACK = HERE.parents[1]
+for _path in (str(HERE), str(PACK)):
+    if _path not in sys.path:
+        sys.path.append(_path)
 
-import paths  # noqa: E402
-import overlay  # noqa: E402
 import class_model as class_map  # noqa: E402
+import overlay  # noqa: E402
+import paths  # noqa: E402
 import runtime_view  # noqa: E402
+from tools.arch.metrics import format_metrics_table, package_metrics  # noqa: E402
+from tools.arch.scan import scan_sources  # noqa: E402
+from tools.arch.validate import (  # noqa: E402
+    check_class_layers,
+    find_cycles,
+    format_cycle,
+    validate_architecture,
+)
 
 if paths.SUBSYSTEMS:
     class_map.DIAGRAMS = paths.SUBSYSTEMS
@@ -40,7 +51,14 @@ RUNTIME = paths.RUNTIME
 SPEC_DIR = paths.DOCS / "specs"
 
 SPECS = paths.SPECS
-SECTIONS = ("Responsibility", "Structure", "Classes", "Flow", "Design rules", "Rejected")
+SECTIONS = (
+    "Responsibility",
+    "Structure",
+    "Classes",
+    "Flow",
+    "Design rules",
+    "Rejected",
+)
 
 
 def _overlay() -> dict:
@@ -48,13 +66,18 @@ def _overlay() -> dict:
 
 
 def _code_classes() -> dict[str, class_map.ClassInfo]:
-    return {cid: info for cid, (_sub, info) in class_map.all_classes(PIPELINE, None).items()}
+    return {
+        cid: info for cid, (_sub, info) in class_map.all_classes(PIPELINE, None).items()
+    }
 
 
-def _code_edges() -> list[tuple[str, str, str]]:
-    edges: list[tuple[str, str, str]] = []
-    for _label, (_number, _classes, sub_edges) in class_map.merged(PIPELINE, None).items():
-        edges.extend(sub_edges)
+def _code_edges() -> list[tuple[str, str]]:
+    edges: list[tuple[str, str]] = []
+    for _label, (_number, _classes, sub_edges) in class_map.merged_qualified(
+        PIPELINE, None
+    ).items():
+        for edge in sub_edges:
+            edges.append((edge.src, edge.dst))
     return edges
 
 
@@ -62,12 +85,19 @@ def _labelled() -> dict[str, tuple[str, class_map.ClassInfo]]:
     return class_map.all_classes(PIPELINE, _overlay())
 
 
-def _classes(labelled: dict[str, tuple[str, class_map.ClassInfo]]) -> dict[str, class_map.ClassInfo]:
+def _classes(
+    labelled: dict[str, tuple[str, class_map.ClassInfo]],
+) -> dict[str, class_map.ClassInfo]:
     return {cid: info for cid, (_sub, info) in labelled.items()}
 
 
 def _edge_map() -> dict[str, list]:
-    return {label: edges for label, (_n, _c, edges) in class_map.merged(PIPELINE, _overlay()).items()}
+    return {
+        label: [(edge.src, edge.dst, edge.kind) for edge in edges]
+        for label, (_n, _c, edges) in class_map.merged_qualified(
+            PIPELINE, _overlay()
+        ).items()
+    }
 
 
 def _cid(info: class_map.ClassInfo) -> str:
@@ -92,9 +122,7 @@ def _require_tree() -> bool:
     """An absent tree, or one with no declared subsystems, must never look
     like a clean, empty project."""
     if not class_map.DIAGRAMS:
-        print(
-            f"no subsystems declared for project {paths.NAME!r} in config/pack.json"
-        )
+        print(f"no subsystems declared for project {paths.NAME!r} in config/pack.json")
         return False
     if PIPELINE.is_dir():
         return True
@@ -116,7 +144,9 @@ def cmd_classes_ls(args) -> int:
             continue
         members = len(info.methods)
         module = info.module if info.module.endswith(".py") else info.module + ".py"
-        print(f"{cid:58} {info.stereotype:10} {info.layer:5} {members} members  {module}")
+        print(
+            f"{cid:58} {info.stereotype:10} {info.layer:5} {members} members  {module}"
+        )
     return 0
 
 
@@ -133,13 +163,18 @@ def cmd_classes_show(args) -> int:
         else:
             print(f"arch: no class {args.id!r}", file=sys.stderr)
         return 1
-    print(f"{info.name}  {class_map.STEREOTYPES[info.stereotype][0] or '«class»'}  {info.layer}  {info.module}.py")
+    print(
+        f"{info.name}  {class_map.STEREOTYPES[info.stereotype][0] or '«class»'}  {info.layer}  {info.module}.py"
+    )
     print("  methods: " + (", ".join(info.methods) or "—"))
+    cid = _cid(info)
     for src, dst, kind in _edges(classes):
-        if src == info.name:
-            print(f"  out: {dst} ({kind})")
-        elif dst == info.name:
-            print(f"  in:  {src} ({kind})")
+        if src == cid or src == info.name:
+            dst_name = classes[dst].name if dst in classes else dst.rsplit(".", 1)[-1]
+            print(f"  out: {dst_name} ({kind})")
+        elif dst == cid or dst == info.name:
+            src_name = classes[src].name if src in classes else src.rsplit(".", 1)[-1]
+            print(f"  in:  {src_name} ({kind})")
     return 0
 
 
@@ -159,15 +194,23 @@ def cmd_classes_deps(args) -> int:
     cid = _cid(info)
     subsystem = labelled[cid][0]
     edges = _edge_map().get(subsystem, [])
-    seen = {info.name}
-    frontier = [info.name]
+    seen = {cid}
+    frontier = [cid]
     rows = []
     while frontier:
         current = frontier.pop(0)
         for src, dst, kind in edges:
             if dst == current and src not in seen:
                 seen.add(src)
-                rows.append((src, kind, current))
+                src_label = (
+                    classes[src].name if src in classes else src.rsplit(".", 1)[-1]
+                )
+                via_label = (
+                    classes[current].name
+                    if current in classes
+                    else current.rsplit(".", 1)[-1]
+                )
+                rows.append((src_label, kind, via_label))
                 frontier.append(src)
         if not args.transitive:
             break
@@ -195,38 +238,58 @@ def layer_violations(classes, edges) -> list[str]:
     return problems
 
 
+def _apply_overlay_layers_to_scan(scan_result, data: dict) -> None:
+    annotations = data.get("annotations", {})
+    if not annotations:
+        return
+    for sym in scan_result.classes.values():
+        rel_cid = f"{sym.module_path.replace('/', '.')}.{sym.name}"
+        meta = annotations.get(sym.id) or annotations.get(rel_cid)
+        if meta and meta.get("layer"):
+            sym.layer_override = meta["layer"]
+
+
 def cmd_classes_validate(_args) -> int:
     if not _require_tree():
         return 1
+    data = _overlay()
     problems = []
     total_classes = total_edges = 0
-    for _label, (_number, classes, edges) in class_map.merged(PIPELINE, _overlay()).items():
+    _labelled_map: dict[str, class_map.ClassInfo] = {}
+    for _label, (_number, classes, edges) in class_map.merged_qualified(
+        PIPELINE, data
+    ).items():
+        _labelled_map.update(classes)
         total_classes += len(classes)
         total_edges += len(edges)
-        for src, dst, _edge_kind in edges:
+        raw_edges = [(edge.src, edge.dst, edge.kind) for edge in edges]
+        for src, dst, _edge_kind in raw_edges:
             if src not in classes or dst not in classes:
                 problems.append(f"dangling edge {src} -> {dst}")
-        problems.extend(layer_violations(classes, edges))
-        outgoing: dict[str, list[str]] = {}
-        for src, dst, kind in edges:
-            if kind != "dependency":
-                outgoing.setdefault(src, []).append(dst)
-        state: dict[str, int] = {}
+        problems.extend(layer_violations(classes, raw_edges))
+        for cycle in find_cycles(
+            edges,
+            nodes=classes,
+            ignore_type_only=True,
+            include_dependency=True,
+        ):
+            problems.append("cycle: " + format_cycle(cycle))
 
-        def visit(node, trail):
-            if state.get(node) == 1:
-                problems.append("cycle: " + " -> ".join(trail + [node]))
-                return
-            if state.get(node) == 2:
-                return
-            state[node] = 1
-            for nxt in outgoing.get(node, []):
-                visit(nxt, trail + [node])
-            state[node] = 2
+    # Cross-subsystem core -> shell checks across all declared subsystem classes.
+    if PIPELINE.is_dir():
+        full_scan = scan_sources(PIPELINE)
+        _apply_overlay_layers_to_scan(full_scan, data)
+        subsystem_classes = {
+            cid: sym
+            for cid, sym in full_scan.classes.items()
+            if f"{sym.module_path.replace('/', '.')}.{sym.name}" in _labelled_map
+        }
+        problems.extend(
+            check_class_layers(
+                subsystem_classes, full_scan.class_edges, ignore_type_only=False
+            )
+        )
 
-        for name in outgoing:
-            visit(name, [])
-    data = _overlay()
     code_ids = set(_code_classes())
     code_edges = set(_code_edges())
     for problem in overlay.validate(data, code_ids, code_edges):
@@ -242,9 +305,7 @@ def cmd_classes_validate(_args) -> int:
 def cmd_classes_render(_args) -> int:
     if not _require_tree():
         return 1
-    class_map.render(
-        PIPELINE, DOCS / "diagrams.html", _overlay(), project=paths.NAME
-    )
+    class_map.render(PIPELINE, DOCS / "diagrams.html", _overlay(), project=paths.NAME)
     return 0
 
 
@@ -257,7 +318,9 @@ def _edge_arguments(args) -> tuple[str, str, str] | None:
         classes add edge --from <from> --to <to>
         classes add edge <id> --from <from> --to <to>
     """
-    positionals = [value for value in (args.id, args.source, args.target) if value is not None]
+    positionals = [
+        value for value in (args.id, args.source, args.target) if value is not None
+    ]
     if args.edge_from is not None or args.edge_to is not None:
         if args.edge_from is None or args.edge_to is None:
             print("arch: add edge needs both --from and --to", file=sys.stderr)
@@ -296,10 +359,13 @@ def cmd_classes_add(args) -> int:
             print(f"arch: unknown subsystem {args.subsystem!r}", file=sys.stderr)
             return 1
         node = {
-            "id": args.id, "subsystem": args.subsystem,
-            "stereotype": args.stereotype, "layer": args.layer,
+            "id": args.id,
+            "subsystem": args.subsystem,
+            "stereotype": args.stereotype,
+            "layer": args.layer,
             "module": args.module or args.id.rsplit(".", 1)[0].replace(".", "/"),
-            "note": args.note or "", "reason": args.reason or "",
+            "note": args.note or "",
+            "reason": args.reason or "",
             "since": overlay.today(),
         }
         overlay.add_node(data, node)
@@ -310,10 +376,17 @@ def cmd_classes_add(args) -> int:
         if resolved is None:
             return 1
         edge_id, source, target = resolved
-        overlay.add_edge(data, {
-            "id": edge_id, "from": source, "to": target, "kind": args.kind,
-            "reason": args.reason or "", "since": overlay.today(),
-        })
+        overlay.add_edge(
+            data,
+            {
+                "id": edge_id,
+                "from": source,
+                "to": target,
+                "kind": args.kind,
+                "reason": args.reason or "",
+                "since": overlay.today(),
+            },
+        )
         overlay.save(paths.DESIGN, data)
         print(f"design: edge {edge_id} recorded in {paths.DESIGN}")
     return 0
@@ -322,11 +395,34 @@ def cmd_classes_add(args) -> int:
 def cmd_classes_remove(args) -> int:
     data = _overlay()
     if args.what == "node":
+        if not args.id:
+            print("arch: remove node requires an id", file=sys.stderr)
+            return 1
         ok = overlay.remove_node(data, args.id)
     else:
-        ok = overlay.remove_edge(data, args.source, args.target)
+        edge_from = getattr(args, "edge_from", None)
+        edge_to = getattr(args, "edge_to", None)
+        if edge_from is not None or edge_to is not None:
+            if edge_from is None or edge_to is None:
+                print("arch: remove edge needs both --from and --to", file=sys.stderr)
+                return 1
+            ok = overlay.remove_edge(data, edge_from, edge_to)
+        elif args.target is not None:
+            ok = overlay.remove_edge(data, args.source, args.target)
+        elif args.source is not None and args.id is not None:
+            ok = overlay.remove_edge(data, args.id, args.source)
+        elif args.id is not None:
+            ok = overlay.remove_edge(data, "", None, edge_id=args.id)
+        else:
+            print(
+                "arch: remove edge needs SRC DST, <id> SRC DST, or --from/--to",
+                file=sys.stderr,
+            )
+            return 1
     if not ok:
-        print("arch: nothing removed (the overlay holds no such entry)", file=sys.stderr)
+        print(
+            "arch: nothing removed (the overlay holds no such entry)", file=sys.stderr
+        )
         return 1
     overlay.save(paths.DESIGN, data)
     print(f"design: {args.what} removed")
@@ -382,8 +478,11 @@ def _classes_in_tables(text: str) -> list[str]:
         cells = [cell.strip() for cell in line.strip("|").split("|")]
         if column is None:
             column = next(
-                (index for index, cell in enumerate(cells)
-                 if re.fullmatch(r"\**\s*class\s*\**", cell, re.I)),
+                (
+                    index
+                    for index, cell in enumerate(cells)
+                    if re.fullmatch(r"\**\s*class\s*\**", cell, re.I)
+                ),
                 None,
             )
             continue
@@ -418,7 +517,9 @@ def docs_problems(
             problems.append(f"{filename}: missing sections {', '.join(missing)}")
         body = re.sub(r"^Behavior:.*$", "", text, flags=re.M)
         if re.search(r"tests/|\btest_[a-z]|\bAC\d|\bR\d+\b", body):
-            problems.append(f"{filename}: mentions tests, acceptance or requirement ids")
+            problems.append(
+                f"{filename}: mentions tests, acceptance or requirement ids"
+            )
         for module_path in sorted(set(re.findall(r"`([a-z_/]+\.py)`", text))):
             # A spec that names a module which does not exist sends the next reader
             # to a file they cannot open, and the class check cannot see placement.
@@ -427,7 +528,7 @@ def docs_problems(
             # nowhere under the app root is a defect.
             wanted = module_path.split("/")
             if not any(
-                found.parts[-len(wanted):] == tuple(wanted)
+                found.parts[-len(wanted) :] == tuple(wanted)
                 for found in paths.APP.rglob(Path(module_path).name)
             ):
                 problems.append(
@@ -442,13 +543,21 @@ def docs_problems(
                 problems.append(
                     f"{filename}: names a class that does not exist: {name}"
                 )
-        covered.setdefault(subsystem, (set(), text))[0].update(
-            re.findall(r"`([A-Z][A-Za-z0-9]+)`", text)
+        entry = covered.setdefault(subsystem, [set(), []])
+        entry[0].update(re.findall(r"`([A-Z][A-Za-z0-9]+)`", text))
+        entry[1].append(text)
+    for subsystem, (_names, texts) in covered.items():
+        combined = "\n".join(texts)
+        expected = {
+            info.name
+            for _cid, (sub, info) in labelled.items()
+            if sub == subsystem and not info.name.startswith("_")
+        }
+        absent = sorted(
+            name
+            for name in expected
+            if not re.search(rf"\b{re.escape(name)}\b", combined)
         )
-    for subsystem, (names, text) in covered.items():
-        expected = {info.name for cid, (sub, info) in labelled.items()
-                    if sub == subsystem and not info.name.startswith("_")}
-        absent = sorted(name for name in expected if name not in text)
         if absent:
             problems.append(f"{subsystem}: classes not described: {', '.join(absent)}")
     return problems
@@ -465,9 +574,7 @@ def cmd_docs_validate(_args) -> int:
         return 1
     data = _overlay()
     declared = {node["id"].rsplit(".", 1)[-1] for node in data.get("nodes", [])}
-    problems = docs_problems(
-        SPEC_DIR, class_map.all_classes(PIPELINE, data), declared
-    )
+    problems = docs_problems(SPEC_DIR, class_map.all_classes(PIPELINE, data), declared)
     if problems:
         for problem in problems:
             print("violation:", problem)
@@ -485,7 +592,9 @@ def _runtime():
 def cmd_runtime_ls(_args) -> int:
     data = _runtime()
     for node in data["nodes"]:
-        print(f"{node['id']:18} {node['tone']:9} {node['label']:24} {node.get('sub', '')}")
+        print(
+            f"{node['id']:18} {node['tone']:9} {node['label']:24} {node.get('sub', '')}"
+        )
     return 0
 
 
@@ -515,7 +624,9 @@ def runtime_problems(data: dict, pipeline: Path) -> list[str]:
             problems.append(f"edge from unknown node {edge['from']}")
         if edge["to"] not in known:
             problems.append(f"edge to unknown node {edge['to']}")
-    packages = {p.name for p in pipeline.iterdir() if p.is_dir() and not p.name.startswith("__")}
+    packages = {
+        p.name for p in pipeline.iterdir() if p.is_dir() and not p.name.startswith("__")
+    }
     boxed = {n["package"] for n in data["nodes"] if n.get("package")}
     missing = sorted(packages - boxed)
     if missing:
@@ -531,7 +642,9 @@ def cmd_runtime_validate(_args) -> int:
         for problem in problems:
             print("violation:", problem)
         return 1
-    print(f"ok: {len(ids)} boxes, {len(data['edges'])} edges, every code subsystem boxed")
+    print(
+        f"ok: {len(ids)} boxes, {len(data['edges'])} edges, every code subsystem boxed"
+    )
     return 0
 
 
@@ -573,6 +686,118 @@ def cmd_env(_args) -> int:
     return 0
 
 
+def _policy_data() -> dict:
+    if paths.POLICY.is_file():
+        return json.loads(paths.POLICY.read_text(encoding="utf-8"))
+    return {}
+
+
+def cmd_metrics(args) -> int:
+    roots = list(paths.SOURCE_ROOTS) or [paths.APP]
+    scan_result = scan_sources(roots)
+    policy = _policy_data()
+    prefix = policy.get("prefix", "")
+    report = package_metrics(
+        scan_result,
+        prefix=prefix,
+        group_by=args.group_by,
+        subsystems=paths.SUBSYSTEMS,
+        ignore_type_only=args.ignore_type_only,
+    )
+    mod_edges = [
+        (edge.src, edge.dst)
+        for edge in scan_result.module_edges
+        if not edge.foreign and (not args.ignore_type_only or not edge.type_only)
+    ]
+    mod_cycles = [
+        format_cycle(c) for c in find_cycles(mod_edges, nodes=scan_result.modules)
+    ]
+    cls_cycles = [
+        format_cycle(c)
+        for c in find_cycles(
+            scan_result.class_edges,
+            nodes=scan_result.classes,
+            ignore_type_only=args.ignore_type_only,
+            include_dependency=True,
+        )
+    ]
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    **report,
+                    "module_cycles": mod_cycles,
+                    "class_cycles": cls_cycles,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print(format_metrics_table(report))
+    if mod_cycles:
+        print("\nmodule cycles:")
+        for cycle in mod_cycles:
+            print(f"  {cycle}")
+    if cls_cycles:
+        print("\nclass cycles:")
+        for cycle in cls_cycles:
+            print(f"  {cycle}")
+    return 0
+
+
+def cmd_audit(args) -> int:
+    roots = list(paths.SOURCE_ROOTS) or [paths.APP]
+    scan_result = scan_sources(roots)
+    data = _overlay()
+    _apply_overlay_layers_to_scan(scan_result, data)
+    policy = _policy_data()
+    prefix = policy.get("prefix", "")
+
+    problems: list[str] = []
+    problems.extend(
+        check_class_layers(
+            scan_result.classes,
+            scan_result.class_edges,
+            ignore_type_only=args.ignore_type_only,
+        )
+    )
+    problems.extend(
+        validate_architecture(
+            scan_result,
+            levels=policy.get("levels", []),
+            prefix=prefix,
+            strict_unranked=bool(args.strict or policy.get("strict_unranked", False)),
+            forbid_foreign_in=policy.get("forbid_foreign_in") or {},
+            check_cycles=bool(args.strict or policy.get("check_cycles", True)),
+            sdp_check=bool(args.strict or policy.get("sdp_check", False)),
+            ignore_type_only=args.ignore_type_only,
+        )
+    )
+    code_ids = set(_code_classes())
+    code_edges = set(_code_edges())
+    for problem in overlay.validate(data, code_ids, code_edges):
+        problems.append("overlay: " + problem)
+    if RUNTIME.is_file():
+        problems.extend(runtime_problems(_runtime(), PIPELINE))
+    if SPECS and SPEC_DIR.is_dir():
+        declared = {node["id"].rsplit(".", 1)[-1] for node in data.get("nodes", [])}
+        problems.extend(
+            docs_problems(SPEC_DIR, class_map.all_classes(PIPELINE, data), declared)
+        )
+
+    problems = sorted(set(problems))
+    if args.json:
+        print(json.dumps({"ok": not problems, "problems": problems}, indent=2))
+    elif problems:
+        for problem in problems:
+            print("violation:", problem)
+    else:
+        print(
+            f"ok: {len(scan_result.modules)} modules, {len(scan_result.classes)} classes, 0 violations"
+        )
+    return 1 if problems else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="arch", description=__doc__)
     sub = parser.add_subparsers(dest="domain", required=True)
@@ -611,14 +836,30 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("id", nargs="?", help="node id; optional edge id")
     add.add_argument("source", nargs="?", help="legacy edge source positional")
     add.add_argument("target", nargs="?", help="legacy edge target positional")
-    add.add_argument("--from", dest="edge_from", metavar="CLASS",
-                     help="edge source class id (with --to; positional id becomes optional)")
-    add.add_argument("--to", dest="edge_to", metavar="CLASS",
-                     help="edge target class id (with --from)")
+    add.add_argument(
+        "--from",
+        dest="edge_from",
+        metavar="CLASS",
+        help="edge source class id (with --to; positional id becomes optional)",
+    )
+    add.add_argument(
+        "--to",
+        dest="edge_to",
+        metavar="CLASS",
+        help="edge target class id (with --from)",
+    )
     add.add_argument("--subsystem")
-    add.add_argument("--stereotype", default="class", choices=sorted(set(class_map.STEREOTYPES) | {"class"}))
-    add.add_argument("--layer", default="core", choices=("core", "shell"),
-                     help="node layer stored on the node (default: core)")
+    add.add_argument(
+        "--stereotype",
+        default="class",
+        choices=sorted(set(class_map.STEREOTYPES) | {"class"}),
+    )
+    add.add_argument(
+        "--layer",
+        default="core",
+        choices=("core", "shell"),
+        help="node layer stored on the node (default: core)",
+    )
     add.add_argument("--module")
     add.add_argument("--kind", default="dependency", choices=overlay.VALID_KINDS)
     add.add_argument("--note")
@@ -629,6 +870,8 @@ def main(argv: list[str] | None = None) -> int:
     remove.add_argument("id", nargs="?")
     remove.add_argument("source", nargs="?")
     remove.add_argument("target", nargs="?")
+    remove.add_argument("--from", dest="edge_from", metavar="CLASS")
+    remove.add_argument("--to", dest="edge_to", metavar="CLASS")
     remove.set_defaults(func=cmd_classes_remove)
     annotate = csub.add_parser("annotate")
     annotate.add_argument("id")
@@ -652,11 +895,33 @@ def main(argv: list[str] | None = None) -> int:
     dsub = docs.add_subparsers(dest="action", required=True)
     dsub.add_parser("validate").set_defaults(func=cmd_docs_validate)
 
-    sub.add_parser("env", help="resolved project and its paths").set_defaults(func=cmd_env)
+    sub.add_parser("env", help="resolved project and its paths").set_defaults(
+        func=cmd_env
+    )
 
     render = sub.add_parser("render")
-    render.add_argument("view", nargs="?", default="all", choices=("classes", "runtime", "all"))
+    render.add_argument(
+        "view", nargs="?", default="all", choices=("classes", "runtime", "all")
+    )
     render.set_defaults(func=cmd_render)
+
+    metrics_p = sub.add_parser(
+        "metrics", help="Robert C. Martin Ca/Ce/I/A/D package metrics"
+    )
+    metrics_p.add_argument(
+        "--group-by",
+        default="segment",
+        choices=("segment", "package", "subsystem", "layer"),
+    )
+    metrics_p.add_argument("--json", action="store_true")
+    metrics_p.add_argument("--ignore-type-only", action="store_true")
+    metrics_p.set_defaults(func=cmd_metrics)
+
+    audit_p = sub.add_parser("audit", help="full Uncle Bob architecture audit")
+    audit_p.add_argument("--strict", action="store_true")
+    audit_p.add_argument("--json", action="store_true")
+    audit_p.add_argument("--ignore-type-only", action="store_true")
+    audit_p.set_defaults(func=cmd_audit)
 
     args = parser.parse_args(argv)
     return args.func(args)

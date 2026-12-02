@@ -50,26 +50,31 @@ checks whether the acceptance tests fail when important example values change.
 
 ## Component Map
 
-Portable tools in this repository are primarily exposed as Babashka tasks:
+Portable tools in this pack are provided by the zero-dependency Python 3.11+
+stdlib package at `tools/aps/` (invoked via `tools/shared/gherkin-parser` or
+`python3 -m aps` with `PYTHONPATH=tools`), with Babashka (`bb`) tasks in
+`tools/shared/aps/bb/` kept as a legacy reference:
 
-1. `bb gherkin-parser`: reads the supported Gherkin subset and writes JSON IR.
+1. `tools/shared/gherkin-parser` (`python3 -m aps parse`): reads the supported
+   Gherkin subset and writes JSON IR.
 2. JSON IR reader/writer support: loads and stores the canonical feature
    representation.
-3. `bb gherkin-ir-dry-checker`: reads one JSON IR file and reports repeated,
-   near-duplicate, and possible-synonym step text so agents can normalize and
-   prune feature-file Gherkin.
+3. `python3 -m aps dry` (`tools/aps/dry.py`): reads one JSON IR file and
+   reports repeated, near-duplicate, and possible-synonym step text so agents
+   can normalize and prune feature-file Gherkin.
 4. `bb gherkin-mutator`: builds deterministic example-value mutations, runs
    them through a persistent runner worker, and reports killed, survived, and
    error results.
 
 ```sh
-bb gherkin-parser <feature-file> <json-output>
-bb gherkin-ir-dry-checker [--include-exact] <json-ir> <report-output>
+tools/shared/gherkin-parser <feature-file> <json-output>
+PYTHONPATH=tools python3 -m aps parse <feature-file> <json-output>
+PYTHONPATH=tools python3 -m aps dry [--include-exact] <json-ir> <report-output>
 bb gherkin-mutator --runner-worker "<command>" [options]
 ```
 
-Go command binaries with the same names are maintained as fallbacks for
-environments where Babashka is not available.
+Legacy Babashka tasks (`bb gherkin-parser`, `bb gherkin-ir-dry-checker`) and Go
+command binaries with the same names remain compatible alternatives.
 
 Project-specific components created by agents as needed:
 

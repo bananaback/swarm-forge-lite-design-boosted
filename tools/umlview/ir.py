@@ -129,7 +129,9 @@ def load_document(path: Path) -> Document:
         raise IrError(f"{path} is not an IR map")
     title = str(raw.get("title") or "UML")
     if raw.get("diagrams"):
-        return Document(title=title, diagrams=[_model_from(item) for item in raw["diagrams"]])
+        return Document(
+            title=title, diagrams=[_model_from(item) for item in raw["diagrams"]]
+        )
     return Document(title=title, diagrams=[_model_from(raw)])
 
 

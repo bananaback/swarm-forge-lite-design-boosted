@@ -15,45 +15,149 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PACK / "tools" / "shared"))
+if str(PACK / "tools" / "shared") not in sys.path:
+    sys.path.insert(0, str(PACK / "tools" / "shared"))
 
-import packconfig  # noqa: E402
-import packschema  # noqa: E402
+import packconfig
+import packschema
 
 
 def _row(status: str, text: str) -> tuple[str, str]:
     return status, text
 
 
-def _capabilities(entry: dict) -> list[tuple[str, str]]:
+def _expand_tc_value(value: str, pack: Path, project: Path | None) -> str:
+    text = value.replace("<PACK>", str(pack))
+    if project is not None:
+        text = text.replace("<PROJECT>", str(project))
+    return text
+
+
+def _resolve_tool(cmd: str, search_path: str) -> str | None:
+    candidate = Path(cmd).expanduser()
+    if os.sep in cmd or (os.altsep and os.altsep in cmd):
+        return str(candidate) if candidate.is_file() else None
+    return shutil.which(cmd, path=search_path)
+
+
+def _python_has_module(python_exe: str | None, module: str) -> bool:
+    if not python_exe or Path(python_exe).resolve() == Path(sys.executable).resolve():
+        return importlib.util.find_spec(module) is not None
+    result = subprocess.run(
+        [
+            python_exe,
+            "-c",
+            f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({module!r}) else 1)",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _capabilities(entry: dict, toolchain: dict | None = None) -> list[tuple[str, str]]:
     rows = []
     wanted = entry.get("capabilities")
     if wanted is None:
         wanted = {"gherkin": True, "duplication": True, "crap": True}
+    python_exe = (toolchain or {}).get("python")
     for capability, enabled in wanted.items():
         if not enabled:
             rows.append(_row("ok", f"capability {capability}: disabled"))
             continue
         if capability == "gherkin":
-            found = shutil.which("bb") is not None
-            rows.append(_row("ok" if found else "warn",
-                             f"capability {capability}: {'bb found' if found else 'bb not on PATH'}"))
-        elif capability in {"duplication", "crap"}:
-            module = "tree_sitter_language_pack"
-            if capability == "crap":
-                module = "coverage"
-            found = importlib.util.find_spec(module) is not None
-            rows.append(_row("ok" if found else "warn",
-                             f"capability {capability}: {module} {'available' if found else 'missing'}"))
+            rows.append(
+                _row("ok", "capability gherkin: built-in Python parser available")
+            )
+        elif capability == "duplication":
+            rows.append(
+                _row("ok", "capability duplication: built-in Python analyzer available")
+            )
+        elif capability == "crap":
+            found = _python_has_module(python_exe, "coverage")
+            rows.append(
+                _row(
+                    "ok" if found else "warn",
+                    f"capability crap: coverage {'available' if found else 'missing'}",
+                )
+            )
         else:
             rows.append(_row("warn", f"capability {capability}: unknown capability"))
     return rows
+
+
+def _toolchains(
+    pack: Path, config: dict, entry: dict, project: Path | None
+) -> tuple[list[tuple[str, str]], dict]:
+    rows: list[tuple[str, str]] = []
+    toolchains = config.get("toolchains") or {}
+    selected = entry.get("toolchain", "")
+    active_tc: dict = {}
+
+    if selected and selected not in toolchains:
+        rows.append(
+            _row("fail", f"toolchain {selected!r}: not defined in config.toolchains")
+        )
+        return rows, active_tc
+
+    if not toolchains:
+        rows.append(_row("ok", f"toolchain: default ({sys.executable})"))
+        return rows, active_tc
+
+    for tc_name, tc in toolchains.items():
+        if not isinstance(tc, dict):
+            continue
+        extra_raw = tc.get("extra_path") or []
+        extra_list = [extra_raw] if isinstance(extra_raw, str) else list(extra_raw)
+        expanded_extra = [_expand_tc_value(str(p), pack, project) for p in extra_list]
+        for path_str in expanded_extra:
+            exists = Path(path_str).expanduser().is_dir()
+            rows.append(
+                _row(
+                    "ok" if exists else "warn",
+                    f"toolchain {tc_name} extra_path: {path_str}",
+                )
+            )
+        search_path = os.pathsep.join(
+            [*expanded_extra, os.environ.get("PATH", "")]
+        ).strip(os.pathsep)
+        resolved_tc = dict(tc)
+        for key in ("python", "ruff", "cxx", "cmake"):
+            raw = tc.get(key)
+            if not raw:
+                continue
+            val = _expand_tc_value(str(raw), pack, project)
+            found = _resolve_tool(val, search_path)
+            if found:
+                resolved_tc[key] = found
+                rows.append(_row("ok", f"toolchain {tc_name} {key}: {found}"))
+            else:
+                rows.append(
+                    _row("fail", f"toolchain {tc_name} {key}: {val!r} not found")
+                )
+        uv_cache = tc.get("uv_cache")
+        if uv_cache:
+            cache_path = Path(
+                _expand_tc_value(str(uv_cache), pack, project)
+            ).expanduser()
+            probe = cache_path if cache_path.exists() else cache_path.parent
+            writable = probe.exists() and os.access(probe, os.W_OK)
+            rows.append(
+                _row(
+                    "ok" if writable else "warn",
+                    f"toolchain {tc_name} uv_cache: {cache_path}",
+                )
+            )
+        if tc_name == selected:
+            active_tc = resolved_tc
+    return rows, active_tc
 
 
 def _git(pack: Path) -> list[tuple[str, str]]:
@@ -61,23 +165,38 @@ def _git(pack: Path) -> list[tuple[str, str]]:
         return [_row("warn", "git: this pack is not a checkout; update checks skipped")]
     status = subprocess.run(
         ["git", "-C", str(pack), "status", "--porcelain"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     rows = []
     if status.returncode != 0:
         rows.append(_row("warn", "git: status unreadable"))
     else:
-        dirty = [line for line in status.stdout.splitlines() if not line.startswith("??")]
+        dirty = [
+            line for line in status.stdout.splitlines() if not line.startswith("??")
+        ]
         if dirty:
-            rows.append(_row("warn", f"git: {len(dirty)} modified harness file(s); upstream them"))
+            rows.append(
+                _row(
+                    "warn", f"git: {len(dirty)} modified harness file(s); upstream them"
+                )
+            )
     counts = subprocess.run(
         ["git", "-C", str(pack), "rev-list", "--left-right", "--count", "@{u}...HEAD"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if counts.returncode == 0:
         behind, ahead = counts.stdout.split()
         if int(behind):
-            rows.append(_row("warn", f"git: {behind} commit(s) behind origin; run tools/update.py check"))
+            rows.append(
+                _row(
+                    "warn",
+                    f"git: {behind} commit(s) behind origin; run tools/update.py check",
+                )
+            )
         if int(ahead):
             rows.append(_row("ok", f"git: {ahead} local commit(s) not pushed"))
     return rows
@@ -92,8 +211,7 @@ def _project_rows(pack: Path, entry: dict, name: str) -> list[tuple[str, str]]:
 
     for root in entry.get("source_roots", []):
         path = (project / root).resolve()
-        rows.append(_row("ok" if path.exists() else "fail",
-                         f"source root: {path}"))
+        rows.append(_row("ok" if path.exists() else "fail", f"source root: {path}"))
     class_root = entry.get("class_root")
     if class_root:
         path = (project / class_root).resolve()
@@ -104,15 +222,23 @@ def _project_rows(pack: Path, entry: dict, name: str) -> list[tuple[str, str]]:
     design_root = entry.get("design_root")
     if design_root:
         design = (project / design_root).resolve()
-        rows.append(_row("ok" if design.is_dir() else "fail", f"design folder: {design}"))
-        for name in ("runtime.json", "overlay.json"):
-            path = design / name
-            rows.append(_row("ok" if path.is_file() else "fail", f"design file: {path}"))
+        rows.append(
+            _row("ok" if design.is_dir() else "fail", f"design folder: {design}")
+        )
+        for design_file in ("runtime.json", "overlay.json"):
+            path = design / design_file
+            rows.append(
+                _row("ok" if path.is_file() else "fail", f"design file: {path}")
+            )
         policy = design / "policy.json"
-        rows.append(_row("ok" if policy.is_file() else "warn", f"design policy: {policy}"))
+        rows.append(
+            _row("ok" if policy.is_file() else "warn", f"design policy: {policy}")
+        )
     else:
         legacy = pack / "architecture" / name
-        rows.append(_row("warn", f"design: legacy pack path ({legacy.parent}); set design_root"))
+        rows.append(
+            _row("warn", f"design: legacy pack path ({legacy.parent}); set design_root")
+        )
 
     specs = entry.get("specs") or {}
     if not specs:
@@ -153,7 +279,14 @@ def run(pack: Path, config: dict, name: str) -> list[tuple[str, str]]:
         rows.append(_row("ok", f"PROJECT.md: {project_md}"))
 
     entry = config["projects"][name]
-    rows.extend(_capabilities(entry))
+    project = (
+        (pack / entry["project_root"]).resolve()
+        if isinstance(entry, dict) and entry.get("project_root")
+        else None
+    )
+    tc_rows, active_tc = _toolchains(pack, config, entry, project)
+    rows.extend(tc_rows)
+    rows.extend(_capabilities(entry, toolchain=active_tc))
     rows.extend(_project_rows(pack, entry, name))
     rows.extend(_git(pack))
     return rows
@@ -161,16 +294,17 @@ def run(pack: Path, config: dict, name: str) -> list[tuple[str, str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project", default="", help="project name; default: PACK_PROJECT")
+    parser.add_argument(
+        "--project", default="", help="project name; default: PACK_PROJECT"
+    )
     parser.add_argument("--json", action="store_true", help="machine-readable rows")
     args = parser.parse_args(argv)
 
     try:
         config = packconfig.load(PACK)
         if args.project:
-            import os
             os.environ["PACK_PROJECT"] = args.project
-        name, _ = packconfig.select(config)
+        name, _ = packconfig.select(config, pack=PACK)
     except packconfig.ConfigError as error:
         print(f"doctor: {error}", file=sys.stderr)
         return 1

@@ -148,3 +148,199 @@ def test_a_disabled_capability_refuses_instead_of_passing(run_tool, tmp_path):
 
     assert result.returncode == 1
     assert "disabled" in result.stderr
+
+
+def test_resolve_honors_thresholds_multi_sources_and_baseline(tmp_path):
+    gate = _gate_module()
+    project = tmp_path / "proj"
+    (project / "baseline.json").parent.mkdir(parents=True, exist_ok=True)
+    (project / "baseline.json").write_text("{}", encoding="utf-8")
+    entry = _entry(
+        source_roots=["app", "lib"],
+        baseline_file="baseline.json",
+        dry_args=["--changed"],
+        crap_args=["--no-coverage"],
+        toolchain="custom",
+    )
+    config = {
+        "thresholds": {"crap": 15, "dry": 0.9, "min_lines": 6, "min_nodes": 30},
+        "toolchains": {"custom": {"python": "/custom/python", "ruff": "/custom/ruff"}},
+    }
+
+    gates = gate.resolve(project, entry, config=config)
+
+    assert gates["lint"][0][0] == "/custom/ruff"
+    dry_cmd = gates["dry"][0]
+    assert dry_cmd[0] == "/custom/python"
+    assert dry_cmd.count("--source-root") == 2
+    assert "--threshold" in dry_cmd and "0.9" in dry_cmd
+    assert "--min-lines" in dry_cmd and "6" in dry_cmd
+    assert "--min-nodes" in dry_cmd and "30" in dry_cmd
+    assert "--baseline" in dry_cmd
+    assert "--changed" in dry_cmd
+    cov_cmd = gates["coverage"][0]
+    assert "--branch" in cov_cmd
+    assert any(arg.startswith("--source=") for arg in cov_cmd)
+
+
+def test_multi_gate_passthrough_and_receipt_with_swarm_wb(run_tool, tmp_path):
+    import shutil
+    import sys
+
+    (tmp_path / "proj").mkdir(parents=True, exist_ok=True)
+    config = tmp_path / "config" / "pack.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        json.dumps(
+            {
+                "default_project": "demo",
+                "projects": {
+                    "demo": {
+                        "project_root": str(tmp_path / "proj"),
+                        "source_roots": ["app"],
+                        "artifacts_root": "<PACK>/tmp/demo",
+                        "gates": {
+                            "ok1": [sys.executable, "-c", "print('one')"],
+                            "echo": [
+                                sys.executable,
+                                "-c",
+                                "import sys; print(' '.join(sys.argv[1:]))",
+                            ],
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    wb_root = PACK / "tmp" / "wb" / "wb-test"
+    try:
+        multi = run_tool(
+            "tools/gate.py",
+            "ok1",
+            "ok1",
+            env={"SWARM_CONFIG": str(config), "SWARM_WB": "wb-test"},
+        )
+        assert multi.returncode == 0
+        assert multi.stdout.count("one") == 2
+        receipt = wb_root / "artifacts" / "receipts" / "ok1.json"
+        assert receipt.is_file()
+        payload = json.loads(receipt.read_text(encoding="utf-8"))
+        assert payload["gate"] == "ok1"
+        assert payload["exit_code"] == 0
+        assert "duration_seconds" in payload and "timestamp" in payload
+    finally:
+        shutil.rmtree(wb_root, ignore_errors=True)
+
+    pass_res = run_tool(
+        "tools/gate.py",
+        "echo",
+        "--",
+        "alpha",
+        "beta",
+        env={"SWARM_CONFIG": str(config)},
+    )
+    assert pass_res.returncode == 0
+    assert "alpha beta" in pass_res.stdout
+
+
+def test_gate_main_in_process_env_receipts_and_error_guards(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+
+    gate = _gate_module()
+    pack = tmp_path / "pack"
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True)
+    (pack / "config").mkdir(parents=True)
+    (pack / "config" / "pack.json").write_text(
+        json.dumps(
+            {
+                "default_project": "demo",
+                "toolchains": {
+                    "tc": {
+                        "python": sys.executable,
+                        "extra_path": str(tmp_path / "bin"),
+                        "cxx": "<PROJECT>/bin/g++",
+                        "cmake": "/usr/bin/cmake",
+                        "uv_cache": "<PACK>/tmp/uv-custom",
+                    }
+                },
+                "projects": {
+                    "demo": {
+                        "project_root": str(proj),
+                        "source_roots": ["app"],
+                        "artifacts_root": "<PACK>/tmp/demo",
+                        "toolchain": "tc",
+                        "capabilities": {"duplication": False},
+                        "gate_env": {"CUSTOM_VAR": "<ARTIFACTS>/x"},
+                        "gates": {
+                            "ok": [sys.executable, "-c", "print('ok')"],
+                            "fail": [sys.executable, "-c", "import sys; sys.exit(3)"],
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gate, "PACK", pack)
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+
+    # --project flag, --receipt-file, and toolchain env expansion
+    receipt_file = tmp_path / "custom" / "ok.json"
+    assert (
+        gate.main(["--project", "demo", "--receipt-file", str(receipt_file), "ok"]) == 0
+    )
+    assert receipt_file.is_file()
+    assert json.loads(receipt_file.read_text(encoding="utf-8"))["exit_code"] == 0
+    assert "gate=ok" in capsys.readouterr().err
+
+    # -- passthrough with multiple gates is rejected
+    assert gate.main(["ok", "fail", "--", "-v"]) == 1
+    assert "single gate" in capsys.readouterr().err
+
+    # -- passthrough with single gate works in-process
+    assert gate.main(["ok", "--"]) == 0
+
+    # disabled capability & unknown gate
+    assert gate.main(["dry"]) == 1
+    assert "disabled" in capsys.readouterr().err
+    assert gate.main(["missing_gate"]) == 1
+    assert "unknown gate" in capsys.readouterr().err
+
+    # failing gate returns exact exit code
+    assert gate.main(["fail"]) == 3
+
+    # _inject_wb_pytest_cache when SWARM_WB is active
+    monkeypatch.setenv("SWARM_WB", "wb-1")
+    injected = gate._inject_wb_pytest_cache(
+        ["python3", "-m", "pytest", "-q"], tmp_path / "art"
+    )
+    assert "-o" in injected and any("cache_dir=" in p for p in injected)
+    assert gate._inject_wb_pytest_cache(
+        ["python3", "-m", "unittest"], tmp_path / "art"
+    ) == [
+        "python3",
+        "-m",
+        "unittest",
+    ]
+
+    # missing gates_cwd and missing project_root
+    cfg = json.loads((pack / "config" / "pack.json").read_text(encoding="utf-8"))
+    cfg["projects"]["demo"]["gates_cwd"] = "missing_subdir"
+    (pack / "config" / "pack.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert gate.main(["ok"]) == 1
+    assert "working directory not found" in capsys.readouterr().err
+
+    cfg["projects"]["demo"]["project_root"] = str(tmp_path / "gone")
+    (pack / "config" / "pack.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert gate.main(["ok"]) == 1
+    assert "project tree not found" in capsys.readouterr().err
+
+    # Unknown project triggers ConfigError
+    assert gate.main(["--project", "nope", "ok"]) == 1
+    assert "gate:" in capsys.readouterr().err

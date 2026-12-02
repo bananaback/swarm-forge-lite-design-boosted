@@ -64,8 +64,23 @@
         "crap": true
       },
       "gates_cwd": ".",
-      "gate_env": {}
+      "gate_env": {},
+      "toolchain": "default",
+      "baseline_file": "",
+      "crap_args": [],
+      "dry_args": []
     }
+  },
+  "toolchains": {
+    "default": {
+      "python": "python3",
+      "ruff": "ruff",
+      "extra_path": []
+    }
+  },
+  "concurrency": {
+    "max_agents": 4,
+    "pytest_workers_per_agent": 2
   },
   "thresholds": {
     "crap": 10,

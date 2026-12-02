@@ -32,14 +32,17 @@ CFG: dict = PROJECTS[NAME]
 THRESHOLDS: dict = CONFIG.get("thresholds", {})
 
 PROJECT = (PACK / CFG["project_root"]).resolve()
-APP = (PROJECT / CFG["source_roots"][0]).resolve()
+SOURCE_ROOTS: tuple[Path, ...] = tuple(
+    (PROJECT / rel).resolve() for rel in CFG.get("source_roots", ())
+)
+APP = SOURCE_ROOTS[0] if SOURCE_ROOTS else PROJECT
 
 _CLASS_ROOT = CFG.get("class_root")
 PIPELINE = (PROJECT / _CLASS_ROOT).resolve() if _CLASS_ROOT else APP
 
 DOCS = (PROJECT / CFG.get("docs_root", "docs")).resolve()
 SPECS: dict = dict(CFG.get("specs", {}))
-ARTIFACTS = (PROJECT / CFG.get("artifacts_root", "tmp")).resolve()
+ARTIFACTS = packconfig.artifacts_dir(PACK, CFG, PROJECT)
 UMLVIEW: dict = CFG.get("umlview", {})
 
 # (number, label, packages[, layer]) per subsystem; the class view renders one

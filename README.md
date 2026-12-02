@@ -1,34 +1,54 @@
 # SwarmForge Lite
 
-A role-based development pipeline you drop into a project. Instructions only: no
-daemon, no dashboard, no worktrees, no wrapper CLI.
+A pure-Python 3.11+ stdlib, role-based engineering pipeline you drop into any
+project. Zero daemons, **zero git worktrees**, zero third-party parser binaries.
 
 ```text
-operator → orchestrator → designer → specifier → coder → test-reviewer → refactorer → architect
+operator
+  <-> consultant (optional) -> Swarm Board (local/boards/<goal-id>/)
+  -> planner-lead           plan, specs, .feature, wave dispatch
+  -> coder                  red/green unit + acceptance + implementation
+  -> test-reviewer          test verdict + mutation-honesty audit
+  -> refactorer             coverage, property tests, CRAP <= 10, DRY < 0.82
+  -> architect              Uncle Bob boundaries + terminal gate
+  -> operator
 ```
+
+## Warm-Up Sentences
+
+Both modes use a single warm-up sentence — wake the agent, let it reply ready,
+and give your request directly:
+
+- **Planner-Lead:**
+  > `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
+- **Optional Frontier Consultant** (manual, ToS-safe handoff via Swarm Board):
+  > `"Hello consultant, read swarm-forge-lite/protocol/consultant.md to warm up your context and tell me when you are ready."`
 
 ## Cold Start
 
 If you are an agent opening this pack for the first time:
 
-1. Run `python3 tools/doctor.py`. Exit 0 means the install is sound. Exit 1 names
-   the one thing to fix, and the remedy.
-2. Read `constitution.md`, then the three articles it names.
-3. Read `PROJECT.md`: the environment record — the machine, the mounts, the
-   target host, the container, and the rules for working in it. It is
-   gitignored; `tools/install.py` creates it from `PROJECT.md.example`.
-4. Read `protocol/README.md`: the pipeline, the order rule, and the role list.
-5. Read `protocol/orchestrator.md` to coordinate, or `protocol/<your-role>.md` if
-   you were dispatched as a role.
-6. Read the project entry in `config/pack.json` — or `config/pack.local.json`
-   when it exists, which wins. `PACK_PROJECT` selects a project and
-   `python3 tools/design/arch.py env` prints what resolved.
-7. Read `tools/README.md` before running any command.
-8. If your role touches design, read `tools/design/README.md`: the spec shape,
-   the `arch` commands and the two views.
-
-Nothing outside this directory is part of the pack. Roles are the
-`protocol/*.md` files; the host is irrelevant to them.
+1. Run `python3 tools/sf.py doctor`. Exit `0` means the install is sound; exit `1`
+   names the blocking item and its remedy.
+2. Read [constitution.md](constitution.md), then the three articles under
+   `constitution/articles/`: [engineering.md](constitution/articles/engineering.md),
+   [workflow.md](constitution/articles/workflow.md), and
+   [communication.md](constitution/articles/communication.md).
+3. Read `PROJECT.md`: the environment record (created from
+   [PROJECT.md.example](PROJECT.md.example), gitignored).
+4. Read [protocol/README.md](protocol/README.md) for the 5-role pipeline, order
+   rules, and gates.
+5. Read [protocol/planner-lead.md](protocol/planner-lead.md) to coordinate,
+   [protocol/consultant.md](protocol/consultant.md) for optional frontier
+   planning, or generate a task packet with `python3 tools/sf.py brief <role>
+   --board <goal-id> --task <task-id>`.
+6. Resolve project config from `config/pack.local.json` (with `SWARM_CONFIG`,
+   project-root `.swarmforge.json` layering, and legacy `config/pack.json`
+   fallback). Never edit tracked `config/pack.json`. Run `python3 tools/sf.py
+   arch env` to verify selection.
+7. Read [tools/README.md](tools/README.md) before running any command, and
+   [tools/design/README.md](tools/design/README.md) when touching design specs or
+   views.
 
 ## Install
 
@@ -39,114 +59,107 @@ python3 tools/install.py inspect --root ../myproject
 python3 tools/install.py apply --answers install.json
 ```
 
-`inspect` writes a brief where every key is tagged `fact`, `guess` or `missing`;
-the agent asks only the `missing` ones. `INSTALL.md` has the full procedure for
-an agent (Part 1) and for a human with no agent (Part 2). `doctor` proves the
-result.
+`inspect` writes a brief tagged `fact`, `guess`, or `missing`; ask only the
+`missing` ones. [INSTALL.md](INSTALL.md) covers both the agent path and the
+human-only path. `python3 tools/sf.py doctor` proves the result.
 
 ## Update
 
-Never a blind pull.
+Never a blind pull:
 
 ```sh
-python3 tools/update.py check          # what is available, grouped by risk
-python3 tools/update.py trial          # upstream harness against this project, disposable
-python3 tools/update.py apply --yes    # migrations, fast-forward, gates, record
+python3 tools/sf.py update check          # read-only report grouped by risk
+python3 tools/sf.py update trial          # disposable upstream trial
+python3 tools/sf.py update apply --yes    # fast-forward, migrations, gates
+python3 tools/sf.py update rollback       # restore prior commit and state
 ```
 
-`check` and `trial` are read-only and safe. `apply` needs `--yes` from the
-operator: it runs the additive migrations, fast-forwards, then `doctor` and the
-design gates for every project. A dirty worktree or a diverged branch is refused,
-never merged.
+## The Boundary
 
-## The boundary
+A pack holds separate layers of state and never mixes them:
 
-A pack holds two kinds of state, and they never mix:
-
-| Kind | Home | Versioned | Lost if the pack is wiped |
+| Kind | Home | Versioned | Lost if pack wiped |
 |---|---|---|---|
 | harness: constitution, protocol, tools, guides | the pack | yes | re-clone |
-| workspace wiring: `config/pack.json`, `PROJECT.md` | the pack | no (gitignored) | yes, cheap to recreate |
-| project knowledge: specs, features, `design/` | the project repo | yes, by the project | no |
-| generated output: IR, reports, metrics | pack scratch | no | yes, by re-running |
+| workspace wiring: `config/pack.local.json`, `PROJECT.md` | the pack | no (gitignored) | cheap to recreate |
+| Swarm Boards: `local/boards/<goal-id>/` | the pack | no (gitignored) | ephemeral hot plans (cleaned on sign-off) |
+| project knowledge: `NN-*.md`, `.feature`, `design/` | the project repo | yes, by project | no |
+| workbench & scratch: `tmp/wb/<task-id>/`, `tmp/<project>/` | pack scratch | no (gitignored) | re-run gates |
 
-Authored design data is **not** reproducible, so it belongs to the project:
-`design/runtime.json`, `design/overlay.json`, `design/policy.json`. Generated
-views stay in the project's docs where the project puts them; the pack's
-`architecture/` is a read-only legacy fallback, never written.
+Authored design data (`design/runtime.json`, `design/overlay.json`,
+`design/policy.json`) belongs in the project repo; `architecture/` in the pack
+is a read-only legacy fallback.
 
 ## Working With It
 
-You talk to one agent: the orchestrator. You do not pick a role. Roles are
-delegated runs, one at a time, by whatever mechanism the host provides.
-
-| You say | Chain |
+| You say | Flow |
 |---|---|
-| "Fix this one thing" / "the test is red" | coder → test-reviewer → architect |
-| "Add behavior X" | designer writes the spec and class design → specifier writes the feature → you approve both → coder → test-reviewer → refactorer → architect |
-| "Clean this up" | refactorer → architect |
-| "Why is this red?" / "show the design another way" | designer |
-| "Commit" / "push" | the orchestrator; git stays yours |
-| "Update the harness" | `update.py check` and `trial`; `apply` is your call |
-
-You approve once, after the specification. Everything else is a report with the
-commands and their exit status.
+| Warm up Planner-Lead | `planner-lead` checks `sf doctor`, asks whether to use **Frontier Consultant** or **direct planning**, and listens |
+| "Use Frontier Consultant" | `planner-lead` prints the single consultant warm-up sentence and waits; consultant creates the hot board and hands back *"The plan is ready, execute."* |
+| "Plan and execute directly" | `planner-lead` updates `NN-*.md` + `overlay.json` + `.feature` + hot board, pauses once for `"go"`, executes waves |
+| Task finished → `"clean"` | `planner-lead` asks if further changes are needed or ready to clean up; on `"clean"`, runs `sf board clean <goal-id>` and `sf clean --all` |
+| "Fix this one thing" | `coder` → `test-reviewer` → `architect` |
+| "Clean this up" | `refactorer` → `architect` |
+| "Show the design another way" | `planner-lead` (`sf arch` / `sf uml`) |
+| "Commit" / "push" | operator owns git; roles never commit |
 
 ## Design Rules
 
-1. **The platform provides messaging.** Roles are delegated agents, not
-   mailboxes. They share one codebase and coordinate by message; the operator
-   owns commits.
-2. **Git is the only state.** No board file, no queue, no design record to keep
-   in sync.
-3. **Instructions, not wrappers.** Every tool is a command in `tools/README.md`.
-4. **Quality gated by names, not tools.** The protocol asks for `lint`, `unit`,
-   `acceptance`, `dry`, `crap`; the project's `gates` map says how. A project
-   with another toolchain changes config and nothing else.
-5. **Match the ceremony to the change.** A one-line fix never runs the designer
-   or the specifier; if it touches a test, the test reviewer still sees it.
+1. **Zero git worktrees.** Git worktrees are intentionally absent. Wave
+   parallelism runs on one checkout via strictly disjoint `write_scope` locks
+   plus per-task `$SWARM_WB` sandboxes (`<PACK>/tmp/wb/<task-id>/`).
+2. **Pure stdlib Python 3.11+ core.** Gherkin APS, CRAP, DRY, Clean
+   Architecture scanning, Swarm Board, workbenches, and `sf` CLI run with zero
+   external parser binaries.
+3. **Structural vs behavioral separation.** Structural `NN-*.md` specs hold the
+   six structural sections only; behavioral intent lives in Swarm Board
+   `PLAN.md` + `tasks/*.json` + `*.feature`.
+4. **Quality gated by names, not tools.** Roles invoke `sf gate <name>`
+   (`lint`, `format_check`, `unit`, `acceptance`, `coverage`, `lcov`, `dry`,
+   `crap`); projects configure commands and toolchains in `config/pack.local.json`
+   or `.swarmforge.json`.
+5. **Match ceremony to change.** One-line fixes skip planning/specs; test edits
+   always pass through `test-reviewer`.
 
 ## Layout
 
 ```text
 constitution.md              entry point
 constitution/articles/       engineering, workflow, communication
-PROJECT.md.example           template for the environment record (local copy is gitignored)
-protocol/README.md           pipeline, order rule, gates
-protocol/<role>.md           orchestrator, designer, specifier, coder, test-reviewer, refactorer, architect
-config/pack.example.json     the config shape; the live file is local and gitignored
-config/pack.schema.json      what a valid config is
+PROJECT.md.example           template for local gitignored PROJECT.md
+protocol/README.md           5-role pipeline, consultant path, gates
+protocol/planner-lead.md     merged orchestrator + designer + specifier
+protocol/consultant.md       optional Frontier Consultant planning card
+protocol/<role>.md           coder, test-reviewer, refactorer, architect (+ deprecated redirects)
+config/pack.example.json     config template (live wiring: config/pack.local.json)
+config/pack.schema.json      config schema
 INSTALL.md                   agent and human install paths
-CONTRIBUTING.md              how to change the harness without breaking it
+CONTRIBUTING.md              invariants and release process
 examples/design/             skeletons for a project's design folder
-tools/README.md              exact commands
-tools/design/                the design surface: arch, class/runtime views, tests
-tools/shared/                config, schema, duplication analyzer, acceptance pipeline
+tools/sf.py                  unified CLI (doctor, gate, spec, arch, uml, board, wb, brief, clean, update, selftest)
+tools/README.md              exact CLI commands and threshold contracts
+tools/design/README.md       spec shape and design surface
+tools/aps/                   pure-Python Gherkin parser and IR DRY checker
+tools/arch/                  Uncle Bob scanner, metrics (Ca/Ce/I/A/D), Tarjan SCC, validator
+tools/metrics/               pure-Python AST CRAP and DRY analyzers
+tools/umlview/               zero-build interactive HTML UML viewer
 ```
 
 ## Hosts
 
-There are no per-host adapters, and there will not be. The pack is Markdown plus
-tools that ship inside it: any host that can read a file and run a command can
-use it. `protocol/orchestrator.md` is the single entry point. If a host cannot
-run the protocol, that is a defect in the protocol, not a missing adapter.
+There are no per-host adapters. The pack is Markdown plus stdlib Python tools:
+any execution harness that reads files and runs commands uses
+[protocol/planner-lead.md](protocol/planner-lead.md), and any optional frontier
+harness can draft boards via [protocol/consultant.md](protocol/consultant.md)
+with zero inter-harness calls.
 
 ## Troubleshooting
 
-- `doctor` fails: the row names the path and the config key. Fix the key in the
-  local config and run it again; it is safe to repeat.
-- `arch.py` says "no pack config": run `tools/install.py`, or point
-  `SWARM_CONFIG` at a config file.
-- Paths resolve to the wrong place: `arch.py env` prints the config file, the
-  project root and the design folder it actually used.
-- A design change is invisible: check `design:` in `arch.py env` — a `warning:`
-  line means the legacy pack location is being read instead of the project's.
-- `update.py` refuses: a dirty harness or a diverged branch. `check` lists the
-  files; upstream the change or resolve the branch first.
-
-## Relation To Earlier Work
-
-This replaces the wrapper era — `swarm_*` catalogs, the `lane` runner,
-`harness.py`, and the Code Mode tool surface. The role boundaries come from
-uncle bob's four-pack; the quality thresholds come from this workspace's earlier
-pack; the transport is the host platform's own delegation.
+- `sf doctor` fails: the row names the path and config key; fix it in
+  `config/pack.local.json` and re-run.
+- `sf arch env` reports missing config: run `tools/install.py`, or set
+  `SWARM_CONFIG`.
+- Stale scratch or workbench state: run `python3 tools/sf.py clean` or
+  `python3 tools/sf.py wb clean <task-id>`.
+- `sf update` refuses: dirty harness or diverged branch; `sf update check`
+  lists the files.

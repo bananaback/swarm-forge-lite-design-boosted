@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -17,8 +16,6 @@ Feature: wrapper cwd
     Then the parser writes one IR
 """
 
-pytestmark = pytest.mark.skipif(shutil.which("bb") is None, reason="bb is not on PATH")
-
 
 @pytest.mark.parametrize("cwd", ["shared", "tmp"])
 def test_wrapper_parses_from_any_working_directory(tmp_path, cwd):
@@ -31,6 +28,7 @@ def test_wrapper_parses_from_any_working_directory(tmp_path, cwd):
         cwd=working_dir,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert output.is_file()

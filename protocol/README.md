@@ -1,70 +1,86 @@
 # Protocol
 
-One orchestrator. Six roles. One rule for deciding what runs.
+Five active roles on the execution harness, plus an optional Frontier Consultant
+connected manually through the Swarm Board.
 
 ```text
 operator
-  -> orchestrator   decide, dispatch, report
-  -> designer       note: intent + class design
-  -> specifier      .feature from the note
-  -> coder          acceptance pipeline + implementation
-  -> test-reviewer  verdict on the tests: accept or reject
-  -> refactorer     coverage, property tests, CRAP, DRY
-  -> architect      boundaries + terminal gate
+  <-> consultant (optional) -> Swarm Board (local/boards/<goal-id>/)
+  -> planner-lead           plan, design specs, .feature, wave dispatch
+  -> coder                  red/green unit tests, acceptance, implementation
+  -> test-reviewer          independent verdict on tests: accept or reject
+  -> refactorer             coverage, property tests, CRAP <= 10, DRY < 0.82
+  -> architect              Uncle Bob boundaries + terminal gate
   -> operator
 ```
 
+## Two Planning Paths
+
+- **Path A — Optional Frontier Consultant:** `planner-lead` prints the single
+  consultant warm-up sentence and waits. You wake [consultant.md](consultant.md)
+  manually, give it the goal directly so it initializes the hot board
+  (`PLAN.md` + `tasks/*.json`), review, then tell `planner-lead`: *"The plan
+  is ready, execute."*
+- **Path B — Standalone Planner-Lead:** `planner-lead` updates structural
+  `NN-*.md` + `overlay.json` + `.feature`, authors `PLAN.md` + `tasks/*.json`,
+  runs `sf spec check` + `sf board validate`, pauses once for operator `"go"`,
+  then executes autonomously wave-by-wave.
+- **Close-Out Cleanup:** Boards and workbenches are ephemeral hot working state.
+  When a task finishes, `planner-lead` asks whether more changes are needed or
+  it is ready to clean up; on *"clean"*, it runs `sf board clean <goal-id>` and
+  `sf clean --all` so subsequent tasks start fresh with zero stale artifacts.
+
 ## Order
 
-- **New or changed behavior:** designer → specifier → coder → test-reviewer → refactorer → architect.
-- **Structure only, behavior unchanged:** refactorer → architect.
-- **Local fix, no behavior change:** coder → test-reviewer → architect.
-- **Design review, or "show me this another way":** designer, alone. The
-  designer owns the views as well as the note; there is no second design role.
-
-A one-line fix stays one-line work: it never runs the designer or the specifier, and the operator
-is not asked to approve a specification that did not change.
+- **New or changed behavior:** plan/spec/feature (`planner-lead` or
+  `consultant`) → operator `"go"` → per-task wave (`coder` → `test-reviewer` →
+  `refactorer` → `architect`).
+- **Structure only, behavior unchanged:** `refactorer` → `architect`.
+- **Local fix, no behavior change:** `coder` → `test-reviewer` → `architect`
+  (one-line fixes skip spec/feature).
+- **Design view or proposal only:** `planner-lead`, alone.
 
 ## Gates
 
 | Gate | Owner | Pass condition |
 |---|---|---|
-| design note | designer | six sections present and current, self-check yes, `arch docs validate` exits 0 |
-| specification | specifier | `gherkin-parser` clean, `gherkin-ir-dry-checker` clean; operator approves note + feature |
-| implementation | coder | red test first, then green; `gate.py unit` and `gate.py acceptance` pass; `gate.py lint` clean |
-| tests | test-reviewer | verdict accept; both runs exit 0; every changed test has an oracle and a named wrong implementation |
-| structure | refactorer | tests still pass; `gate.py crap` ≤ 10; `gate.py dry` exits 0 |
-| design views | designer | the changed view renders; the spec's `## Classes`/`## Flow` are current; `arch classes validate`, `arch runtime validate` or `arch docs validate` exits 0 |
-| terminal | architect | `gate.py lint`, `format_check`, `dry`, `unit`, `acceptance`, `coverage`, `lcov`, `crap`, `umlview validate`, `arch classes validate`, `arch runtime validate`, `arch docs validate` — all pass |
-
-The orchestrator accepts a gate from the role's report. The architect re-runs
-the terminal gate in full, so the pack always ends with one verified command
-set rather than five claims.
+| doctor | planner-lead | `sf doctor` exits 0 |
+| board & spec | planner-lead / consultant | `sf board validate <goal-id>` and `sf spec check` exit 0 (`arch docs validate` + pure-Python `tools/aps/`) |
+| implementation | coder | red test first, then green; `sf gate unit`, `sf gate acceptance`, `sf gate lint` exit 0 |
+| tests | test-reviewer | verdict accept; two runs each of unit and acceptance exit 0; every changed test has an oracle and named mutation |
+| structure | refactorer | tests pass; `sf gate crap` ≤ 10.0 (`--branch`); `sf gate dry` < 0.82; `sf arch classes validate` exits 0 |
+| design views | planner-lead | changed view renders; `sf arch classes validate`, `runtime validate`, `docs validate` exit 0 |
+| terminal | architect | `sf uml scan`, `sf uml validate`, `sf gate lint format_check dry unit acceptance coverage lcov crap`, `sf arch classes|runtime|docs validate` all exit 0 |
 
 ## Roles
 
 | Role | Owns | Writes |
 |---|---|---|
-| orchestrator | deciding the chain, dispatch, operator contact | nothing in the project |
-| designer | intent, class design, spec, policy, proposals, design views | `<PROJECT>/<docs_root>/specs/NN-*.md`, `<PROJECT>/<design_root>/{runtime,overlay,policy}.json`, rendered views |
-| specifier | behavior and acceptance criteria | `*.feature` |
-| coder | acceptance pipeline, implementation, unit tests | source, tests, generated acceptance |
-| test-reviewer | the verdict on the tests; what a green suite actually proves | nothing — findings only, under the artifacts root |
-| refactorer | coverage, property tests, duplication, complexity | source, tests |
-| architect | module boundaries, dependency direction, terminal gate | source, tests |
+| [planner-lead](planner-lead.md) | board, design specs, `.feature`, views, wave dispatch | `local/boards/<goal-id>/`, `NN-*.md`, `design/*.json`, `*.feature` |
+| [consultant](consultant.md) | optional high-reasoning planning (read-only on code) | `local/boards/<goal-id>/` (`PLAN.md`, `tasks/*.json`), optional specs if asked |
+| [coder](coder.md) | unit tests, acceptance handlers, implementation | scoped `write_scope` + `test_scope` |
+| [test-reviewer](test-reviewer.md) | test verdict and mutation-honesty audit | findings only in `$SWARM_WB` artifacts |
+| [refactorer](refactorer.md) | complexity, duplication, property tests | scoped `write_scope` + `test_scope` |
+| [architect](architect.md) | Uncle Bob boundaries and terminal gate | scoped `write_scope` + `test_scope` |
 
-## Reporting
+*Deprecated in v0.3.0:* [orchestrator.md](orchestrator.md),
+[designer.md](designer.md), and [specifier.md](specifier.md) redirect to
+[planner-lead.md](planner-lead.md).
 
-Each role ends with a short prose report: files changed, the exact commands it
-ran with their exit status, and what should happen next. The orchestrator
-accepts a gate only when the report names the command it expects.
+## Parallelism & Reporting
+
+- **Zero git worktrees.** Parallel waves run on one shared checkout using
+  strictly disjoint `write_scope` locks plus isolated per-task `$SWARM_WB`
+  workbenches (`<PACK>/tmp/wb/<task-id>/` via `sf wb create`).
+- Roles inside one task run sequentially (`coder` → `test-reviewer` →
+  `refactorer` → `architect`) and report changed files, exact commands with exit
+  status, and next step.
 
 ## Deliberately Absent
 
-- **Mutation testing**, language and Gherkin. Cost outweighed the signal.
-- **Worktrees, tmux, daemons, dashboards, boards.** Roles are sequential and the
-  platform already provides messaging.
-- **A durable design record.** The specification is the feature file, the
-  architecture is the code, and the history is git.
-- **Coverage-chasing tests.** The reviewer rejects a test whose only proof is
-  that a call happened; a green suite without oracles is not evidence.
+- **No git worktrees**, per-role branches, tmux dashboards, or background daemons.
+- **Mutation testing** (language and Gherkin). Cost outweighed signal.
+- **Note sections (`Intent`/`Out Of Scope`) inside structural specs.**
+  Behavioral intent lives in `local/boards/<goal-id>/PLAN.md`, `tasks/*.json`,
+  and `*.feature`.
+- **Coverage-chasing tests.** A green suite without oracles is not evidence.

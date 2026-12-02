@@ -21,12 +21,20 @@ IGNORE = shutil.ignore_patterns(
 def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
-            "git", "-C", str(cwd),
-            "-c", "user.name=test", "-c", "user.email=test@example.com",
-            "-c", "commit.gpgsign=false",
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
             *args,
         ],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -47,16 +55,32 @@ def _project(tmp: Path) -> Path:
     )
     _write(
         root / "design" / "runtime.json",
-        json.dumps({
-            "canvas": [600, 400], "zones": [], "edges": [],
-            "nodes": [{
-                "id": "demo", "x": 10, "y": 10, "w": 100, "h": 40,
-                "label": "demo", "sub": "", "note": None,
-                "tone": "entry", "package": "demo",
-            }],
-        }),
+        json.dumps(
+            {
+                "canvas": [600, 400],
+                "zones": [],
+                "edges": [],
+                "nodes": [
+                    {
+                        "id": "demo",
+                        "x": 10,
+                        "y": 10,
+                        "w": 100,
+                        "h": 40,
+                        "label": "demo",
+                        "sub": "",
+                        "note": None,
+                        "tone": "entry",
+                        "package": "demo",
+                    }
+                ],
+            }
+        ),
     )
-    _write(root / "design" / "overlay.json", '{"nodes": [], "edges": [], "annotations": {}}')
+    _write(
+        root / "design" / "overlay.json",
+        '{"nodes": [], "edges": [], "annotations": {}}',
+    )
     _write(root / "design" / "policy.json", '{"title": "demo", "root": "app"}')
     return root
 
@@ -85,10 +109,16 @@ def _config(project: Path) -> dict:
 def _seed(tmp: Path, project: Path) -> Path:
     seed = tmp / "seed"
     shutil.copytree(
-        PACK, seed,
+        PACK,
+        seed,
         ignore=shutil.ignore_patterns(
-            ".git", "tmp", "__pycache__", ".pytest_cache", "vendor",
-            "config/pack.local.json", "local",
+            ".git",
+            "tmp",
+            "__pycache__",
+            ".pytest_cache",
+            "vendor",
+            "config/pack.local.json",
+            "local",
         ),
     )
     _write(seed / "config" / "pack.json", json.dumps(_config(project), indent=2))
@@ -98,10 +128,13 @@ def _seed(tmp: Path, project: Path) -> Path:
     git(seed, "add", "-A")
     git(seed, "commit", "-m", "seed")
     remote = tmp / "remote.git"
-    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "init", "--bare", str(remote)], check=True, capture_output=True
+    )
     subprocess.run(
         ["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"],
-        check=True, capture_output=True,
+        check=True,
+        capture_output=True,
     )
     git(seed, "remote", "add", "origin", str(remote))
     git(seed, "push", "-u", "origin", "main")
@@ -109,14 +142,18 @@ def _seed(tmp: Path, project: Path) -> Path:
 
 
 def _clone(remote: Path, dest: Path) -> Path:
-    subprocess.run(["git", "clone", str(remote), str(dest)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "clone", str(remote), str(dest)], check=True, capture_output=True
+    )
     return dest
 
 
 def _update(pack: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(pack / "tools" / "update.py"), *args, "--pack", str(pack)],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
 
@@ -197,3 +234,66 @@ def test_apply_fast_forwards_and_keeps_null_design_data(tmp_path):
     state = json.loads((b / "local" / "harness.json").read_text())
     assert state["commit"] == target
     assert design.read_text() == before
+
+
+def test_apply_merges_before_running_upstream_migrations(tmp_path):
+    remote, b = _fixture(tmp_path)
+    a = _clone(remote, tmp_path / "a")
+    _write(
+        a / "migrations" / "0001_upstream.py",
+        "from pathlib import Path\n\n"
+        "def is_needed(pack, config):\n    return True\n\n"
+        "def apply(pack, config):\n"
+        "    out = Path(pack) / 'local' / 'upstream_ran'\n"
+        "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    out.write_text('yes', encoding='utf-8')\n",
+    )
+    git(a, "add", "-A")
+    git(a, "commit", "-m", "feat: add upstream migration")
+    git(a, "push")
+
+    result = _update(b, "apply", "--yes")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (b / "local" / "upstream_ran").read_text(encoding="utf-8") == "yes"
+    state = json.loads((b / "local" / "harness.json").read_text(encoding="utf-8"))
+    assert "0001_upstream" in state["migrations"]
+
+
+def test_apply_requires_allow_breaking_on_breaking_changelog(tmp_path):
+    remote, b = _fixture(tmp_path)
+    before = git(b, "rev-parse", "HEAD").stdout.strip()
+    a = _clone(remote, tmp_path / "a")
+    _write(
+        a / "CHANGELOG.md",
+        "# Changelog\n\n## 1.0.0\n- BREAKING CHANGE: dropped legacy flag\n",
+    )
+    _write(a / "VERSION", "1.0.0\n")
+    git(a, "add", "-A")
+    git(a, "commit", "-m", "feat!: release 1.0.0")
+    git(a, "push")
+
+    refused = _update(b, "apply", "--yes")
+    assert refused.returncode == 1
+    assert "--allow-breaking" in (refused.stdout + refused.stderr)
+    assert git(b, "rev-parse", "HEAD").stdout.strip() == before
+
+    allowed = _update(b, "apply", "--yes", "--allow-breaking")
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert git(b, "rev-parse", "HEAD").stdout.strip() != before
+
+
+def test_rollback_restores_prior_commit_and_state(tmp_path):
+    remote, b = _fixture(tmp_path)
+    before = git(b, "rev-parse", "HEAD").stdout.strip()
+    target = _upstream_commit(remote, tmp_path)
+
+    applied = _update(b, "apply", "--yes")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert git(b, "rev-parse", "HEAD").stdout.strip() == target
+
+    rolled = _update(b, "rollback")
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert git(b, "rev-parse", "HEAD").stdout.strip() == before
+    state = json.loads((b / "local" / "harness.json").read_text(encoding="utf-8"))
+    assert state["commit"] == before

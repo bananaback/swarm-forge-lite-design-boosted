@@ -30,29 +30,53 @@ def render(model_path: Path, out_path: Path, project: str = "") -> None:
     data = json.loads(model_path.read_text(encoding="utf-8"))
     title = data.get("title")
     if not isinstance(title, str) or not title.strip():
-        title = f"{project} — runtime architecture" if project else "runtime architecture"
+        title = (
+            f"{project} — runtime architecture" if project else "runtime architecture"
+        )
     width, height = data["canvas"]
     boxes = {
-        n["id"]: (n["x"], n["y"], n["w"], n["h"], n["label"], n["sub"], n["note"], n["tone"])
+        n["id"]: (
+            n["x"],
+            n["y"],
+            n["w"],
+            n["h"],
+            n["label"],
+            n["sub"],
+            n["note"],
+            n["tone"],
+        )
         for n in data["nodes"]
     }
     edges = [
-        (e["from"], e["side"], e["to"], e["to_side"], e["kind"], e["label"], e["dx"], e["dy"])
+        (
+            e["from"],
+            e["side"],
+            e["to"],
+            e["to_side"],
+            e["kind"],
+            e["label"],
+            e["dx"],
+            e["dy"],
+        )
         for e in data["edges"]
     ]
 
-    def anchor(box_id: str, side: str) -> tuple[float, float]:
-        zone = next((z for z in data["zones"] if z.get("id") == box_id), None)
-        if zone is not None:
-            x, y, w, h = zone["x"], zone["y"], zone["w"], zone["h"]
-            return {"top": (x + w / 2, y), "bottom": (x + w / 2, y + h)}[side]
-        x, y, w, h = boxes[box_id][:4]
+    def _rect_anchor(
+        x: float, y: float, w: float, h: float, side: str
+    ) -> tuple[float, float]:
         return {
             "top": (x + w / 2, y),
             "bottom": (x + w / 2, y + h),
             "left": (x, y + h / 2),
             "right": (x + w, y + h / 2),
         }[side]
+
+    def anchor(box_id: str, side: str) -> tuple[float, float]:
+        zone = next((z for z in data["zones"] if z.get("id") == box_id), None)
+        if zone is not None:
+            return _rect_anchor(zone["x"], zone["y"], zone["w"], zone["h"], side)
+        x, y, w, h = boxes[box_id][:4]
+        return _rect_anchor(x, y, w, h, side)
 
     parts = [
         f'<svg viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" role="img" '
@@ -85,7 +109,7 @@ def render(model_path: Path, out_path: Path, project: str = "") -> None:
         )
         if label:
             labels.append(((x1 + x2s) / 2 + dx, (y1 + y2s) / 2 + dy, label))
-    for box_id, (x, y, w, h, box_title, sub, note, tone) in boxes.items():
+    for _box_id, (x, y, w, h, box_title, sub, note, tone) in boxes.items():
         fill, stroke = TONES[tone]
         parts.append(
             f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="9" fill="{fill}" stroke="{stroke}" '
@@ -122,7 +146,7 @@ def render(model_path: Path, out_path: Path, project: str = "") -> None:
 <p>One box per subsystem, solid arrows for data or calls, dashed for seams. The runtime model is authored; the page is generated. Edit it through <code>arch runtime</code>, never here.</p>
 {svg}
 <footer>
-  <p>Generated from the selected project's <code>architecture/&lt;project&gt;/runtime.json</code> — {len(boxes)} subsystems, {len(edges)} edges. Edit it through <code>arch runtime</code>; never edit this page.</p>
+  <p>Generated from the selected project's <code>design/runtime.json</code> — {len(boxes)} subsystems, {len(edges)} edges. Edit it through <code>arch runtime</code>; never edit this page.</p>
 </footer>
 </body></html>
 """

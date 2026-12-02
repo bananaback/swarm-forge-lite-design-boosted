@@ -136,7 +136,8 @@
             "domain/control",
             "domain/refused.py",
             "adapters/mqtt.py",
-            "workers/control_worker.py"
+            "workers/control_worker.py",
+            "workers/usb_camera_watcher.py"
           ]
         },
         {

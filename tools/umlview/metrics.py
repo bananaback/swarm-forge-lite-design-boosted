@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from edn import loads
 import json
+from pathlib import Path
 
 from edn import loads
 from model import CRAP_RED, Model, Node, Summary, crap_risk, summarize
@@ -19,20 +17,63 @@ def _entries(path: Path) -> list[dict]:
     return list(entries or [])
 
 
+def _split_class_tail(parts: list[str]) -> tuple[list[str], str | None]:
+    """Split module parts from optional class / nested class suffix."""
+    class_idx = next(
+        (idx for idx, part in enumerate(parts) if part and part[:1].isupper()),
+        None,
+    )
+    if class_idx is None:
+        return parts, None
+    return parts[:class_idx], ".".join(parts[class_idx:])
+
+
 def _module_of(namespace: str, package: str, prefix: str) -> tuple[str, str | None]:
-    """Split ``...app.pipeline.a.b.ClassName`` into module id and class name."""
+    """Resolve both legacy (``...app.a.b.Cls``) and relative (``app.a.b.Cls``) namespaces."""
+    ns = namespace.lstrip(".")
+    relative: str | None = None
     marker = f".{package}."
-    position = namespace.rfind(marker)
-    if position < 0:
+    if marker in namespace:
+        position = namespace.rfind(marker)
+        relative = namespace[position + len(marker) :]
+    elif ns == package:
+        relative = ""
+    elif ns.startswith(package + "."):
+        relative = ns[len(package) + 1 :]
+    elif package == "src" and ns:
+        relative = ns
+    else:
         return "", None
-    relative = namespace[position + len(marker) :]
-    parts = relative.split(".")
-    class_name = parts[-1] if parts and parts[-1][:1].isupper() else None
-    module_parts = parts[:-1] if class_name else parts
-    module = ".".join([package, *module_parts])
+
+    parts = [p for p in relative.split(".") if p]
+    module_parts, class_name = _split_class_tail(parts)
+    if package == "src":
+        module = ".".join(module_parts)
+    else:
+        module = ".".join([package, *module_parts]) if module_parts else package
     if prefix and module.startswith(prefix + "."):
         module = module[len(prefix) + 1 :]
     return module, class_name
+
+
+def _lookup_node(
+    index: dict[str, Node], module: str, namespace: str, package: str, prefix: str
+) -> tuple[Node | None, str | None]:
+    if module in index:
+        return index[module], module
+    init_id = f"{module}.__init__" if module else "__init__"
+    if init_id in index:
+        return index[init_id], init_id
+    # Fallback: match relative namespace directly (e.g. when source_root is "src")
+    parts = [p for p in namespace.lstrip(".").split(".") if p]
+    mod_parts, _class_name = _split_class_tail(parts)
+    direct = ".".join(mod_parts)
+    if prefix and direct.startswith(prefix + "."):
+        direct = direct[len(prefix) + 1 :]
+    for cand in (direct, f"{direct}.__init__", f"{package}.{direct}"):
+        if cand in index:
+            return index[cand], cand
+    return None, None
 
 
 def attach(model: Model, metrics_path: Path, package: str) -> int:
@@ -43,7 +84,7 @@ def attach(model: Model, metrics_path: Path, package: str) -> int:
         namespace = str(entry.get("namespace", ""))
         name = str(entry.get("name", ""))
         module, class_name = _module_of(namespace, package, model.prefix)
-        node = index.get(module)
+        node, _ = _lookup_node(index, module, namespace, package, model.prefix)
         if node is None:
             continue
         qualified = f"{class_name}.{name}" if class_name else name
@@ -54,7 +95,9 @@ def attach(model: Model, metrics_path: Path, package: str) -> int:
             if op.name == qualified:
                 node.ops[at] = type(op)(
                     name=qualified,
-                    cc=entry.get("complexity"),
+                    cc=entry.get("complexity")
+                    if entry.get("complexity") is not None
+                    else entry.get("cc"),
                     coverage=coverage,
                     crap=entry.get("crap"),
                 )
@@ -110,10 +153,10 @@ def attach_mutation(model: Model, mutate_dir: Path, package: str) -> int:
             continue
         namespace = str(document.get("namespace", ""))
         module, _ = _module_of(namespace, package, model.prefix)
-        node = index.get(module)
-        if node is None:
+        node, matched_id = _lookup_node(index, module, namespace, package, model.prefix)
+        if node is None or matched_id is None:
             continue
-        seen.add(module)
+        seen.add(matched_id)
         forms = {
             str(form.get("id", "")).split("/", 1)[-1]: form
             for form in document.get("forms") or []

@@ -1,14 +1,14 @@
 # Install
 
 Two ways to install this pack for a project. Both end at the same green
-`doctor`. Part 1 is for an agent; Part 2 is for a human with no agent around.
+`sf doctor`. Part 1 is for an agent; Part 2 is for a human with no agent around.
 
 ---
 
 ## Part 1 — for an agent
 
 You are installing the harness for one project. Do not guess a path, and do not
-start work until `doctor` exits 0.
+start work until `sf doctor` exits `0`.
 
 1. **Inspect.** Ask the operator for the project path, then run:
 
@@ -37,13 +37,14 @@ start work until `doctor` exits 0.
    python3 tools/install.py apply --answers install.json
    ```
 
-   `apply` never prompts, never overwrites an existing design file, and adds the
-   local config line to `.gitignore`.
+   `apply` writes `config/pack.local.json` (never tracked legacy `config/pack.json`),
+   never prompts, never overwrites an existing design file, and keeps local
+   config gitignored.
 
 5. **Prove it.**
 
    ```sh
-   python3 tools/doctor.py --project <name>
+   python3 tools/sf.py doctor --project <name>
    ```
 
    Report every `fail` row with its remedy, and the exit status. A warning is
@@ -51,11 +52,12 @@ start work until `doctor` exits 0.
 
 6. **Hand over.** Tell the operator what was created, where the design folder is,
    and the one thing a human must still write: the project's environment record
-   (`PROJECT.md`).
+   (`PROJECT.md`). Projects may also check in optional `.swarmforge.json`
+   defaults layered beneath `config/pack.local.json`.
 
-Never do these: guess a path; edit `config/pack.json` (the tracked legacy file);
-overwrite an existing `design/` file; run `apply` without a dry run on a tree
-that already has a config for another project.
+Never do these: guess a path; edit tracked `config/pack.json`; overwrite an
+existing `design/` file; run `apply` without a dry run on a tree that already
+has a config for another project.
 
 ---
 
@@ -72,17 +74,16 @@ Read the brief. Answer the `missing` rows by editing the skeleton, then:
 ```sh
 python3 tools/install.py apply --answers install.json --dry-run
 python3 tools/install.py apply --answers install.json
-python3 tools/doctor.py --project <name>
+python3 tools/sf.py doctor --project <name>
 ```
 
 What you should see: `ok` for the config, the project tree, the design folder,
-every declared spec and the capabilities your gates need; `warn` for things that
-do not block (an uncommitted harness, a missing optional policy); `fail` for a
-path that does not exist.
+every declared spec, toolchains, and the capabilities your gates need; `warn`
+for non-blocking items (an uncommitted harness, a missing optional policy);
+`fail` for a missing required path.
 
-Reading a failure: the row names the exact path and the key that produced it.
-Fix the key in `config/pack.local.json` and run `doctor` again — it is safe to
-repeat.
+Reading a failure: the row names the exact path and key. Fix the key in
+`config/pack.local.json` and run `sf doctor` again — it is safe to repeat.
 
 If you want the design folder inside the repository, keep `design_root`; if the
 repository will not take new folders, set it to a pack-relative path and note

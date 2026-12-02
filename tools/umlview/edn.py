@@ -70,6 +70,8 @@ class _Reader:
         self._at = 0
 
     def next(self):
+        if self._at >= len(self._tokens):
+            raise ValueError("unexpected end of EDN")
         token = self._tokens[self._at]
         self._at += 1
         return token
@@ -90,7 +92,10 @@ class _Reader:
         if opener == "{":
             result = {}
             while True:
-                kind, raw = self.peek()
+                token = self.peek()
+                if token is None:
+                    raise ValueError("unterminated EDN map")
+                kind, raw = token
                 if kind == "bracket" and raw == closing:
                     self.next()
                     return result

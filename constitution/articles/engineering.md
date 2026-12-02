@@ -9,6 +9,9 @@
 - Adapters must not reimplement a domain question. If a high-level module
   already answers it, call that module and translate the result.
 - Keep tests separate from test helpers.
+- Preserve Uncle Bob boundaries: Dependency Rule (`core` never depends on
+  `shell`), Acyclic Dependencies Principle (zero module/package/class cycles),
+  Stable Dependencies Principle, and Stable Abstractions Principle.
 
 ## Behavior Before Code
 
@@ -19,10 +22,11 @@
 
 ## Acceptance Pipeline
 
-- Gherkin is the behavioral specification. Its tools come from the Acceptance
-  Pipeline Specification, vendored under `tools/shared/aps/`.
-- Normal run: `gherkin-parser` → JSON IR → `gherkin-ir-dry-checker` →
-  project acceptance generator → generated tests → project runner.
+- Gherkin is the behavioral specification. Its pure-Python stdlib tools live
+  under `tools/aps/` (via `python3 tools/sf.py spec check` or `python3 -m aps`).
+- Normal run: `python3 tools/sf.py spec check` (validates structural specs +
+  parses `.feature` → JSON IR → IR DRY check) → project acceptance generator →
+  generated tests → project runner (`python3 tools/sf.py gate acceptance`).
 - Keep generated acceptance tests separate from unit tests, and never edit
   generated files by hand.
 - Gherkin acceptance mutation and language mutation are **not part of this
@@ -30,22 +34,24 @@
 
 ## Navigation
 
-- Locate code before you read it: query the index if one covers the tree,
-  otherwise search a named path. A broad recursive sweep is never the first move.
+- Locate code before reading it: query the project's code index if one covers
+  the tree, otherwise search a named file or subtree. A broad recursive sweep
+  is never the first move.
 - Widen only on a miss on the named path.
 
 ## Verification
 
-- Run every command from the project root, exactly as written in
-  `tools/README.md`. Do not invent proxies, and do not treat a homegrown script
-  as one of the named tools.
-- Clean means the command exits 0. Findings printed by an analysis tool are
-  advisory — report the counts, do not edit code to silence them unless the task
-  asks for that.
-- Run heavy tools one at a time. Never run lint, tests, duplicate analysis, and
-  CRAP concurrently.
-- Format the files you touch. If a file was never formatted, say so in your
-  report: a whole-file reformat buries the functional change inside noise.
+- Run project gates via `python3 tools/sf.py gate <name>` (with `PACK_PROJECT`
+  and `SWARM_WB` set when inside a workbench), following `tools/README.md`. Do
+  not invent proxies or treat a homegrown script as one of the named gates.
+- Clean means the command exits `0`. Advisory analysis findings are reported
+  with their counts; do not edit code merely to silence advisory warnings.
+- Inside a single workbench, run heavy gates one at a time. Concurrent gate runs
+  are safe only across disjoint `write_scope` tasks with separate `$SWARM_WB`
+  workbenches.
+- Format the files you touch (`sf gate format_check`). If an existing file was
+  unformatted, note it in your report rather than burying a small functional
+  change inside a whole-file reformat.
 - A claim of green requires the exact command and its exit status. A count is
   not a verdict.
 
@@ -55,5 +61,5 @@
 - Replace a bare `except:` with the narrowest exception you can name. If you
   cannot name one, use `except Exception` and say why; never `BaseException`.
 - Do not edit analysis manifests or reports by hand.
-- Before relying on an unfamiliar command, read `tools/README.md` or its
-  `--help`.
+- Before relying on an unfamiliar command, read `tools/README.md` or run
+  `python3 tools/sf.py <command> --help`.

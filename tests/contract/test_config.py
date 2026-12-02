@@ -17,7 +17,7 @@ import pytest
 PACK = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACK / "tools" / "shared"))
 
-import packconfig  # noqa: E402
+import packconfig
 
 
 def _write_config(path: Path, **projects) -> Path:
@@ -122,9 +122,7 @@ def test_env_reports_the_project_owned_design_folder(run_tool, tmp_path):
 
 
 def test_env_warns_about_the_legacy_design_folder(run_tool, tmp_path):
-    config = _write_config(
-        tmp_path / "config" / "pack.json", demo=_project(tmp_path)
-    )
+    config = _write_config(tmp_path / "config" / "pack.json", demo=_project(tmp_path))
 
     result = run_tool(
         "tools/design/arch.py",
@@ -186,3 +184,92 @@ def test_paths_fall_back_to_the_legacy_design_files(tmp_path, monkeypatch):
     assert paths.LEGACY_DESIGN is True
     assert paths.DESIGN.name == "design.json"
     assert paths.POLICY.name == "umlview.json"
+
+
+def test_project_swarmforge_json_layers_under_local_config(tmp_path):
+    proj = tmp_path / "demo"
+    (proj / "app").mkdir(parents=True)
+    (proj / ".swarmforge.json").write_text(
+        json.dumps(
+            {
+                "unit_paths": "tests/from_proj",
+                "baseline_file": "baseline.json",
+                "gates": {"unit": ["pytest"], "extra": ["echo", "hi"]},
+                "thresholds": {"crap": 8},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_config(
+        tmp_path / "config" / "pack.local.json",
+        demo=_project(
+            tmp_path,
+            unit_paths="tests/from_local",
+            gates={"unit": ["uv", "run", "pytest"]},
+        ),
+    )
+
+    loaded = packconfig.load(tmp_path)
+    demo = loaded["projects"]["demo"]
+
+    assert demo["unit_paths"] == "tests/from_local"
+    assert demo["baseline_file"] == "baseline.json"
+    assert demo["gates"]["unit"] == ["uv", "run", "pytest"]
+    assert demo["gates"]["extra"] == ["echo", "hi"]
+    assert loaded["thresholds"]["crap"] == 8
+
+
+def test_swarm_wb_redirects_artifacts_root_and_gate_paths(tmp_path, monkeypatch):
+    _write_config(
+        tmp_path / "config" / "pack.local.json",
+        demo=_project(
+            tmp_path,
+            gates={
+                "coverage": [
+                    "coverage",
+                    "run",
+                    "--data-file",
+                    "<PACK>/tmp/demo/.coverage",
+                ]
+            },
+        ),
+    )
+    monkeypatch.setenv("SWARM_WB", "wb-42")
+
+    loaded = packconfig.load(tmp_path)
+    expected = str((tmp_path / "tmp" / "wb" / "wb-42" / "artifacts").resolve())
+
+    assert loaded["projects"]["demo"]["artifacts_root"] == expected
+    assert (
+        loaded["projects"]["demo"]["gates"]["coverage"][-1] == f"{expected}/.coverage"
+    )
+
+
+def test_select_auto_detects_project_from_cwd(tmp_path, monkeypatch):
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    root = tmp_path / "repo"
+    (root / "svc_a" / "app").mkdir(parents=True)
+    (root / "svc_b" / "app").mkdir(parents=True)
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc_a={
+            "project_root": str(root),
+            "source_roots": ["svc_a/app"],
+            "gates_cwd": "svc_a",
+        },
+        svc_b={
+            "project_root": str(root),
+            "source_roots": ["svc_b/app"],
+            "gates_cwd": "svc_b",
+        },
+    )
+    config = packconfig.load(tmp_path)
+
+    assert packconfig.select(config, pack=tmp_path, cwd=root / "svc_b" / "app") == (
+        "svc_b",
+        "cwd",
+    )
+    assert packconfig.select(config, pack=tmp_path, cwd=root) == (
+        "svc_a",
+        "default_project",
+    )

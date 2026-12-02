@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "shared"))
 
-pytest.importorskip("tree_sitter_language_pack")
-
-from dryer import cli  # noqa: E402
+cli = importlib.import_module("dryer.cli")
 
 DUPLICATE = """\
 def alpha(value):
@@ -29,13 +26,20 @@ class Other:
 
 
 def _run(root: Path, threshold: str) -> int:
-    return cli.run([
-        "--root", str(root),
-        "--source-root", str(root),
-        "--threshold", threshold,
-        "--min-lines", "2",
-        "--min-nodes", "2",
-    ])
+    return cli.run(
+        [
+            "--root",
+            str(root),
+            "--source-root",
+            str(root),
+            "--threshold",
+            threshold,
+            "--min-lines",
+            "2",
+            "--min-nodes",
+            "2",
+        ]
+    )
 
 
 def test_exits_2_when_a_pair_meets_the_threshold(tmp_path, capsys):

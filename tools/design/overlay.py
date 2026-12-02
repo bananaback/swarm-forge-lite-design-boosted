@@ -56,13 +56,22 @@ def remove_node(data: dict, node_id: str) -> bool:
 
 
 def add_edge(data: dict, edge: dict) -> None:
-    data["edges"] = [e for e in data["edges"] if (e["from"], e["to"]) != (edge["from"], edge["to"])]
+    data["edges"] = [
+        e for e in data["edges"] if (e["from"], e["to"]) != (edge["from"], edge["to"])
+    ]
     data["edges"].append(edge)
 
 
-def remove_edge(data: dict, source: str, target: str) -> bool:
+def remove_edge(
+    data: dict, source: str, target: str | None = None, *, edge_id: str | None = None
+) -> bool:
     before = len(data["edges"])
-    data["edges"] = [e for e in data["edges"] if (e["from"], e["to"]) != (source, target)]
+    if edge_id is not None and target is None:
+        data["edges"] = [e for e in data["edges"] if e.get("id") != edge_id]
+    else:
+        data["edges"] = [
+            e for e in data["edges"] if (e["from"], e["to"]) != (source, target)
+        ]
     return len(data["edges"]) != before
 
 
@@ -87,17 +96,28 @@ def diff(code_ids: set[str], code_edges: set[tuple[str, str]], data: dict) -> li
         if node["id"] in code_ids:
             rows.append(f"stale overlay: {node['id']} now exists in code")
         else:
-            rows.append(f"design-only: {node['id']} (since {node.get('since', '?')}, {age_days(node.get('since', ''))}d)")
+            rows.append(
+                f"design-only: {node['id']} (since {node.get('since', '?')}, {age_days(node.get('since', ''))}d)"
+            )
     for edge in data["edges"]:
         pair = (edge["from"], edge["to"])
         if pair in code_edges:
-            rows.append(f"stale overlay edge: {edge['from']} -> {edge['to']} now exists in code")
+            rows.append(
+                f"stale overlay edge: {edge['from']} -> {edge['to']} now exists in code"
+            )
         else:
-            rows.append(f"design-only edge: {edge['from']} -> {edge['to']} ({edge['kind']})")
+            rows.append(
+                f"design-only edge: {edge['from']} -> {edge['to']} ({edge['kind']})"
+            )
     return rows
 
 
-def validate(data: dict, code_ids: set[str], code_edges: set[tuple[str, str]], strict: bool = False) -> list[str]:
+def validate(
+    data: dict,
+    code_ids: set[str],
+    code_edges: set[tuple[str, str]],
+    strict: bool = False,
+) -> list[str]:
     problems = []
     ids = set(code_ids)
     for node in data["nodes"]:
@@ -105,7 +125,9 @@ def validate(data: dict, code_ids: set[str], code_edges: set[tuple[str, str]], s
         if cid in code_ids:
             problems.append(f"overlay node {cid} now exists in code; remove it")
         if node.get("stereotype", "class") not in VALID_STEREOTYPES:
-            problems.append(f"overlay node {cid}: bad stereotype {node.get('stereotype')!r}")
+            problems.append(
+                f"overlay node {cid}: bad stereotype {node.get('stereotype')!r}"
+            )
         if node.get("layer", "core") not in ("core", "shell"):
             problems.append(f"overlay node {cid}: bad layer {node.get('layer')!r}")
         if not node.get("subsystem"):
@@ -113,36 +135,85 @@ def validate(data: dict, code_ids: set[str], code_edges: set[tuple[str, str]], s
         ids.add(cid)
     for edge in data["edges"]:
         if edge["kind"] not in VALID_KINDS:
-            problems.append(f"overlay edge {edge['from']} -> {edge['to']}: bad kind {edge['kind']!r}")
+            problems.append(
+                f"overlay edge {edge['from']} -> {edge['to']}: bad kind {edge['kind']!r}"
+            )
         if edge["from"] not in ids:
             problems.append(f"overlay edge from unknown node {edge['from']}")
         if edge["to"] not in ids:
             problems.append(f"overlay edge to unknown node {edge['to']}")
         if (edge["from"], edge["to"]) in code_edges:
-            problems.append(f"overlay edge {edge['from']} -> {edge['to']} now exists in code; remove it")
+            problems.append(
+                f"overlay edge {edge['from']} -> {edge['to']} now exists in code; remove it"
+            )
         age = age_days(edge.get("since", ""))
         if strict and age > 14:
-            problems.append(f"overlay edge {edge['from']} -> {edge['to']} is {age}d old and still not implemented")
+            problems.append(
+                f"overlay edge {edge['from']} -> {edge['to']} is {age}d old and still not implemented"
+            )
     return problems
 
 
-def merge(classes: dict, edges: list[tuple[str, str, str]], data: dict, subsystem: str, make_class):
+def _resolve_key(classes: dict, class_id: str) -> str | None:
+    """Resolve an overlay class_id into *classes* by exact id or unambiguous module match."""
+    if class_id in classes:
+        return class_id
+    mod_prefix, _, name = class_id.rpartition(".")
+    matches = []
+    for key, info in classes.items():
+        if info.name != name:
+            continue
+        mod_dotted = info.module.replace("/", ".")
+        if f"{mod_dotted}.{info.name}" == class_id:
+            return key
+        if (
+            not mod_prefix
+            or mod_dotted == mod_prefix
+            or mod_dotted.startswith(mod_prefix + ".")
+        ):
+            matches.append(key)
+    return matches[0] if len(matches) == 1 else None
+
+
+def merge(
+    classes: dict,
+    edges: list[tuple[str, str, str]],
+    data: dict,
+    subsystem: str,
+    make_class,
+):
     """Fold the overlay entries of one subsystem into a scanned model."""
+    node_subsystems = {
+        node["id"]: node.get("subsystem")
+        for node in data.get("nodes", [])
+        if node.get("id")
+    }
     for node in data["nodes"]:
         if node.get("subsystem") != subsystem:
             continue
-        name = node["id"].rsplit(".", 1)[-1]
-        if name in classes:
+        cid = node["id"]
+        name = cid.rsplit(".", 1)[-1]
+        if cid in classes or _resolve_key(classes, cid) is not None:
             continue
-        classes[name] = make_class(node, name)
-    known = set(classes)
+        key = cid if any("." in k for k in classes) else name
+        classes[key] = make_class(node, name)
     for edge in data["edges"]:
-        src = edge["from"].rsplit(".", 1)[-1]
-        dst = edge["to"].rsplit(".", 1)[-1]
-        if src in known and dst in known:
+        src_sub = node_subsystems.get(edge["from"])
+        dst_sub = node_subsystems.get(edge["to"])
+        if (src_sub and src_sub != subsystem) or (dst_sub and dst_sub != subsystem):
+            continue
+        src = _resolve_key(classes, edge["from"])
+        dst = _resolve_key(classes, edge["to"])
+        if src is not None and dst is not None:
             edges.append((src, dst, edge["kind"]))
     for class_id, meta in data.get("annotations", {}).items():
-        name = class_id.rsplit(".", 1)[-1]
-        if name in classes and meta.get("layer"):
-            classes[name].layer_override = meta["layer"]
+        node_sub = node_subsystems.get(class_id)
+        if node_sub and node_sub != subsystem:
+            continue
+        key = _resolve_key(classes, class_id)
+        if key is not None:
+            if meta.get("layer"):
+                classes[key].layer_override = meta["layer"]
+            if meta.get("note"):
+                classes[key].note = meta["note"]
     return classes, edges

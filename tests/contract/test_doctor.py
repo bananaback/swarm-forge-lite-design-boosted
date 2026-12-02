@@ -10,7 +10,9 @@ PACK = Path(__file__).resolve().parents[2]
 
 
 def _doctor():
-    spec = importlib.util.spec_from_file_location("doctor", PACK / "tools" / "doctor.py")
+    spec = importlib.util.spec_from_file_location(
+        "doctor", PACK / "tools" / "doctor.py"
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -76,7 +78,9 @@ def test_a_missing_project_tree_is_a_failure(tmp_path):
 
     rows = _doctor().run(pack, config, "demo")
 
-    assert any(status == "fail" and "project tree missing" in text for status, text in rows)
+    assert any(
+        status == "fail" and "project tree missing" in text for status, text in rows
+    )
 
 
 def test_an_invalid_config_is_a_failure(tmp_path):
@@ -95,8 +99,21 @@ def test_a_git_checkout_reports_its_state(tmp_path):
     subprocess.run(["git", "init", "-q", str(pack)], check=True)
     subprocess.run(["git", "-C", str(pack), "add", "-A"], check=True)
     subprocess.run(
-        ["git", "-C", str(pack), "-c", "user.name=t", "-c", "user.email=t@e",
-         "-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"],
+        [
+            "git",
+            "-C",
+            str(pack),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ],
         check=True,
     )
 
@@ -128,3 +145,72 @@ def test_main_returns_one_on_a_blocking_failure(tmp_path, monkeypatch, capsys):
 
     assert doctor.main([]) == 1
     assert "fail" in capsys.readouterr().out
+
+
+def test_builtin_capabilities_are_ok_without_bb_or_treesitter(tmp_path):
+    pack, config = _fixture(tmp_path)
+
+    rows = _doctor().run(pack, config, "demo")
+    cap_rows = {text: status for status, text in rows if "capability" in text}
+
+    assert any(
+        "gherkin" in text and status == "ok" for text, status in cap_rows.items()
+    )
+    assert any(
+        "duplication" in text and status == "ok" for text, status in cap_rows.items()
+    )
+
+
+def test_configured_toolchains_are_validated(tmp_path):
+    import sys
+
+    pack, config = _fixture(tmp_path)
+    config["toolchains"] = {"ok_tc": {"python": sys.executable}}
+    config["projects"]["demo"]["toolchain"] = "ok_tc"
+    rows = _doctor().run(pack, config, "demo")
+    assert [text for status, text in rows if status == "fail"] == []
+
+    config["toolchains"]["ok_tc"]["ruff"] = str(tmp_path / "missing-ruff")
+    rows_bad = _doctor().run(pack, config, "demo")
+    assert any(status == "fail" and "missing-ruff" in text for status, text in rows_bad)
+
+
+def test_doctor_main_text_and_warnings_for_missing_env_toolchain_and_legacy_design(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+
+    pack, config = _fixture(tmp_path)
+    (pack / "PROJECT.md").unlink()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    config["toolchains"] = {
+        "tc": {
+            "python": sys.executable,
+            "extra_path": [str(bin_dir), str(tmp_path / "missing_bin")],
+            "uv_cache": str(tmp_path / "uv_cache"),
+        }
+    }
+    config["projects"]["demo"]["toolchain"] = "tc"
+    del config["projects"]["demo"]["design_root"]
+    config["projects"]["demo"]["specs"] = {}
+    (pack / "config" / "pack.json").write_text(json.dumps(config), encoding="utf-8")
+
+    doctor = _doctor()
+    monkeypatch.setattr(doctor, "PACK", pack)
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    # Non-json output reports failures (empty specs) and warnings (PROJECT.md, legacy design, missing extra_path)
+    assert doctor.main(["--project", "demo"]) == 1
+    out = capsys.readouterr().out
+    assert "PROJECT.md: missing" in out
+    assert "legacy pack path" in out
+    assert "specs: none declared" in out
+
+    # Unknown toolchain & ConfigError in main
+    config["projects"]["demo"]["toolchain"] = "ghost"
+    rows = doctor.run(pack, config, "demo")
+    assert any(status == "fail" and "not defined" in text for status, text in rows)
+
+    assert doctor.main(["--project", "unknown_proj"]) == 1
+    assert "doctor:" in capsys.readouterr().err

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+_PACK = Path(__file__).resolve().parents[2]
+if str(_PACK) not in sys.path:
+    sys.path.append(str(_PACK))
+
 from model import KIND_DEPENDENCY, Edge, Node
+from tools.arch.validate import rank_of, ranks
 
 
 class PolicyError(RuntimeError):
@@ -30,6 +36,10 @@ class Policy:
     packages: list[dict] = field(default_factory=list)
     diagrams: list[dict] = field(default_factory=list)
     hierarchical: bool = False
+    strict_unranked: bool = False
+    forbid_foreign_in: dict[str, list[str]] = field(default_factory=dict)
+    check_cycles: bool = False
+    sdp_check: bool = False
 
     @property
     def is_hierarchical(self) -> bool:
@@ -46,7 +56,7 @@ class Policy:
         return cls(**{key: value for key, value in data.items() if key in known})
 
     def write(self, path: Path) -> None:
-        payload = {
+        payload: dict = {
             "title": self.title,
             "root": self.root,
             "prefix": self.prefix,
@@ -59,7 +69,16 @@ class Policy:
             "proposals": self.proposals,
             "packages": self.packages,
             "diagrams": self.diagrams,
+            "hierarchical": self.hierarchical,
         }
+        if self.strict_unranked:
+            payload["strict_unranked"] = True
+        if self.forbid_foreign_in:
+            payload["forbid_foreign_in"] = self.forbid_foreign_in
+        if self.check_cycles:
+            payload["check_cycles"] = True
+        if self.sdp_check:
+            payload["sdp_check"] = True
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -69,30 +88,9 @@ def segment(module_id: str) -> str:
     return module_id.split(".", 1)[0]
 
 
-def ranks(levels: list[list[str]]) -> dict[str, int]:
-    """Top-level segment -> rank. Smaller is inner, exactly as the original."""
-    table: dict[str, int] = {}
-    for value, group in enumerate(levels):
-        for name in group:
-            table[name] = value
-    return table
-
-
-def rank_of(node_id: str, table: dict[str, int]) -> int | None:
-    """Rank for an id: the exact key, else the longest dotted prefix."""
-    parts = node_id.split(".")
-    for depth in range(len(parts), 0, -1):
-        found = table.get(".".join(parts[:depth]))
-        if found is not None:
-            return found
-    return None
-
-
 def omitted(node_id: str, omit: list[str]) -> bool:
     """True when the id is listed in omit or sits under a listed component."""
-    return any(
-        node_id == entry or node_id.startswith(entry + ".") for entry in omit
-    )
+    return any(node_id == entry or node_id.startswith(entry + ".") for entry in omit)
 
 
 def apply_edge_kinds(edges: list[Edge], edge_kinds: dict[str, str]) -> None:
@@ -104,20 +102,23 @@ def apply_edge_kinds(edges: list[Edge], edge_kinds: dict[str, str]) -> None:
 
 
 def validate(
-    nodes: list[Node], edges: list[Edge], levels: list[list[str]]
+    nodes: list[Node],
+    edges: list[Edge],
+    levels: list[list[str]],
+    *,
+    all_kinds: bool = False,
 ) -> list[Edge]:
-    """Mark violating dependency edges, exactly as the original does.
+    """Mark violating dependency edges against *levels*.
 
-    A dependency violates when both ends have a rank and the source rank is
-    strictly smaller than the target rank. Same rank is allowed; any other
-    kind is never compared. Hierarchical policies place every namespace in the
-    tree, so the original reports no unassigned classes for them.
+    When ``all_kinds=True`` (the Uncle Bob Dependency Rule), every edge kind is
+    checked — ``edge_kinds`` overrides never exempt an inner -> outer dependency.
+    ``all_kinds=False`` is retained only for legacy ``selftest.py`` parity.
     """
     table = ranks(levels)
     violations: list[Edge] = []
     for edge in edges:
         edge.violating = False
-        if edge.kind != KIND_DEPENDENCY:
+        if not all_kinds and edge.kind != KIND_DEPENDENCY:
             continue
         source_rank = rank_of(edge.src, table)
         target_rank = rank_of(edge.dst, table)

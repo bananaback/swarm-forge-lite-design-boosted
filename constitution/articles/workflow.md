@@ -1,26 +1,32 @@
 # Workflow Rules
 
-## Shared Codebase
+## Single Checkout & Workbenches
 
-- Every role works in the one project directory named by
-  `config/pack.json` → `project_root`.
-- There is no worktree, no per-role branch, and no copy of the code. The files a
-  role edits are the files the next role reads.
-- Roles run one at a time. The orchestrator dispatches them; the code is only
-  ever in one place.
-- Work only on the files your role owns. Another role's change is not yours to
-  fix, revert, or reformat.
+- Every role works in the one project directory resolved from
+  `config/pack.local.json` → `project_root` (legacy `config/pack.json` fallback
+  is read-only).
+- **No git worktrees, no per-role branches, and no code copies.** Git worktrees
+  are intentionally absent.
+- Parallel waves run on the single shared checkout using strictly disjoint
+  `write_scope` locks on the Swarm Board (`local/boards/<goal-id>/`) plus
+  isolated per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<task-id>/`
+  via `python3 tools/sf.py wb create`).
+- Within one task, roles run sequentially (`coder` → `test-reviewer` →
+  `refactorer` → `architect`); the files one role edits are the files the next
+  role reads.
+- Work only on files in your task's `write_scope` / `test_scope`. Another task
+  or owner's change is not yours to fix, revert, or reformat.
 - If the project directory is missing, stop and report. If a file you are about
-  to write already holds changes nobody in this chain made, stop and report that
-  file. Unrelated changes elsewhere do not block you, and a read-only task never
-  blocks on them.
+  to write holds unexpected edits outside this task's scope, stop and report
+  that file. Unrelated changes elsewhere do not block you, and a read-only task
+  never blocks on them.
 
 ## Commits
 
-- **The operator owns commits.** A role never runs `git commit` unless the
-  operator's current request explicitly asks for one.
-- Handoff is not a commit and not a copy. The next role works on the same files
-  and reads your changes directly; there is nothing to merge.
+- **The operator owns commits.** A role never runs `git commit` or `git push`
+  unless the operator's current request explicitly asks for one.
+- Handoff is not a commit and not a copy. The next role reads the scoped files
+  directly on the shared checkout; there is nothing to merge.
 - When the operator does ask for a commit, follow the Angular commit convention:
 
   ```text
@@ -42,8 +48,8 @@
   | `revert` | undoing an earlier commit |
 
   - **Subject**: imperative, lower case, no trailing period, 72 characters or fewer.
-  - **Scope**: the subsystem or area, lower case — `safety-rule-engine`, `docs`,
-    `tools`, `detector`.
+  - **Scope**: the subsystem or area, lower case — `auth`, `docs`, `tools`,
+    `parser`.
   - **Body**: why, not what. Wrap at 72. Omit it when the subject says enough.
   - **Breaking change**: add `BREAKING CHANGE: <what breaks>` as the last
     paragraph.
@@ -54,11 +60,15 @@
 - To undo a role's work before it is committed, revert only the files that role
   reported. Never discard another role's changes.
 
-## Scratch Files
+## Scratch Files & Ephemeral Hot State
 
-- Use `$PROJECT/<artifacts root>` for drafts, IR, and dry-check reports.
-- Delete an artifact before you regenerate it. A file left by an earlier run is
-  indistinguishable from a fresh one, and can make a stale check look green.
+- Swarm Boards (`<PACK>/local/boards/<goal-id>/`), `$SWARM_WB` workbenches
+  (`<PACK>/tmp/wb/<task-id>/`), coverage data, receipts, and scratch reports
+  are ephemeral hot state — **not** permanent history.
+- Clean finished boards, workbenches, and scratch on operator sign-off with
+  `python3 tools/sf.py board clean <goal-id>` and
+  `python3 tools/sf.py clean --all` (`sf wb clean <task-id>` for single
+  workbenches) instead of accumulating stale state or deleting ad-hoc paths.
 - Do not use the system temporary directory, and do not leave scratch files in
   the project's tracked directories.
 

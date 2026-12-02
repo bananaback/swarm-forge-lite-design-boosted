@@ -6,24 +6,17 @@ dependency edges; anything else becomes a foreign library.
 
 from __future__ import annotations
 
-import ast
-from dataclasses import dataclass
+import sys
 from pathlib import Path
 
-from model import KIND_DEPENDENCY, KIND_RANK, Edge, Model, Node, Op
+_PACK = Path(__file__).resolve().parents[2]
+if str(_PACK) not in sys.path:
+    sys.path.append(str(_PACK))
+
+from model import KIND_RANK, Edge, Model, Node, Op
 from policy import Policy, omitted
-
-SKIP_PARTS = {"__pycache__", ".git", ".venv", "node_modules", "build", "dist"}
-
-
-@dataclass
-class _Module:
-    name: str
-    path: Path
-    package: str
-    imports: list[str]
-    foreign: set[str]
-    ops: list[Op]
+from tools.arch.metrics import strip_prefix
+from tools.arch.scan import SKIP_PARTS, ScanResult, scan_sources
 
 
 def _module_name(package: str, relative: Path) -> str:
@@ -43,60 +36,6 @@ def _resolve_relative(current_package: str, level: int, module: str | None) -> s
     return base
 
 
-def _ops(tree: ast.Module) -> list[Op]:
-    ops: list[Op] = []
-
-    def walk(body, prefix: str) -> None:
-        for statement in body:
-            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                ops.append(Op(name=f"{prefix}{statement.name}"))
-            elif isinstance(statement, ast.ClassDef):
-                walk(statement.body, f"{prefix}{statement.name}.")
-
-    walk(tree.body, "")
-    return ops
-
-
-def _imports(
-    tree: ast.Module, package: str, known: dict[str, str], root_package: str
-) -> tuple[list[str], set[str]]:
-    targets: list[str] = []
-    foreign: set[str] = set()
-
-    def admit(candidate: str) -> None:
-        if candidate in known:
-            targets.append(candidate)
-            return
-        parent = candidate.rsplit(".", 1)[0]
-        if parent in known:
-            targets.append(parent)
-            return
-        internal = candidate == root_package or candidate.startswith(root_package + ".")
-        if not internal:
-            foreign.add(candidate.split(".", 1)[0])
-
-    for statement in ast.walk(tree):
-        if isinstance(statement, ast.Import):
-            for alias in statement.names:
-                admit(alias.name)
-        elif isinstance(statement, ast.ImportFrom):
-            module = statement.module or ""
-            if statement.level:
-                base = _resolve_relative(package, statement.level, module)
-            else:
-                base = module
-            if not base:
-                continue
-            admit(base)
-            for alias in statement.names:
-                admit(f"{base}.{alias.name}")
-    return targets, foreign
-
-
-def _module_of(path: Path, root: Path) -> Path:
-    return path.relative_to(root)
-
-
 def _collapse(names: set[str], prefixes: list[str]) -> list[str]:
     """Keep the longest listed foreign prefix under each import, as collapse-id does."""
     if not prefixes:
@@ -114,97 +53,119 @@ def _collapse(names: set[str], prefixes: list[str]) -> list[str]:
 
 
 def _merge_edges(edges: list[Edge]) -> list[Edge]:
-    """Keep the strongest kind per endpoint pair; a bundled violation survives."""
+    """Keep the strongest kind per endpoint pair; preserve existing flags."""
     merged: dict[tuple[str, str], Edge] = {}
     for edge in edges:
         key = (edge.src, edge.dst)
         kept = merged.get(key)
-        if kept is None or KIND_RANK.get(edge.kind, 0) > KIND_RANK.get(kept.kind, 0):
-            merged[key] = Edge(src=edge.src, dst=edge.dst, kind=edge.kind)
-    result = [merged[key] for key in sorted(merged)]
-    for edge in result:
-        edge.violating = edge.kind == KIND_DEPENDENCY
-    return result
+        if kept is None:
+            merged[key] = Edge(
+                src=edge.src,
+                dst=edge.dst,
+                kind=edge.kind,
+                violating=edge.violating,
+                type_only=edge.type_only,
+                lazy=edge.lazy,
+            )
+            continue
+        violating = bool(kept.violating or edge.violating)
+        type_only = bool(kept.type_only and edge.type_only)
+        lazy = bool(kept.lazy and edge.lazy)
+        kind = (
+            edge.kind
+            if KIND_RANK.get(edge.kind, 0) > KIND_RANK.get(kept.kind, 0)
+            else kept.kind
+        )
+        merged[key] = Edge(
+            src=edge.src,
+            dst=edge.dst,
+            kind=kind,
+            violating=violating,
+            type_only=type_only,
+            lazy=lazy,
+        )
+    return [merged[key] for key in sorted(merged)]
 
 
-def scan(root: Path, policy: Policy) -> Model:
-    """Read every module under the policy root and build the model."""
-    package = root.name
-    files = sorted(
-        path
-        for path in root.rglob("*.py")
-        if not SKIP_PARTS & set(path.parts) and path.name != "__init__.py"
-    )
-    if not files:
+def scan_with_raw(root: Path, policy: Policy) -> tuple[Model, ScanResult]:
+    """Scan *root* once via ``tools.arch.scan`` and return ``(Model, ScanResult)``."""
+    resolved = root.resolve()
+    if not resolved.exists() or not any(
+        not (SKIP_PARTS & set(p.parts)) for p in resolved.rglob("*.py")
+    ):
         raise FileNotFoundError(f"no Python modules under {root}")
 
-    known = {_module_name(package, _module_of(path, root)): str(path) for path in files}
+    raw = scan_sources(resolved)
+    if not raw.modules:
+        raise FileNotFoundError(f"no Python modules under {root}")
 
-    modules: list[_Module] = []
-    for path in files:
-        name = _module_name(package, _module_of(path, root))
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        package_name = name.rsplit(".", 1)[0] if "." in name else name
-        targets, foreign = _imports(tree, package_name, known, package)
-        modules.append(
-            _Module(
-                name=name,
-                path=path,
-                package=package_name,
-                imports=targets,
-                foreign=foreign,
-                ops=_ops(tree),
-            )
-        )
+    package = resolved.name
 
     def strip(name: str) -> str:
-        if policy.prefix and name.startswith(policy.prefix + "."):
-            return name[len(policy.prefix) + 1 :]
-        return name
+        return strip_prefix(name, policy.prefix)
 
-    kept = [module for module in modules if not omitted(strip(module.name), policy.omit)]
-    ids = {module.name: strip(module.name) for module in kept}
+    kept_mods = [
+        mod for mod in raw.modules.values() if not omitted(strip(mod.name), policy.omit)
+    ]
+    ids = {mod.name: strip(mod.name) for mod in kept_mods}
 
     nodes = [
-        Node(id=ids[module.name], ns=module.name, name=ids[module.name].rsplit(".", 1)[-1], ops=module.ops)
-        for module in kept
-        if ids[module.name]
+        Node(
+            id=ids[mod.name],
+            ns=mod.name,
+            name=ids[mod.name].rsplit(".", 1)[-1],
+            ops=[Op(name=op_name) for op_name in mod.ops],
+        )
+        for mod in sorted(kept_mods, key=lambda m: ids[m.name])
+        if ids[mod.name]
     ]
+
     edges: list[Edge] = []
-    seen: set[tuple[str, str]] = set()
-    foreign: set[str] = set()
-    foreign_links: list[tuple[str, str]] = []
-    for module in kept:
-        source = ids.get(module.name)
+    foreign_top: set[str] = set()
+    foreign_links: list[tuple[str, str, bool, bool]] = []
+
+    for mod_edge in raw.module_edges:
+        source = ids.get(mod_edge.src)
         if not source:
             continue
-        for target in module.imports:
-            destination = ids.get(target)
+        if not mod_edge.foreign:
+            destination = ids.get(mod_edge.dst)
             if not destination or destination == source:
                 continue
-            pair = (source, destination)
-            if pair in seen:
-                continue
-            seen.add(pair)
-            edges.append(Edge(src=source, dst=destination))
-        for name in module.foreign:
+            edges.append(
+                Edge(
+                    src=source,
+                    dst=destination,
+                    type_only=mod_edge.type_only,
+                    lazy=mod_edge.lazy,
+                )
+            )
+            continue
+
+        top_name = mod_edge.dst.split(".", 1)[0]
+        foreign_top.add(top_name)
+        if not policy.foreign:
+            foreign_links.append((source, top_name, mod_edge.type_only, mod_edge.lazy))
+        else:
             matches = [
                 prefix
                 for prefix in policy.foreign
-                if name == prefix or name.startswith(prefix + ".")
+                if mod_edge.dst == prefix
+                or mod_edge.dst.startswith(prefix + ".")
+                or top_name == prefix
+                or top_name.startswith(prefix + ".")
             ]
             if matches:
-                foreign_links.append((source, max(matches, key=len)))
-        foreign |= module.foreign
+                foreign_links.append(
+                    (source, max(matches, key=len), mod_edge.type_only, mod_edge.lazy)
+                )
 
-    collapsed = _collapse(foreign, policy.foreign)
+    collapsed = _collapse(foreign_top, policy.foreign)
     allowed = set(collapsed)
-    for source, target in foreign_links:
+    for source, target, tc, lz in foreign_links:
         if target in allowed:
-            pair = (source, target)
-            if pair not in seen:
-                seen.add(pair)
-                edges.append(Edge(src=source, dst=target))
+            edges.append(Edge(src=source, dst=target, type_only=tc, lazy=lz))
+
     foreign_nodes = [
         Node(id=name, ns=name, name=name, foreign=True) for name in collapsed
     ]
@@ -212,7 +173,8 @@ def scan(root: Path, policy: Policy) -> Model:
     omitted_pairs = {tuple(pair) for pair in policy.omit_edges if len(pair) == 2}
     if omitted_pairs:
         edges = [edge for edge in edges if (edge.src, edge.dst) not in omitted_pairs]
-    return Model(
+
+    model = Model(
         title=policy.title or package,
         prefix=policy.prefix,
         nodes=nodes,
@@ -222,3 +184,10 @@ def scan(root: Path, policy: Policy) -> Model:
         order=list(policy.order),
         levels=[list(level) for level in policy.levels],
     )
+    return model, raw
+
+
+def scan(root: Path, policy: Policy) -> Model:
+    """Read every module under the policy root and build the model."""
+    model, _ = scan_with_raw(root, policy)
+    return model

@@ -29,6 +29,53 @@
         }
       }
     },
+    "toolchains": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "python": {
+            "type": "string"
+          },
+          "ruff": {
+            "type": "string"
+          },
+          "cxx": {
+            "type": "string"
+          },
+          "cmake": {
+            "type": "string"
+          },
+          "uv_cache": {
+            "type": "string"
+          },
+          "extra_path": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "concurrency": {
+      "type": "object",
+      "properties": {
+        "max_agents": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pytest_workers_per_agent": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
     "projects": {
       "type": "object",
       "minProperties": 1,
@@ -113,6 +160,30 @@
           },
           "layer": {
             "type": "string"
+          },
+          "toolchain": {
+            "type": "string"
+          },
+          "baseline_file": {
+            "type": "string"
+          },
+          "crap_args": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "dry_args": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
