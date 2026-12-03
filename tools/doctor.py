@@ -129,7 +129,16 @@ def _toolchains(
             [*expanded_extra, os.environ.get("PATH", "")]
         ).strip(os.pathsep)
         resolved_tc = dict(tc)
-        for key in ("python", "ruff", "cxx", "cmake"):
+        for key in (
+            "python",
+            "ruff",
+            "cxx",
+            "cmake",
+            "clang_tidy",
+            "clang_format",
+            "cppcheck",
+            "nvcc",
+        ):
             raw = tc.get(key)
             if not raw:
                 continue
@@ -287,6 +296,16 @@ def run(pack: Path, config: dict, name: str) -> list[tuple[str, str]]:
     tc_rows, active_tc = _toolchains(pack, config, entry, project)
     rows.extend(tc_rows)
     rows.extend(_capabilities(entry, toolchain=active_tc))
+    remotes = config.get("remotes") or {}
+    if remotes:
+        selected_remote = str(entry.get("remote") or "").strip()
+        for rname, rcfg in remotes.items():
+            if isinstance(rcfg, dict):
+                container = rcfg.get("container")
+                guard = " [protected]" if rcfg.get("protected") else ""
+                marker = " (default)" if rname == selected_remote else ""
+                target = f"{rcfg.get('host', '?')}{':' + str(container) if container else ''}"
+                rows.append(_row("ok", f"remote {rname}{marker}: {target}{guard}"))
     rows.extend(_project_rows(pack, entry, name))
     rows.extend(_git(pack))
     return rows

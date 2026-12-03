@@ -89,3 +89,21 @@ Consumers never lose project data to an upgrade, so a rollback restores only
 the harness (`python3 tools/sf.py update rollback`, or checking out the previous
 tag and running `sf doctor`). The project's `design/` folder and specs stay
 untouched.
+
+### Selective Sync (Pulling & Pushing Improvements)
+
+Never overwrite local harness work blindly or skip review when syncing across
+project installs:
+
+- **Pulling selectively from upstream:**
+  1. `python3 tools/sf.py update check` (lists incoming commits + dirty/ahead state).
+  2. `python3 tools/sf.py update diff [--risk <docs|tests|behavior|migration>] [--path <p>]` (read exact incoming changes).
+  3. `python3 tools/sf.py update trial` (runs upstream `doctor` + `arch validate` in a disposable isolated trial checkout against live config).
+  4. If the branch is clean and fast-forwardable: `python3 tools/sf.py update apply --yes` (reversible via `rollback`).
+  5. If local commits or edits exist and you want only specific improvements:
+     - `python3 tools/sf.py update pick <paths...> --dry-run` (inspects `add`/`update`/`conflict-dirty` cleanly),
+     - review or merge any conflicting local edits manually, then run `python3 tools/sf.py update pick <paths...> --yes` (every overwritten file is backed up automatically under `local/backups/<timestamp>/`).
+- **Pushing improvements back upstream:**
+  1. `python3 tools/sf.py update upstream` (groups local ahead/dirty/untracked harness changes by risk and flags missing `VERSION` / `CHANGELOG.md` bumps).
+  2. Run `python3 tools/sf.py selftest --coverage` (exits `0`, `>= 90%`, zero project/host leaks).
+  3. Selectively stage tracked harness files only (never `config/pack.local.json`, `PROJECT.md`, `local/`, or `tmp/`) and commit/push on operator approval.

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import shutil
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[2]
 
 
 def _install():
-    spec = importlib.util.spec_from_file_location("install", PACK / "tools" / "install.py")
+    spec = importlib.util.spec_from_file_location(
+        "install", PACK / "tools" / "install.py"
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -94,7 +95,12 @@ def test_apply_is_idempotent(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
     root = _tree(tmp_path)
-    answers = {"name": "demo", "root": str(root), "source_roots": ["app"], "design_root": "design"}
+    answers = {
+        "name": "demo",
+        "root": str(root),
+        "source_roots": ["app"],
+        "design_root": "design",
+    }
 
     install.apply_answers(pack, answers)
     before = (root / "design" / "runtime.json").read_text()
@@ -109,7 +115,12 @@ def test_dry_run_writes_nothing(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
     root = _tree(tmp_path)
-    answers = {"name": "demo", "root": str(root), "source_roots": ["app"], "design_root": "design"}
+    answers = {
+        "name": "demo",
+        "root": str(root),
+        "source_roots": ["app"],
+        "design_root": "design",
+    }
 
     install.apply_answers(pack, answers, dry_run=True)
 
@@ -141,3 +152,58 @@ def test_a_missing_project_record_is_copied_from_the_example(tmp_path):
         pass
 
     assert not (pack / "PROJECT.md").exists()
+
+
+def test_detect_tooling_venv_and_native_sources(tmp_path):
+    install = _install()
+    root = _tree(tmp_path)
+    _write(root / "src" / "plugin.cpp", "int f() { return 0; }\n")
+    venv_py = root / ".venv" / "bin" / "python3"
+    _write(venv_py, '#!/bin/sh\necho \'{"pytest": true, "coverage": false}\'\n')
+    venv_py.chmod(0o755)
+
+    report = install.detect(root)
+    tooling = report["tooling"]
+    assert tooling["has_native"] is True
+    assert "gcc" in tooling["native_tools"]
+    assert tooling["selected_python"] == str(venv_py)
+    rendered = install.brief(report)
+    assert "## Tooling & Environment" in rendered
+    assert "native_tools" in rendered
+
+
+def test_apply_merges_toolchains_remotes_and_renders_project_md(tmp_path):
+    install = _install()
+    pack = _pack(tmp_path)
+    _write(
+        pack / "PROJECT.md.example",
+        "# Project\n| <name> | <project_root> | <source_roots> | <docs_root> | <design_root> | <artifacts_root> |\n",
+    )
+    root = _tree(tmp_path)
+    answers = {
+        "name": "demo",
+        "root": str(root),
+        "source_roots": ["app"],
+        "docs_root": "docs",
+        "design_root": "design",
+        "artifacts_root": "<PACK>/tmp/demo",
+        "toolchains": {"local": {"python": "/usr/bin/python3"}},
+        "remotes": {"gpu": {"host": "10.0.0.2", "protected": True}},
+    }
+
+    install.apply_answers(pack, answers)
+
+    cfg = json.loads((pack / "config" / "pack.local.json").read_text(encoding="utf-8"))
+    assert cfg["toolchains"]["local"]["python"] == "/usr/bin/python3"
+    assert cfg["remotes"]["gpu"]["host"] == "10.0.0.2"
+    assert "toolchains" not in cfg["projects"]["demo"]
+    assert "remotes" not in cfg["projects"]["demo"]
+
+    project_md = (pack / "PROJECT.md").read_text(encoding="utf-8")
+    assert "| demo |" in project_md
+    assert "<name>" not in project_md
+    assert "<project_root>" not in project_md
+
+    (pack / "PROJECT.md").write_text("# Custom keep\n", encoding="utf-8")
+    install.apply_answers(pack, answers)
+    assert (pack / "PROJECT.md").read_text(encoding="utf-8") == "# Custom keep\n"

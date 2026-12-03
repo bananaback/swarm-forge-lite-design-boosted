@@ -97,7 +97,18 @@ def test_sf_project_flag_forms_and_delegation(tmp_path, monkeypatch):
     assert Path(seen[-1][0][1]).name == "gate.py"
     assert seen[-1][0][2:] == ["lint", "--", "-q"]
 
-    for cmd in ("arch", "uml", "board", "wb", "brief", "update", "selftest"):
+    for cmd in (
+        "arch",
+        "uml",
+        "board",
+        "wb",
+        "brief",
+        "native",
+        "remote",
+        "install",
+        "update",
+        "selftest",
+    ):
         assert sf.main([cmd, "--help"]) == 0
         target_name = Path(seen[-1][0][1]).name
         assert target_name in {
@@ -106,6 +117,9 @@ def test_sf_project_flag_forms_and_delegation(tmp_path, monkeypatch):
             "board.py",
             "workbench.py",
             "brief.py",
+            "native",
+            "remote.py",
+            "install.py",
             "update.py",
             "selftest.py",
         }
@@ -273,6 +287,20 @@ def test_sf_clean_dry_run_targeted_and_all(tmp_path, monkeypatch, capsys):
     assert not (pack / "local" / "boards").exists()
     assert (pack / "local" / "keep.md").is_file()
     assert (pack / "tmp" / "uvcache" / "cached").is_file()
+
+    # Unfinished tasks under local/boards/ warn on --dry-run, refuse without --force, remove with --force
+    _write(pack / "local" / "boards" / "g3" / "board.json", "{}")
+    _write(
+        pack / "local" / "boards" / "g3" / "tasks" / "T01.json",
+        '{"status": "in_progress"}',
+    )
+    assert sf.main(["clean", "--boards", "--dry-run"]) == 0
+    assert "1 unfinished" in capsys.readouterr().err
+    assert sf.main(["clean", "--boards"]) == 1
+    assert "pass --force" in capsys.readouterr().err
+    assert (pack / "local" / "boards" / "g3").is_dir()
+    assert sf.main(["clean", "--boards", "--force"]) == 0
+    assert not (pack / "local" / "boards").exists()
 
 
 @pytest.mark.parametrize("bad_args", [["spec"], ["spec", "unknown"]])

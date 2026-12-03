@@ -23,6 +23,8 @@ if str(PACK / "tools") not in sys.path:
     sys.path.insert(0, str(PACK / "tools"))
 
 import board as board_tool
+import gate as gate_tool
+import native as native_tool
 import packconfig
 
 ROLES = (
@@ -120,10 +122,14 @@ def _resolve_context(
 
     board_data: dict = {}
     task_data: dict = {}
+    research_brief = ""
     if board_id:
         try:
             bdir = board_tool.board_dir(pack, board_id)
             board_data = board_tool._read_json(bdir / "board.json", "board.json")
+            research_file = (bdir / "RESEARCH.md").resolve()
+            if research_file.is_file():
+                research_brief = str(research_file)
             if task_id:
                 clean_task = board_tool._validate_id(task_id, "task_id")
                 task_data = board_tool._read_json(
@@ -177,15 +183,39 @@ def _resolve_context(
         resolved_wb = f"{board_id}-{task_id}"
     if resolved_wb:
         artifacts_dir = (pack / "tmp" / "wb" / resolved_wb / "artifacts").resolve()
+        wb_exists = (pack / "tmp" / "wb" / resolved_wb / "meta.json").is_file()
     else:
         artifacts_dir = packconfig.artifacts_dir(pack, entry, project_root)
         resolved_wb = "<wb-id>"
+        wb_exists = False
+
+    available_gates = sorted(
+        gate_tool.resolve(project_root, entry, config=config, artifacts=artifacts_dir)
+    )
+    scoped_files = list(task_data.get("write_scope") or []) + list(
+        task_data.get("test_scope") or []
+    )
+    native_mode = native_tool.has_native_paths(scoped_files)
+    remote_name = str(entry.get("remote") or "").strip()
+    raw_research = task_data.get("research")
+    if raw_research is True:
+        research = "required"
+    elif isinstance(raw_research, str):
+        research = raw_research.strip()
+    else:
+        research = ""
 
     return {
         "project": project_name,
         "board_id": board_id,
         "task_id": task_id,
         "wb": resolved_wb,
+        "wb_exists": wb_exists,
+        "available_gates": available_gates,
+        "native_mode": native_mode,
+        "remote": remote_name,
+        "research": research,
+        "research_brief": research_brief,
         "task": task_data,
         "paths": {
             "project_root": str(project_root),
@@ -197,11 +227,25 @@ def _resolve_context(
     }
 
 
+def _native_scope_args(ctx: dict) -> str:
+    root = Path(ctx["paths"]["project_root"])
+    write_scope = list((ctx["task"] or {}).get("write_scope") or [])
+    native_files = [
+        str((root / rel).resolve())
+        for rel in write_scope
+        if native_tool.has_native_paths([rel])
+    ]
+    return " ".join(native_files) or str(root)
+
+
 def _role_commands(role: str, ctx: dict) -> list[str]:
     wb = ctx["wb"]
     board_id = ctx["board_id"] or "<goal-id>"
     task_id = ctx["task_id"] or "<task-id>"
     project = ctx["project"]
+    available = set(ctx.get("available_gates") or [])
+    native_mode = bool(ctx.get("native_mode"))
+    remote_name = str(ctx.get("remote") or "")
     task_gates = [g for g in (ctx["task"].get("gates") or []) if g]
     gate_prefix = f"SWARM_WB={wb} PACK_PROJECT={project} python3 tools/sf.py gate"
 
@@ -220,13 +264,21 @@ def _role_commands(role: str, ctx: dict) -> list[str]:
         ]
     if role == "coder":
         gates = " ".join(task_gates) if task_gates else "lint format_check unit"
-        return [
+        cmds = [
             f"{gate_prefix} {gates}",
             f"PACK_PROJECT={project} python3 tools/sf.py arch classes validate",
         ]
+        if native_mode:
+            cmds.append(f"python3 tools/sf.py native audit {_native_scope_args(ctx)}")
+            if remote_name:
+                cmds.append(f"python3 tools/sf.py remote probe {remote_name}")
+        return cmds
     if role == "test-reviewer":
+        test_gates = [
+            g for g in ("unit", "property", "acceptance") if g in available
+        ] or ["unit"]
         return [
-            f"{gate_prefix} unit",
+            f"{gate_prefix} {' '.join(test_gates)}",
             f"python3 tools/sf.py board receipt {board_id} {task_id} test-reviewer --verdict accept",
         ]
     if role == "refactorer":
@@ -234,13 +286,23 @@ def _role_commands(role: str, ctx: dict) -> list[str]:
             f"{gate_prefix} coverage lcov crap dry",
             f"{gate_prefix} lint format_check unit",
         ]
-    gates = " ".join(task_gates) if task_gates else "lint format_check dry unit"
-    return [
+    default_arch_gates = [
+        g
+        for g in ("lint", "format_check", "dry", "unit", "property", "acceptance")
+        if g in available
+    ] or ["lint", "format_check", "dry", "unit"]
+    gates = " ".join(task_gates) if task_gates else " ".join(default_arch_gates)
+    cmds = [
         f"PACK_PROJECT={project} python3 tools/sf.py uml validate",
         f"PACK_PROJECT={project} python3 tools/sf.py arch classes validate",
         f"{gate_prefix} {gates}",
-        f"python3 tools/sf.py board verify {board_id} {task_id}",
     ]
+    if native_mode:
+        cmds.append(
+            f"python3 tools/sf.py native audit {_native_scope_args(ctx)} --strict"
+        )
+    cmds.append(f"python3 tools/sf.py board verify {board_id} {task_id}")
+    return cmds
 
 
 def build_brief(
@@ -281,6 +343,16 @@ def build_brief(
     if ctx["task_id"]:
         header_bits.append(f"task={ctx['task_id']}")
 
+    wb_status = (
+        "ready"
+        if ctx["wb_exists"]
+        else (
+            f"NOT CREATED — run `python3 tools/sf.py wb create {ctx['wb']} --project {ctx['project']}`"
+            if ctx["wb"] != "<wb-id>"
+            else "unset (pass --wb or SWARM_WB)"
+        )
+    )
+
     lines = [
         f"# Brief: {role} ({', '.join(header_bits)})",
         "",
@@ -294,6 +366,12 @@ def build_brief(
         f"- specs_dir: `{paths['specs_dir']}`",
         f"- features_dir: `{paths['features_dir']}`",
         f"- artifacts_dir: `{paths['artifacts_dir']}`",
+        *(
+            [f"- research_brief: `{ctx['research_brief']}` (read before coding)"]
+            if ctx["research_brief"]
+            else []
+        ),
+        f"- wb_status: {wb_status}",
         "",
         "## Task Contract",
         f"- title: {contract['title']}",
@@ -301,6 +379,17 @@ def build_brief(
         f"- test_scope: {', '.join(contract['test_scope']) or '-'}",
         f"- scenarios: {', '.join(contract['scenarios']) or '-'}",
         f"- toolchain: {contract['toolchain']}",
+        f"- available_gates: {', '.join(ctx['available_gates']) or '-'}",
+        *(
+            ["- native_mode: enabled (follow protocol/native-plugin.md)"]
+            if ctx["native_mode"]
+            else []
+        ),
+        *(
+            [f"- research: {ctx['research']} (follow protocol/research.md)"]
+            if ctx["research"]
+            else []
+        ),
         "",
         "## Commands",
         "```sh",
@@ -314,6 +403,12 @@ def build_brief(
         "board": ctx["board_id"],
         "task": ctx["task_id"],
         "wb": ctx["wb"],
+        "wb_exists": ctx["wb_exists"],
+        "available_gates": ctx["available_gates"],
+        "native_mode": ctx["native_mode"],
+        "remote": ctx["remote"],
+        "research": ctx["research"],
+        "research_brief": ctx["research_brief"],
         "paths": paths,
         "contract": contract,
         "commands": commands,

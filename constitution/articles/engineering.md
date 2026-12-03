@@ -38,6 +38,10 @@
   the tree, otherwise search a named file or subtree. A broad recursive sweep
   is never the first move.
 - Widen only on a miss on the named path.
+- For any external epistemic gap (unverified APIs, version differences,
+  opaque upstream failures, unfamiliar domains, tuning levers, or compatibility
+  boundaries), follow `protocol/research.md` to verify primary sources before
+  acting on memory.
 
 ## Verification
 

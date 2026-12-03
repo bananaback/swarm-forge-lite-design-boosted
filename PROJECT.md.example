@@ -1,24 +1,30 @@
 # Project
 
-> Template. Copy to `PROJECT.md` and fill it in; `PROJECT.md` is gitignored.
+> Environment record created by `install.py` (`PROJECT.md` is gitignored).
+> Replace every `<placeholder>` with verified facts about this workspace.
 
 ## Projects
 
-One pack serves every project in `config/pack.json`. `PACK_PROJECT` selects one;
-unset, `default_project` applies, and `arch.py env` prints which resolved.
+One pack serves every project in `config/pack.local.json`. `PACK_PROJECT`
+selects one (falling back to `cwd` detection or `default_project`);
+`python3 tools/sf.py arch env` prints which resolved.
 
-| Project | Tree | Docs | Architecture | Scratch |
-|---|---|---|---|---|
-| `<name>` (default) | `<source root>` | `<docs root>` | `architecture/<name>` | `tmp/<name>` |
+| Project | Root | Source | Docs | Design | Scratch |
+|---|---|---|---|---|---|
+| `<name>` (default) | `<project_root>` | `<source_roots>` | `<docs_root>` | `<design_root>` | `<artifacts_root>` |
 
-- Say whether the projects share one checkout and branch, or live in separate ones.
-- Say which files are shared, and which project must never edit them.
-- Say which projects are scaffolded and which are declared but still empty.
+- Single-checkout model: share/separate branches and which paths are read-only or protected.
+- Note whether each project is live, scaffolded, or read-only.
 
 ## Environment
 
-### This host
+### This host & toolchains
+- OS / arch: `<os-arch>`
+- Virtualenv(s) & Python: `<python-path>`
+- Native toolchain (optional, if C/C++/CUDA present): `<gcc/clang/cmake/sanitizers>`
 
-### The project host
+### Optional remotes
+- Remote target(s) configured in `config/pack.local.json`: `<none or remote summary>`
 
 ### Constraints
+- Lint/format rules, test runners, protected branches/targets, and out-of-scope trees.

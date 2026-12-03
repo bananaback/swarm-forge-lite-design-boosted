@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0 — 2026-12-02
+
+### Added
+- `tools/remote.py` (`sf remote list|probe|exec`): pure stdlib SSH + container runner with `ControlMaster` reuse, read-only tool probing, `$SWARM_WB` receipts, and `protected: true` safety guard.
+- `tools/native/` (`sf native check|audit|parse|abi|soak|run`): optional pure stdlib C++/CUDA/GStreamer verification toolkit — offline anti-pattern auditor, parsed output analyzers (`ptxas`, `sanitizer` ASan/LSan/UBSan/TSan/`compute-sanitizer`, `gst-leaks`, `abi`, `nsys`, `ncu`, `tegrastats`), and RSS/FD/swap/FPS/stall soak runner.
+- `protocol/native-plugin.md` and automatic `native_mode` brief activation in `tools/brief.py` when task scopes include `.c/.cpp/.cu/.hpp` sources (zero noise on pure-Python tasks).
+- `protocol/research.md`: optional Research-First strategy playbook (epistemic-gap classification, local version/error grounding, pearl-growing keyword bootstrapping, breadth-vs-depth control with reframe & stopping rules, and source triangulation/conflict precedence), wired into free-form `--research "<focus>"` task metadata in `tools/board.py` and zero-noise `research`/`research_brief` propagation in `tools/brief.py`.
+- Autonomous one-file `@INSTALL.md` onboarding & `sf install` (`tools/install.py`, `tools/sf.py`): probes Python virtualenvs, missing dev packages, and native C/C++/CUDA toolchains, merges optional `toolchains`/`remotes` into untracked `config/pack.local.json`, renders `PROJECT.md` placeholders cleanly without clobbering existing files, and modernizes `PROJECT.md.example`.
+- Selective bi-directional upstream sync (`tools/update.py`): fixes `trial()` relative `project_root` resolution via resolved `.trial-config.json`, adds read-only `sf update diff` (`--risk`/`--path`), backup-safe selective `sf update pick` (writes backups under `local/backups/<timestamp>/` and refuses dirty conflicts unless `--force`), and push-back audit `sf update upstream`.
+- Schema support in `config/pack.schema.json` for optional `remotes`, `projects.*.remote`, and native `toolchains.*` keys (`clang_tidy`, `clang_format`, `cppcheck`, `nvcc`, `cuda_arch`), plus non-network remote info rows in `tools/doctor.py`.
+
+### Fixed
+- `tools/design/arch.py`: apply `overlay.json` layer overrides across `class_root`-relative module keys during `sf arch audit`.
+- `tools/native/parsers.py`: handle GCC TSan/ASan `FATAL:` diagnostics, GStreamer 1.24 `GST_TRACER:7` schema-registration lines, and CUDA 13.2 tall `ncu --csv` layouts.
+- Workflow docs alignment across `README.md`, `constitution/articles/workflow.md`, `protocol/*.md`, and `tools/README.md` (`<wb-id>` / `<goal-id>-<task-id>` consistency, `sf board receipt` / `verify`, `format_check`, CRAP LCOV prerequisite, and `install`/`update`/`clean` CLI coverage).
+
+## 0.3.1 — 2026-12-02
+
+### Fixed & Improved
+- `tools/metrics/crap.py`: refuse to score when `--use-existing-coverage` finds no LCOV report on disk (exits `1` with actionable error instead of scoring phantom `0%` CRAP breaches).
+- `tools/board.py`: add `sf board update-task <goal-id> <task-id>` to update task titles, dependencies (`--depends-on` / `--clear-depends`), scopes, scenarios, gates, toolchain, status, and notes atomically under the board lock.
+- `tools/workbench.py`: add `wb create --evict-inactive` to automatically evict the oldest inactive workbench when hitting `max_agents` while protecting `in_progress` board workbenches, and set `PYTHONDONTWRITEBYTECODE=1`.
+- `tools/brief.py`: check and display `wb_status` (`ready` vs `NOT CREATED`) and `available_gates`, and include configured `property` / `acceptance` gates in `test-reviewer` and `architect` commands.
+- `tools/sf.py`: guard `sf clean --all` / `--boards` against deleting unfinished boards under `local/boards/` unless `--force` is passed.
+- `tools/gate.py`: isolate linter caches (`RUFF_CACHE_DIR`) inside active workbench artifacts and set `PYTHONDONTWRITEBYTECODE=1` to eliminate parallel filesystem cache contention.
+
 ## 0.3.0 — 2026-12-02
 
 ### Added

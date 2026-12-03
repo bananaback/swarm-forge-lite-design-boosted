@@ -21,15 +21,17 @@ execution-harness role that talks to the operator.
   project defaults).
 - **No git worktrees, ever.** Git worktrees are intentionally absent. All tasks
   share one checkout; parallelism comes from strictly disjoint `write_scope`
-  locks plus per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<task-id>/`
-  via `python3 tools/sf.py wb create <task-id>`).
+  locks plus per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`
+  via `sf board claim ... --wb` or `python3 tools/sf.py wb create <wb-id>`; on a
+  board `<wb-id>` defaults to `<goal-id>-<task-id>`).
 - **Never commit, amend, stash, or push.** The operator owns git history.
 - **Select project explicitly.** `PACK_PROJECT` (or `cwd` / `default_project`)
   selects a key in `config/pack.local.json` → `projects`. If the request does
   not identify the project unmistakably, ask once and wait; never guess.
-- **Upstream harness changes only via operator.** Run `python3 tools/sf.py
-  update check` and `trial` when asked; `apply --yes` only on explicit approval.
-  Never edit tracked harness files during project work.
+- **Upstream harness changes only via operator.** `python3 tools/sf.py update
+  check`, `diff`, `trial`, and `upstream` are read-only; run `pick`,
+  `apply --yes`, or `rollback` only on explicit operator approval. Never edit
+  tracked harness files during project work.
 
 ## Operator Warm-Up Flow
 
@@ -73,6 +75,15 @@ If the operator chooses Frontier consultation (no pre-initialized board needed):
 
 ### Path B — Standalone Planning & Execution (No Consultant)
 
+0. **Optional Research-First & Native Triggers:** When the task hits the
+   trigger gate in [research.md](research.md) (unverified external APIs,
+   fast-moving dependencies, opaque failures, unfamiliar domains, resource
+   constraints, or compatibility/risk boundaries), run the research loop first
+   and write `local/boards/<goal-id>/RESEARCH.md` before drafting specs or
+   tasks. Set `--research "<focus>"` on tasks where workers also need verified
+   external contracts. Tasks whose scopes touch C/C++/GPU/media plugin files
+   automatically activate `native_mode` in `sf brief` (see
+   [native-plugin.md](native-plugin.md)).
 1. Locate relevant code via the project's code index (if present) or
    path-scoped search; read `config/pack.local.json`, the subsystem spec,
    overlay, and affected code. Ask at most three clarifying questions only if
@@ -115,7 +126,7 @@ python3 tools/sf.py arch env
 python3 tools/sf.py arch classes ls|show|deps|validate|render|add|remove|annotate|diff
 python3 tools/sf.py arch runtime ls|show|validate|render
 python3 tools/sf.py arch metrics [--group-by segment|package|subsystem|layer]
-python3 tools/sf.py arch audit [--strict]
+python3 tools/sf.py arch audit [--strict] [--ignore-type-only]
 python3 tools/sf.py uml init|scan|validate|metrics|render|ls|show|policy
 ```
 
@@ -147,28 +158,36 @@ Match ceremony to change:
 
 For each ready wave from `python3 tools/sf.py board next <goal-id>`:
 
-1. Create isolated per-task workbenches (`python3 tools/sf.py wb create <task-id>`).
+1. Refine queued task metadata if needed via `python3 tools/sf.py board
+   update-task <goal-id> <task-id> ...`, then claim each task and create its
+   isolated workbench (`python3 tools/sf.py board claim <goal-id> <task-id>
+   --owner <agent> --wb`, which creates `<wb-id>` = `<goal-id>-<task-id>`, or
+   `python3 tools/sf.py wb create <wb-id> --project <p> [--evict-inactive]`).
    Concurrent tasks in a wave must have strictly disjoint `write_scope`s and
    distinct `SWARM_WB` ids.
 2. Generate each role's compact packet instead of pasting boilerplate:
    ```sh
    python3 tools/sf.py brief <role> --board <goal-id> --task <task-id>
    ```
-   Verify the brief names absolute `<PACK>` and `<PROJECT>`, `PACK_PROJECT`,
-   `SWARM_WB=<task-id>`, explicit `write_scope` / `test_scope`, out-of-scope
-   guard, and the exact gate command.
+   Verify the brief reports `wb_status: ready` (not `NOT CREATED`), names
+   absolute `<PACK>` and `<PROJECT>`, `PACK_PROJECT`,
+   `SWARM_WB=<goal-id>-<task-id>`, `available_gates`, explicit `write_scope` /
+   `test_scope`, out-of-scope guard, and exact gate commands.
 3. Dispatch sequentially within each task: `coder` → `test-reviewer` →
    `refactorer` → `architect`.
    - Accept a gate only when the report names the exact command and exit status `0`.
    - On `test-reviewer` **Reject**: re-dispatch `coder` with findings; after
-     `max_rejects` (default `3`), stop and escalate the pattern to the operator.
+     `max_rejects` (from `tasks/<task-id>.json`; `board add-task` defaults to
+     `2`), stop and escalate the pattern to the operator.
    - On **Blocked** or early stop: inspect board/workbench state; re-dispatch
      once with concrete missing context or remaining sub-step; escalate after 2
      failures.
    - On a **pack tooling defect report**: run the command yourself to classify
      `real` (report/fix upstream), `misuse` (fix brief), or `unclear` (minimal repro).
-4. Mark task complete/verified via `sf board complete` / `sf board verify` and
-   clean finished workbenches with `sf wb clean <task-id>`.
+4. Verify scope hygiene and recorded receipts with `python3 tools/sf.py board
+   verify <goal-id> <task-id> --require-reviewer`, mark the task done via
+   `python3 tools/sf.py board complete <goal-id> <task-id>`, and clean the
+   finished workbench with `python3 tools/sf.py wb clean <wb-id>`.
 5. After the final implementation task and before the final `architect` gate,
    reconcile `overlay.json` once (`sf arch classes diff`, then `sf arch classes
    remove ...` for stale entries).
@@ -188,7 +207,9 @@ future agents never read stale plans or old artifacts.
    > active board, workbenches, and scratch?
 
 3. Wait for the operator's answer. When the operator says *"clean"* (or confirms
-   cleanup), remove the active board, workbenches, and scratch cleanly:
+   cleanup), remove the active board, workbenches, and scratch cleanly (`sf clean
+   --all` refuses to delete unfinished boards unless `--force` is passed, so
+   clean the signed-off board first):
    ```sh
    python3 tools/sf.py board clean <goal-id>
    python3 tools/sf.py clean --all

@@ -46,6 +46,21 @@
           "cmake": {
             "type": "string"
           },
+          "clang_tidy": {
+            "type": "string"
+          },
+          "clang_format": {
+            "type": "string"
+          },
+          "cppcheck": {
+            "type": "string"
+          },
+          "nvcc": {
+            "type": "string"
+          },
+          "cuda_arch": {
+            "type": "string"
+          },
           "uv_cache": {
             "type": "string"
           },
@@ -55,6 +70,56 @@
               "array"
             ],
             "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "remotes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "host"
+        ],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "identity_file": {
+            "type": "string"
+          },
+          "remote_root": {
+            "type": "string"
+          },
+          "container": {
+            "type": "string"
+          },
+          "container_root": {
+            "type": "string"
+          },
+          "control_persist": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "protected": {
+            "type": "boolean"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
               "type": "string"
             }
           }
@@ -162,6 +227,9 @@
             "type": "string"
           },
           "toolchain": {
+            "type": "string"
+          },
+          "remote": {
             "type": "string"
           },
           "baseline_file": {

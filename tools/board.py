@@ -3,6 +3,7 @@
 
     python3 tools/board.py init <goal-id> [--project <p>] [--mode deepseek|frontier-consultant]
     python3 tools/board.py add-task <goal-id> <task-id> --title <t> [options]
+    python3 tools/board.py update-task <goal-id> <task-id> [options]
     python3 tools/board.py validate <goal-id>
     python3 tools/board.py next <goal-id>
     python3 tools/board.py claim <goal-id> <task-id> [--owner <name>] [--wb]
@@ -65,7 +66,7 @@ class BoardError(RuntimeError):
 
 
 def _utc_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 def _validate_id(value: str, label: str) -> str:
@@ -299,6 +300,17 @@ def init_board(
     return {**payload, "path": str(bdir)}
 
 
+def _normalize_research_focus(raw: str | bool) -> str:
+    if isinstance(raw, bool):
+        return "required" if raw else ""
+    if not isinstance(raw, str):
+        raise BoardError("'research' must be a non-empty string or boolean")
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return ""
+    return cleaned
+
+
 def add_task(
     pack: Path,
     goal_id: str,
@@ -314,10 +326,12 @@ def add_task(
     gates: list[str] | None = None,
     max_rejects: int = 2,
     notes: str = "",
+    research: str | bool = "",
 ) -> dict:
     """Validate and write ``tasks/<task-id>.json`` under a board."""
     clean_goal = _validate_id(goal_id, "goal_id")
     clean_task = _validate_id(task_id, "task_id")
+    clean_research = _normalize_research_focus(research)
     bdir = board_dir(pack, clean_goal)
     with _board_lock(bdir):
         board = _read_json(bdir / "board.json", "board.json")
@@ -354,6 +368,84 @@ def add_task(
             "max_rejects": int(max_rejects),
             "notes": notes.strip(),
         }
+        if clean_research:
+            task["research"] = clean_research
+        _atomic_write_json(task_path, task)
+        board["updated_at"] = _utc_now()
+        _atomic_write_json(bdir / "board.json", board)
+        return task
+
+
+def update_task(
+    pack: Path,
+    goal_id: str,
+    task_id: str,
+    *,
+    title: str | None = None,
+    depends_on: list[str] | None = None,
+    clear_depends: bool = False,
+    write_scope: list[str] | None = None,
+    test_scope: list[str] | None = None,
+    scenarios: list[str] | None = None,
+    gates: list[str] | None = None,
+    toolchain: str | None = None,
+    max_rejects: int | None = None,
+    status: str | None = None,
+    notes: str | None = None,
+    research: str | bool | None = None,
+) -> dict:
+    """Update fields on an existing ``tasks/<task-id>.json`` under ``_board_lock``."""
+    clean_goal = _validate_id(goal_id, "goal_id")
+    clean_task = _validate_id(task_id, "task_id")
+    if depends_on is not None and clear_depends:
+        raise BoardError("cannot combine --depends-on and --clear-depends")
+    bdir = board_dir(pack, clean_goal)
+    with _board_lock(bdir):
+        board = _read_json(bdir / "board.json", "board.json")
+        task_path = bdir / "tasks" / f"{clean_task}.json"
+        task = _read_json(task_path, f"task {clean_task}")
+
+        if title is not None:
+            if not title.strip():
+                raise BoardError("task title must not be empty")
+            task["title"] = title.strip()
+        if clear_depends:
+            task["depends_on"] = []
+        elif depends_on is not None:
+            deps = [_validate_id(d, "dependency task_id") for d in depends_on]
+            if clean_task in deps:
+                raise BoardError(f"task {clean_task!r} cannot depend on itself")
+            task["depends_on"] = deps
+        if write_scope is not None:
+            task["write_scope"] = [normalize_scope_path(p) for p in write_scope]
+        if test_scope is not None:
+            task["test_scope"] = [normalize_scope_path(p) for p in test_scope]
+        if scenarios is not None:
+            task["scenarios"] = [s.strip() for s in scenarios if s.strip()]
+        if gates is not None:
+            task["gates"] = [g.strip() for g in gates if g.strip()]
+        if toolchain is not None:
+            clean_tc = toolchain.strip()
+            if not clean_tc:
+                raise BoardError("toolchain must not be empty")
+            task["toolchain"] = clean_tc
+        if max_rejects is not None:
+            if max_rejects < 1:
+                raise BoardError("max_rejects must be >= 1")
+            task["max_rejects"] = int(max_rejects)
+        if status is not None:
+            if status not in VALID_TASK_STATUSES:
+                raise BoardError(f"invalid status {status!r}")
+            task["status"] = status
+        if notes is not None:
+            task["notes"] = notes.strip()
+        if research is not None:
+            normalized = _normalize_research_focus(research)
+            if not normalized:
+                task.pop("research", None)
+            else:
+                task["research"] = normalized
+
         _atomic_write_json(task_path, task)
         board["updated_at"] = _utc_now()
         _atomic_write_json(bdir / "board.json", board)
@@ -415,6 +507,10 @@ def _validate_task_record(path: Path, data: dict) -> list[str]:
                     normalize_scope_path(raw)
                 except BoardError as error:
                     errors.append(f"{stem}.{scope_key}: {error}")
+    if "research" in data:
+        val = data["research"]
+        if not isinstance(val, bool) and (not isinstance(val, str) or not val.strip()):
+            errors.append(f"{stem}: 'research' must be a non-empty string or boolean")
     return errors
 
 
@@ -1129,7 +1225,74 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-rejects", type=int, default=2, help="max reviewer rejects"
     )
     p_add.add_argument("--notes", default="", help="optional task notes")
+    p_add.add_argument(
+        "--research",
+        default="",
+        help="optional research focus or 'required' (follow protocol/research.md)",
+    )
     p_add.add_argument("--json", action="store_true", help="output JSON")
+
+    p_upd = sub.add_parser("update-task", help="update an existing task JSON spec")
+    p_upd.add_argument("goal_id", help="board identifier")
+    p_upd.add_argument("task_id", help="task identifier (e.g. T01)")
+    p_upd.add_argument("--title", default=None, help="new task summary")
+    p_upd.add_argument(
+        "--depends-on",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="replace upstream task id(s)",
+    )
+    p_upd.add_argument(
+        "--clear-depends",
+        action="store_true",
+        help="clear all upstream dependencies",
+    )
+    p_upd.add_argument(
+        "--write-scope",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="replace write_scope paths",
+    )
+    p_upd.add_argument(
+        "--test-scope",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="replace test_scope paths",
+    )
+    p_upd.add_argument(
+        "--scenarios",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="replace scenario names",
+    )
+    p_upd.add_argument("--toolchain", default=None, help="replace toolchain label")
+    p_upd.add_argument(
+        "--gates",
+        action="extend",
+        nargs="+",
+        default=None,
+        help="replace required gate names",
+    )
+    p_upd.add_argument(
+        "--max-rejects", type=int, default=None, help="replace max reviewer rejects"
+    )
+    p_upd.add_argument(
+        "--status",
+        choices=VALID_TASK_STATUSES,
+        default=None,
+        help="update task status",
+    )
+    p_upd.add_argument("--notes", default=None, help="replace task notes")
+    p_upd.add_argument(
+        "--research",
+        default=None,
+        help="set research focus (or 'none' to clear)",
+    )
+    p_upd.add_argument("--json", action="store_true", help="output JSON")
 
     p_val = sub.add_parser("validate", help="validate schemas, paths, and DAG cycles")
     p_val.add_argument("goal_id", help="board identifier")
@@ -1341,11 +1504,53 @@ def main(argv: list[str] | None = None) -> int:
                 gates=_split_list_args(args.gates),
                 max_rejects=args.max_rejects,
                 notes=args.notes,
+                research=args.research,
             )
             if args.json:
                 print(json.dumps(task, indent=2))
             else:
                 print(f"added task {task['id']} to board {args.goal_id}")
+            return 0
+        if args.command == "update-task":
+            task = update_task(
+                PACK,
+                args.goal_id,
+                args.task_id,
+                title=args.title,
+                depends_on=(
+                    _split_list_args(args.depends_on)
+                    if args.depends_on is not None
+                    else None
+                ),
+                clear_depends=args.clear_depends,
+                write_scope=(
+                    _split_list_args(args.write_scope)
+                    if args.write_scope is not None
+                    else None
+                ),
+                test_scope=(
+                    _split_list_args(args.test_scope)
+                    if args.test_scope is not None
+                    else None
+                ),
+                scenarios=(
+                    _split_list_args(args.scenarios)
+                    if args.scenarios is not None
+                    else None
+                ),
+                gates=(
+                    _split_list_args(args.gates) if args.gates is not None else None
+                ),
+                toolchain=args.toolchain,
+                max_rejects=args.max_rejects,
+                status=args.status,
+                notes=args.notes,
+                research=args.research,
+            )
+            if args.json:
+                print(json.dumps(task, indent=2))
+            else:
+                print(f"updated task {task['id']} on board {args.goal_id}")
             return 0
         if args.command == "validate":
             return _handle_validate(args)

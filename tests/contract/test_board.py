@@ -764,3 +764,188 @@ def test_board_clean_single_all_dry_run_and_active_guard(tmp_path, monkeypatch, 
     # clean --all when no boards exist prints nothing to remove
     assert board.main(["clean", "--all"]) == 0
     assert "clean: nothing to remove" in capsys.readouterr().out
+
+
+def test_board_update_task_reparents_deps_scopes_and_rejects_bad_inputs(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["init", "g-upd", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g-upd",
+                "T01",
+                "--title",
+                "Runner",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/runner.py",
+            ]
+        )
+        == 0
+    )
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g-upd",
+                "T02",
+                "--title",
+                "Double",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/double.py",
+                "--gates",
+                "unit",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # Reparent T02 after T01, update title, scopes, gates, toolchain, status, notes
+    assert (
+        board.main(
+            [
+                "update-task",
+                "g-upd",
+                "T02",
+                "--title",
+                "Double W2",
+                "--depends-on",
+                "T01",
+                "--write-scope",
+                "app/double_v2.py",
+                "--test-scope",
+                "tests/test_double.py",
+                "--scenarios",
+                "S1",
+                "--gates",
+                "unit",
+                "acceptance",
+                "--toolchain",
+                "local",
+                "--max-rejects",
+                "4",
+                "--notes",
+                "moved to wave 2",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["title"] == "Double W2"
+    assert updated["depends_on"] == ["T01"]
+    assert updated["write_scope"] == ["app/double_v2.py"]
+    assert updated["test_scope"] == ["tests/test_double.py"]
+    assert updated["scenarios"] == ["S1"]
+    assert updated["gates"] == ["unit", "acceptance"]
+    assert updated["toolchain"] == "local"
+    assert updated["max_rejects"] == 4
+    assert updated["notes"] == "moved to wave 2"
+
+    # --clear-depends wipes dependencies cleanly
+    assert board.main(["update-task", "g-upd", "T02", "--clear-depends"]) == 0
+    assert "updated task T02" in capsys.readouterr().out
+    assert board.board_status(pack, "g-upd")["tasks"][1]["depends_on"] == []
+
+    # Cycle detection still catches mutual dependencies after update-task
+    assert board.main(["update-task", "g-upd", "T01", "--depends-on", "T02"]) == 0
+    assert board.main(["update-task", "g-upd", "T02", "--depends-on", "T01"]) == 0
+    capsys.readouterr()
+    assert board.main(["validate", "g-upd"]) == 1
+    assert "cycle" in capsys.readouterr().err
+
+    # Invalid inputs rejected safely without mutating
+    for bad_argv in (
+        ["update-task", "g-upd", "T99", "--title", "Missing"],
+        ["update-task", "g-upd", "T01", "--title", "   "],
+        ["update-task", "g-upd", "T01", "--depends-on", "T01"],
+        ["update-task", "g-upd", "T01", "--depends-on", "T02", "--clear-depends"],
+        ["update-task", "g-upd", "T01", "--write-scope", "/abs.py"],
+        ["update-task", "g-upd", "T01", "--max-rejects", "0"],
+        ["update-task", "g-upd", "T01", "--toolchain", "   "],
+    ):
+        assert board.main(bad_argv) == 1
+        assert "board:" in capsys.readouterr().err
+
+
+def test_task_research_focus_add_update_clear_and_validate(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    assert board.main(["init", "g-res", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g-res",
+                "T01",
+                "--title",
+                "Add feature via external SDK",
+                "--write-scope",
+                "app/a.py",
+                "--research",
+                "verify v3 streaming API & breaking changes",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    t1 = board.add_task(
+        pack,
+        "g-res",
+        "T02",
+        title="Plain refactor",
+        write_scope=["app/b.py"],
+    )
+    assert "research" not in t1
+
+    assert (
+        board.main(
+            [
+                "update-task",
+                "g-res",
+                "T01",
+                "--research",
+                "check upstream deadlock issues",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    upd = json.loads(capsys.readouterr().out)
+    assert upd["research"] == "check upstream deadlock issues"
+    assert board.main(["validate", "g-res"]) == 0
+    capsys.readouterr()
+
+    assert board.main(["update-task", "g-res", "T01", "--research", "none"]) == 0
+    capsys.readouterr()
+    status = board.board_status(pack, "g-res")
+    t01_disk = next(t for t in status["tasks"] if t["id"] == "T01")
+    assert "research" not in t01_disk
+
+    t01_path = pack / "local" / "boards" / "g-res" / "tasks" / "T01.json"
+    raw = json.loads(t01_path.read_text(encoding="utf-8"))
+    raw["research"] = True
+    t01_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    assert board.main(["validate", "g-res"]) == 0
+    capsys.readouterr()
+
+    for bad_val in (123, "   "):
+        raw["research"] = bad_val
+        t01_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        assert board.main(["validate", "g-res"]) == 1
+        assert "non-empty string or boolean" in capsys.readouterr().err

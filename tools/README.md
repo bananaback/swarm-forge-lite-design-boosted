@@ -19,8 +19,11 @@ python3 tools/sf.py uml <command...>
 python3 tools/sf.py board <command...>
 python3 tools/sf.py wb <command...>
 python3 tools/sf.py brief <role> --board <goal-id> --task <task-id>
-python3 tools/sf.py clean [--project <p>] [--boards] [--all] [--dry-run]
-python3 tools/sf.py update <check|trial|apply|rollback>
+python3 tools/sf.py native <check|audit|parse|abi|soak|run> ...
+python3 tools/sf.py remote <list|probe|exec> ...
+python3 tools/sf.py clean [--project <p>] [--boards] [--all] [--force] [--dry-run]
+python3 tools/sf.py install <inspect|apply> ...
+python3 tools/sf.py update <check|diff|trial|pick|apply|upstream|rollback>
 python3 tools/sf.py selftest [--gates] [--coverage]
 ```
 
@@ -51,35 +54,42 @@ PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch env
 
 Git worktrees are **intentionally absent**. Concurrent tasks in a wave share
 one checkout with strictly disjoint `write_scope` locks and isolated
-workbenches under `<PACK>/tmp/wb/<task-id>/`:
+workbenches under `<PACK>/tmp/wb/<wb-id>/` (where `<wb-id>` defaults to
+`<goal-id>-<task-id>` on a board and is created automatically by `sf board claim --wb`):
 
 ```sh
 python3 $PACK/tools/sf.py board init <goal-id> [--mode frontier-consultant]
-python3 $PACK/tools/sf.py board add-task <goal-id> <task-id> --title <t> ...
+python3 $PACK/tools/sf.py board add-task <goal-id> <task-id> --title <t> [--research "<focus>"] ...
+python3 $PACK/tools/sf.py board update-task <goal-id> <task-id> [options]
 python3 $PACK/tools/sf.py board validate <goal-id>
 python3 $PACK/tools/sf.py board next <goal-id>
-python3 $PACK/tools/sf.py board claim|complete|verify|block|approve|status ...
+python3 $PACK/tools/sf.py board claim <goal-id> <task-id> --owner <agent> --wb
+python3 $PACK/tools/sf.py board receipt <goal-id> <task-id> <role> --verdict accept|reject [--notes ...]
+python3 $PACK/tools/sf.py board verify <goal-id> <task-id> [--require-reviewer]
+python3 $PACK/tools/sf.py board complete|block|approve|status ...
 python3 $PACK/tools/sf.py board clean [<goal-id> | --all] [--force] [--dry-run]
-python3 $PACK/tools/sf.py wb create <wb-id> [--project <p>] [--toolchain <t>]
+python3 $PACK/tools/sf.py wb create <wb-id> [--project <p>] [--toolchain <t>] [--evict-inactive]
 python3 $PACK/tools/sf.py wb env <wb-id> [--json | --shell]
 python3 $PACK/tools/sf.py wb status|clean [<wb-id> | --all]
 python3 $PACK/tools/sf.py brief <role> --board <goal-id> --task <task-id>
 ```
 
 Boards (`local/boards/`) and workbenches (`tmp/wb/`) are ephemeral hot working
-state. When `SWARM_WB=<task-id>` (or `SWARM_ARTIFACTS_DIR`) is set, `sf gate`
+state. When `SWARM_WB=<wb-id>` (or `SWARM_ARTIFACTS_DIR`) is set, `sf gate`
 isolates artifacts, coverage `.coverage` / `lcov.info`, test caches, and JSON
 receipts (`artifacts/receipts/<gate>.json`) inside
-`<PACK>/tmp/wb/<task-id>/artifacts/` automatically. On task sign-off, run
+`<PACK>/tmp/wb/<wb-id>/artifacts/` automatically. `sf brief` reports
+`wb_status` (`ready` vs `NOT CREATED`), `available_gates`, optional
+`native_mode`, and optional `research`/`research_brief`. On task sign-off, run
 `sf board clean <goal-id>` and `sf clean --all` so subsequent tasks start clean.
 
 ## Quality Gates (`gate`)
 
 ```sh
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate lint format_check
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate unit
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate acceptance
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate coverage lcov crap dry
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate lint format_check
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate unit
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate acceptance
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate coverage lcov crap dry
 python3 $PACK/tools/sf.py gate unit -- -k test_example
 python3 $PACK/tools/sf.py gate --list
 ```
@@ -93,8 +103,10 @@ Gate contracts:
 - `crap`: pure-Python AST analyzer (`tools/metrics/crap.py`, invoked via `sf
   gate crap` or `python3 -m metrics.crap`). Scores **function bodies only**
   (excluding `def` header, docstrings, and stubs) using `DA`+`BRDA` branch
-  coverage. Passes at `<= 10.0` (zero headroom); exits `2` when an unbaselined
-  function exceeds the threshold. Supports `--baseline` ratcheting.
+  coverage. Passes at `<= 10.0` (zero headroom); exits `1` when
+  `--use-existing-coverage` finds no LCOV file on disk (run `coverage lcov`
+  first) and exits `2` when an unbaselined function exceeds the threshold.
+  Supports `--baseline` ratcheting.
 - `dry`: pure-Python AST similarity analyzer (`tools/metrics/dry.py`, invoked
   via `sf gate dry` or `python3 -m metrics.dry`). Preserves Python operators
   (`is`, `is not`, `in`, `not in`, `//`, `@`, `**=`), strips docstrings, and
@@ -135,7 +147,7 @@ python3 $PACK/tools/sf.py arch runtime ls|show|validate|render
 python3 $PACK/tools/sf.py arch docs validate
 python3 $PACK/tools/sf.py arch render [classes|runtime|all]
 python3 $PACK/tools/sf.py arch metrics [--group-by segment|package|subsystem|layer] [--json]
-python3 $PACK/tools/sf.py arch audit [--strict] [--json]
+python3 $PACK/tools/sf.py arch audit [--strict] [--ignore-type-only] [--json]
 ```
 
 - `classes` scans ASTs live (including `__init__.py` re-exports, `async def`,
@@ -175,6 +187,39 @@ python3 $PACK/tools/sf.py uml policy show|order|level|foreign|omit|edge-kind|pro
   python3 $PACK/tools/sf.py uml policy propose flow "ingest,parse" "core,rules" "emit,sink"
   python3 $PACK/tools/sf.py uml validate --proposal flow
   ```
+
+## Optional Native C/C++/GPU & Remote Target (`native`, `remote`)
+
+```sh
+python3 $PACK/tools/sf.py native check [--remote <name>]
+python3 $PACK/tools/sf.py native audit <paths...> [--embedded] [--strict]
+python3 $PACK/tools/sf.py native abi <lib.so> [--remote <name>] [--require-symbol <sym>]
+python3 $PACK/tools/sf.py native run <ptxas|sanitizer|gst-leaks|nsys|ncu|tegrastats> [--remote <name>] -- <cmd...>
+python3 $PACK/tools/sf.py native soak [--duration 120] [--remote <name>] -- <cmd...>
+python3 $PACK/tools/sf.py remote list|probe|exec ...
+```
+
+Only active when a task touches C/C++/GPU files (`native_mode` in `sf brief`; see
+[protocol/native-plugin.md](../protocol/native-plugin.md)). Pure Python tasks skip
+all native gates. Remotes marked `protected: true` block `sf remote exec` unless
+`--allow-protected` is passed.
+
+## Install, Update, & Cleanup (`install`, `update`, `clean`)
+
+- **Install:** `sf install inspect --root <path>` probes Python virtualenvs
+  and native toolchains and writes `tmp/install-brief.md`; `sf install apply
+  --answers <json> [--dry-run]` writes untracked `config/pack.local.json` and
+  `PROJECT.md` cleanly without clobbering existing files (see
+  [INSTALL.md](../INSTALL.md)).
+- **Update:** `sf update check`, `diff`, `trial`, and `upstream` inspect
+  upstream vs local pack state without altering the repo (`upstream` audits
+  local pack improvements ready to push back); `sf update pick <paths...>
+  --yes` writes auto-backups under `local/backups/` and refuses dirty conflicts
+  unless `--force` is passed; `sf update apply --yes` fast-forwards cleanly, and
+  `sf update rollback` restores prior state.
+- **Cleanup:** `sf clean [--project <p>] [--boards] [--all] [--force] [--dry-run]`
+  refuses to delete unfinished boards under `local/boards/` unless `--force` is
+  passed.
 
 ## Not Here
 

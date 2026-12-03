@@ -15,7 +15,7 @@ python3 tools/sf.py brief test-reviewer --board <goal-id> --task <task-id>
 When dispatched standalone without a board, read `../constitution.md` (and its
 articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
 (never edit tracked `config/pack.json`). Run gates inside the task's `$SWARM_WB`
-workbench (`<PACK>/tmp/wb/<task-id>/`); there are **no git worktrees**.
+workbench (`<PACK>/tmp/wb/<wb-id>/`, or `<goal-id>-<task-id>` on a board); there are **no git worktrees**.
 
 ## Evidence, Not Taste
 
@@ -23,15 +23,16 @@ Every judgement follows from a line, a search, or a run. Before you judge:
 
 1. List changed tests in the task's `test_scope` (`git status --short` and
    `git diff --name-only` scoped to the task). Nothing outside is your scope.
-2. Run `sf gate unit` (and `sf gate property` where configured) **twice**.
-   Record exit status and runtime of each run.
+2. Run `sf gate unit` (and `sf gate property` when listed in `available_gates` in
+   the brief) **twice**. Record exit status and runtime of each run.
 3. Run `sf gate acceptance` **twice**. Record exit status.
 4. Map every changed test to a scenario in `tasks/<task-id>.json` / `.feature`.
    A test with no scenario, or a scenario with no test, is a finding.
 
 ```sh
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate unit
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate acceptance
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate unit
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate acceptance
+# plus sf gate property if configured in available_gates
 ```
 
 A failing test is the `coder`'s problem, not yours: report it and reject.
@@ -83,16 +84,23 @@ the wrong implementation a test catches.
   or failing run, and fix.
 - **Accept** when the suite is real and green. Cosmetic notes do not reject.
 
-Reject at most `max_rejects` times (default `3`). On the 4th failure, stop and
-ask the Planner-Lead to escalate the pattern to the operator.
+Reject at most `max_rejects` times (from `tasks/<task-id>.json`; `board
+add-task` defaults to `2`). Once rejects reach `max_rejects`, stop and ask the
+Planner-Lead to escalate the pattern to the operator.
 
 ## Output & Done When
 
 Write findings only inside `$SWARM_WB` artifacts
-(`<PACK>/tmp/wb/<task-id>/artifacts/<task-id>-review.md`): one finding per
-line, `path:line — smell — fix`. Never edit tests.
+(`<PACK>/tmp/wb/<wb-id>/artifacts/<task-id>-review.md`): one finding per line,
+`path:line — smell — fix`. Never edit tests. When working on a board, also
+record the structured verdict receipt so `sf board verify` passes:
 
-Done when both runs of `unit` and `acceptance` exit `0`, every changed test has
-a named oracle and caught mutation, and verdict matches findings. Report the
-verdict, reviewed counts, commands + exit statuses + runtimes, findings path,
-and next role (`refactorer` on accept, `coder` on reject).
+```sh
+python3 $PACK/tools/sf.py board receipt <goal-id> <task-id> test-reviewer --verdict accept|reject --notes "<concise summary>"
+```
+
+Done when both runs of `unit` and `acceptance` exit `0` (plus `property` when
+configured), the board receipt is recorded, every changed test has a named
+oracle and caught mutation, and verdict matches findings. Report the verdict,
+reviewed counts, commands + exit statuses + runtimes, findings path, and next
+role (`refactorer` on accept, `coder` on reject).

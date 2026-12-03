@@ -46,11 +46,11 @@ operator
 |---|---|---|
 | doctor | planner-lead | `sf doctor` exits 0 |
 | board & spec | planner-lead / consultant | `sf board validate <goal-id>` and `sf spec check` exit 0 (`arch docs validate` + pure-Python `tools/aps/`) |
-| implementation | coder | red test first, then green; `sf gate unit`, `sf gate acceptance`, `sf gate lint` exit 0 |
-| tests | test-reviewer | verdict accept; two runs each of unit and acceptance exit 0; every changed test has an oracle and named mutation |
+| implementation | coder | red test first, then green; `sf gate unit`, `sf gate acceptance`, `sf gate lint`, `sf gate format_check` exit 0 |
+| tests | test-reviewer | verdict accept (`sf board receipt ... test-reviewer --verdict accept`); two runs each of unit and acceptance exit 0; every changed test has an oracle and named mutation |
 | structure | refactorer | tests pass; `sf gate crap` ≤ 10.0 (`--branch`); `sf gate dry` < 0.82; `sf arch classes validate` exits 0 |
 | design views | planner-lead | changed view renders; `sf arch classes validate`, `runtime validate`, `docs validate` exit 0 |
-| terminal | architect | `sf uml scan`, `sf uml validate`, `sf gate lint format_check dry unit acceptance coverage lcov crap`, `sf arch classes|runtime|docs validate` all exit 0 |
+| terminal | architect | `sf uml scan`, `sf uml validate`, `sf gate lint format_check dry unit acceptance coverage lcov crap`, `sf arch classes|runtime|docs validate`, and `sf board verify` (on a board) exit 0 |
 
 ## Roles
 
@@ -62,6 +62,8 @@ operator
 | [test-reviewer](test-reviewer.md) | test verdict and mutation-honesty audit | findings only in `$SWARM_WB` artifacts |
 | [refactorer](refactorer.md) | complexity, duplication, property tests | scoped `write_scope` + `test_scope` |
 | [architect](architect.md) | Uncle Bob boundaries and terminal gate | scoped `write_scope` + `test_scope` |
+| [native-plugin](native-plugin.md) | optional C/C++/GPU plugin & soak playbook (`native_mode` only) | scoped native `write_scope` + `test_scope` |
+| [research](research.md) | optional research-first playbook for external epistemic grounding and primary-source verification | `local/boards/<goal-id>/RESEARCH.md` |
 
 *Deprecated in v0.3.0:* [orchestrator.md](orchestrator.md),
 [designer.md](designer.md), and [specifier.md](specifier.md) redirect to
@@ -71,7 +73,8 @@ operator
 
 - **Zero git worktrees.** Parallel waves run on one shared checkout using
   strictly disjoint `write_scope` locks plus isolated per-task `$SWARM_WB`
-  workbenches (`<PACK>/tmp/wb/<task-id>/` via `sf wb create`).
+  workbenches (`<PACK>/tmp/wb/<wb-id>/` — `<goal-id>-<task-id>` on a board,
+  created via `sf board claim --wb` or `sf wb create`).
 - Roles inside one task run sequentially (`coder` → `test-reviewer` →
   `refactorer` → `architect`) and report changed files, exact commands with exit
   status, and next step.

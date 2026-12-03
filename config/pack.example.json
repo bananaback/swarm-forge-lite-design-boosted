@@ -78,6 +78,16 @@
       "extra_path": []
     }
   },
+  "remotes": {
+    "gpu-dev": {
+      "host": "gpu-dev.example.local",
+      "user": "dev",
+      "remote_root": "/path/to/repo",
+      "container": "app-dev",
+      "container_root": "/workspace",
+      "protected": false
+    }
+  },
   "concurrency": {
     "max_agents": 4,
     "pytest_workers_per_agent": 2

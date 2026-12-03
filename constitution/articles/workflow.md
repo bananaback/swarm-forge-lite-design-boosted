@@ -9,8 +9,9 @@
   are intentionally absent.
 - Parallel waves run on the single shared checkout using strictly disjoint
   `write_scope` locks on the Swarm Board (`local/boards/<goal-id>/`) plus
-  isolated per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<task-id>/`
-  via `python3 tools/sf.py wb create`).
+  isolated per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`,
+  `<goal-id>-<task-id>` on a board, created via `sf board claim --wb` or
+  `python3 tools/sf.py wb create <wb-id>`).
 - Within one task, roles run sequentially (`coder` → `test-reviewer` →
   `refactorer` → `architect`); the files one role edits are the files the next
   role reads.
@@ -63,12 +64,14 @@
 ## Scratch Files & Ephemeral Hot State
 
 - Swarm Boards (`<PACK>/local/boards/<goal-id>/`), `$SWARM_WB` workbenches
-  (`<PACK>/tmp/wb/<task-id>/`), coverage data, receipts, and scratch reports
-  are ephemeral hot state — **not** permanent history.
+  (`<PACK>/tmp/wb/<wb-id>/`), coverage data, receipts, and scratch reports are
+  ephemeral hot state — **not** permanent history.
 - Clean finished boards, workbenches, and scratch on operator sign-off with
   `python3 tools/sf.py board clean <goal-id>` and
-  `python3 tools/sf.py clean --all` (`sf wb clean <task-id>` for single
-  workbenches) instead of accumulating stale state or deleting ad-hoc paths.
+  `python3 tools/sf.py clean --all` (`sf clean --all` refuses to delete
+  unfinished boards unless `--force` is passed; use `sf wb clean <wb-id>` for
+  single workbenches) instead of accumulating stale state or deleting ad-hoc
+  paths.
 - Do not use the system temporary directory, and do not leave scratch files in
   the project's tracked directories.
 

@@ -52,26 +52,34 @@ If you are an agent opening this pack for the first time:
 
 ## Install
 
-Two commands, an agent driving:
+Clone this pack beside or inside a project, then point an agent at `@INSTALL.md`
+for autonomous one-file onboarding (inspects tree + tooling, asks once,
+installs approved dev packages, writes untracked `config/pack.local.json` and
+`PROJECT.md`, proves `sf doctor` exits `0`). Manual CLI path:
 
 ```sh
-python3 tools/install.py inspect --root ../myproject
-python3 tools/install.py apply --answers install.json
+python3 tools/sf.py install inspect --root ../myproject
+python3 tools/sf.py install apply --answers tmp/install-answers.json --dry-run
+python3 tools/sf.py install apply --answers tmp/install-answers.json
 ```
 
-`inspect` writes a brief tagged `fact`, `guess`, or `missing`; ask only the
-`missing` ones. [INSTALL.md](INSTALL.md) covers both the agent path and the
-human-only path. `python3 tools/sf.py doctor` proves the result.
+`inspect` writes `tmp/install-brief.md` tagged `fact`, `guess`, or `missing`
+alongside detected Python/native tooling; [INSTALL.md](INSTALL.md) covers both
+the autonomous agent flow and the human-only path. `python3 tools/sf.py doctor`
+proves the result.
 
 ## Update
 
-Never a blind pull:
+Never a blind overwrite:
 
 ```sh
-python3 tools/sf.py update check          # read-only report grouped by risk
-python3 tools/sf.py update trial          # disposable upstream trial
-python3 tools/sf.py update apply --yes    # fast-forward, migrations, gates
-python3 tools/sf.py update rollback       # restore prior commit and state
+python3 tools/sf.py update check                  # read-only upstream + local state by risk
+python3 tools/sf.py update diff [--risk <r>]      # unified diff against upstream
+python3 tools/sf.py update trial                  # disposable upstream test against live config
+python3 tools/sf.py update pick <paths...> --yes  # selective pull (auto-backup in local/backups/)
+python3 tools/sf.py update apply --yes            # clean fast-forward, migrations, gates
+python3 tools/sf.py update upstream               # audit local changes ready to push upstream
+python3 tools/sf.py update rollback               # restore prior commit and harness state
 ```
 
 ## The Boundary
@@ -84,7 +92,7 @@ A pack holds separate layers of state and never mixes them:
 | workspace wiring: `config/pack.local.json`, `PROJECT.md` | the pack | no (gitignored) | cheap to recreate |
 | Swarm Boards: `local/boards/<goal-id>/` | the pack | no (gitignored) | ephemeral hot plans (cleaned on sign-off) |
 | project knowledge: `NN-*.md`, `.feature`, `design/` | the project repo | yes, by project | no |
-| workbench & scratch: `tmp/wb/<task-id>/`, `tmp/<project>/` | pack scratch | no (gitignored) | re-run gates |
+| workbench & scratch: `tmp/wb/<wb-id>/`, `tmp/<project>/` | pack scratch | no (gitignored) | re-run gates |
 
 Authored design data (`design/runtime.json`, `design/overlay.json`,
 `design/policy.json`) belongs in the project repo; `architecture/` in the pack
@@ -107,7 +115,8 @@ is a read-only legacy fallback.
 
 1. **Zero git worktrees.** Git worktrees are intentionally absent. Wave
    parallelism runs on one checkout via strictly disjoint `write_scope` locks
-   plus per-task `$SWARM_WB` sandboxes (`<PACK>/tmp/wb/<task-id>/`).
+   plus per-task `$SWARM_WB` sandboxes (`<PACK>/tmp/wb/<wb-id>/`,
+   `<goal-id>-<task-id>` when on a board).
 2. **Pure stdlib Python 3.11+ core.** Gherkin APS, CRAP, DRY, Clean
    Architecture scanning, Swarm Board, workbenches, and `sf` CLI run with zero
    external parser binaries.
@@ -130,15 +139,19 @@ PROJECT.md.example           template for local gitignored PROJECT.md
 protocol/README.md           5-role pipeline, consultant path, gates
 protocol/planner-lead.md     merged orchestrator + designer + specifier
 protocol/consultant.md       optional Frontier Consultant planning card
+protocol/native-plugin.md    optional C/C++/GPU plugin & soak playbook
+protocol/research.md         optional research-first playbook (epistemic grounding & primary verification)
 protocol/<role>.md           coder, test-reviewer, refactorer, architect (+ deprecated redirects)
 config/pack.example.json     config template (live wiring: config/pack.local.json)
 config/pack.schema.json      config schema
 INSTALL.md                   agent and human install paths
 CONTRIBUTING.md              invariants and release process
 examples/design/             skeletons for a project's design folder
-tools/sf.py                  unified CLI (doctor, gate, spec, arch, uml, board, wb, brief, clean, update, selftest)
+tools/sf.py                  unified CLI (doctor, gate, spec, arch, uml, board, wb, brief, native, remote, clean, install, update, selftest)
 tools/README.md              exact CLI commands and threshold contracts
 tools/design/README.md       spec shape and design surface
+tools/native/                optional C/C++/GPU static audit, parsers, ABI, soak
+tools/remote.py              optional SSH/container remote probe & exec with protected guard
 tools/aps/                   pure-Python Gherkin parser and IR DRY checker
 tools/arch/                  Uncle Bob scanner, metrics (Ca/Ce/I/A/D), Tarjan SCC, validator
 tools/metrics/               pure-Python AST CRAP and DRY analyzers
@@ -157,9 +170,8 @@ with zero inter-harness calls.
 
 - `sf doctor` fails: the row names the path and config key; fix it in
   `config/pack.local.json` and re-run.
-- `sf arch env` reports missing config: run `tools/install.py`, or set
-  `SWARM_CONFIG`.
+- `sf arch env` reports missing config: run `python3 tools/sf.py install inspect --root <project>` (or point an agent at `@INSTALL.md`), or set `SWARM_CONFIG`.
 - Stale scratch or workbench state: run `python3 tools/sf.py clean` or
-  `python3 tools/sf.py wb clean <task-id>`.
+  `python3 tools/sf.py wb clean <wb-id>`.
 - `sf update` refuses: dirty harness or diverged branch; `sf update check`
   lists the files.

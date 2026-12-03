@@ -253,6 +253,10 @@ def _environment(
     environment = dict(os.environ)
     environment["PACK_PROJECT"] = name
     environment["SWARM_ARTIFACTS_DIR"] = str(resolved_artifacts)
+    environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    environment.setdefault(
+        "RUFF_CACHE_DIR", str((resolved_artifacts / ".ruff_cache").resolve())
+    )
     extra_py = [
         str(PACK / "tools"),
         str(PACK / "tools" / "shared"),
@@ -312,7 +316,7 @@ def _write_receipt(
         "command": command,
         "exit_code": exit_code,
         "duration_seconds": round(duration_seconds, 4),
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
     }
     receipt_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 

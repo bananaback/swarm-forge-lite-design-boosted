@@ -297,3 +297,85 @@ def test_rollback_restores_prior_commit_and_state(tmp_path):
     assert git(b, "rev-parse", "HEAD").stdout.strip() == before
     state = json.loads((b / "local" / "harness.json").read_text(encoding="utf-8"))
     assert state["commit"] == before
+
+
+def test_trial_resolves_relative_project_root_in_local_config(tmp_path):
+    remote, b = _fixture(tmp_path)
+    local_cfg = _config(tmp_path / "proj")
+    local_cfg["projects"]["demo"]["project_root"] = "../proj"
+    _write(b / "config" / "pack.local.json", json.dumps(local_cfg, indent=2))
+    _upstream_commit(remote, tmp_path)
+    assert _git_fetch_result(b) == 0
+
+    result = _update(b, "trial")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ok   doctor demo:" in result.stdout
+
+
+def _git_fetch_result(repo: Path) -> int:
+    return git(repo, "fetch", "--quiet", "origin").returncode
+
+
+def test_diff_pick_and_upstream_selective_bidirectional_sync(tmp_path):
+    remote, b = _fixture(tmp_path)
+    a = _clone(remote, tmp_path / "a")
+    _write(a / "README.md", "# seed\n\nselective upstream doc fix\n")
+    _write(a / "tools" / "helper_new.py", "def ok():\n    return True\n")
+    git(a, "add", "-A")
+    git(a, "commit", "-m", "feat: add helper and update readme")
+    git(a, "push")
+
+    # Diverge b with a local commit and a dirty file
+    _write(b / "LOCAL_ONLY.md", "keep my local work\n")
+    git(b, "add", "LOCAL_ONLY.md")
+    git(b, "commit", "-m", "chore: local commit")
+    _write(b / "CHANGELOG.md", "# local dirty edit\n")
+
+    diff_beh = _update(b, "diff", "--risk", "behavior")
+    assert diff_beh.returncode == 0, diff_beh.stderr
+    assert "tools/helper_new.py" in diff_beh.stdout
+    assert "README.md" not in diff_beh.stdout
+
+    # Pick refuses dirty conflict unless --force
+    _write(a / "CHANGELOG.md", "# upstream changelog change\n")
+    git(a, "add", "CHANGELOG.md")
+    git(a, "commit", "-m", "docs: update changelog")
+    git(a, "push")
+
+    conflict = _update(b, "pick", "CHANGELOG.md", "--yes")
+    assert conflict.returncode == 1
+    assert "dirty" in (conflict.stdout + conflict.stderr)
+
+    # Dry-run previews add/update cleanly without writing
+    preview = _update(b, "pick", "README.md", "tools/helper_new.py", "--dry-run")
+    assert preview.returncode == 0, preview.stderr
+    assert "not applied" in preview.stdout
+    assert not (b / "tools" / "helper_new.py").exists()
+
+    # Selective apply backs up overwritten README.md and adds helper_new.py while preserving diverged commit
+    prior_readme = (b / "README.md").read_text(encoding="utf-8")
+    applied = _update(b, "pick", "README.md", "tools/helper_new.py", "--yes")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert "backup saved:" in applied.stdout
+    assert (b / "tools" / "helper_new.py").is_file()
+    assert "selective upstream doc fix" in (b / "README.md").read_text(encoding="utf-8")
+    assert (b / "LOCAL_ONLY.md").is_file()
+
+    state = json.loads((b / "local" / "harness.json").read_text(encoding="utf-8"))
+    backup_dir = b / state["last_pick"]["backup_dir"]
+    assert (backup_dir / "README.md").read_text(encoding="utf-8") == prior_readme
+
+    # Upstream audit lists ahead commits + dirty + untracked grouped by risk
+    _write(b / "protocol" / "extra.md", "# Extra\n")
+    _write(
+        b / "tools" / "doctor.py",
+        (b / "tools" / "doctor.py").read_text(encoding="utf-8") + "\n",
+    )
+    up_res = _update(b, "upstream", "--offline", "--json")
+    assert up_res.returncode == 0, up_res.stderr
+    payload = json.loads(up_res.stdout)
+    assert payload["ready"] is True
+    assert len(payload["ahead_commits"]) >= 1
+    assert "tools/doctor.py" in payload["dirty"]
+    assert "protocol/extra.md" in payload["untracked"]
+    assert payload["needs_release_meta"] is True

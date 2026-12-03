@@ -1,63 +1,90 @@
 # Install
 
-Two ways to install this pack for a project. Both end at the same green
-`sf doctor`. Part 1 is for an agent; Part 2 is for a human with no agent around.
+Drop this pack alongside (or inside) any project, then point an agent at this
+single file (`@INSTALL.md`) to inspect the workspace, install missing dev tools,
+create untracked local wiring (`config/pack.local.json`, `PROJECT.md`), and
+prove `sf doctor` exits `0`. Part 2 covers human-only installs.
 
 ---
 
-## Part 1 — for an agent
+## Part 1 — Autonomous Agent Onboarding (One-File Entrypoint)
 
-You are installing the harness for one project. Do not guess a path, and do not
-start work until `sf doctor` exits `0`.
+When the operator points you at this file to set up a project, execute Steps
+1–6 end-to-end automatically. Pause **only once** at Step 2 to confirm decisions
+and package installs before mutating the system or writing local wiring.
 
-1. **Inspect.** Ask the operator for the project path, then run:
-
-   ```sh
-   python3 tools/install.py inspect --root <project-path>
-   ```
-
-   It writes `tmp/install-brief.md` and prints it. The brief lists every detected
-   path with its certainty: `fact` (found), `guess` (derived), `missing` (a
-   question).
-
-2. **Ask once.** Send the operator **one** message: the detected root, the
-   recommendation for each `guess`, and only the `missing` keys as questions.
-   Attach the recommendation to every question. If a `missing` key cannot be
-   answered, say what it would take to discover it — do not invent a value.
-
-3. **Record the answers.** Write `install.json` with the skeleton from the brief,
-   with the operator's answers filled in and the confirmed `name` and `root`.
-   Keep the `design_root` only if the project repository accepts a new folder;
-   otherwise use the pack-relative fallback the brief suggests.
-
-4. **Dry run first**, then apply:
+1. **Locate & Inspect.** Identify the target project root(s) in the workspace
+   (ask once if multiple exist and the request did not name one), then run:
 
    ```sh
-   python3 tools/install.py apply --answers install.json --dry-run
-   python3 tools/install.py apply --answers install.json
+   python3 tools/sf.py install inspect --root <project-path>
    ```
 
-   `apply` writes `config/pack.local.json` (never tracked legacy `config/pack.json`),
-   never prompts, never overwrites an existing design file, and keeps local
-   config gitignored.
+   It scans the project layout, virtual environments, Python dev packages
+   (`missing_python_tools`), and optional native C/C++/CUDA files (`has_native`)
+   without writing any project or tracked pack file. If `has_native` is true,
+   also run `python3 tools/sf.py native check` to inspect local compilers and
+   analyzers.
 
-5. **Prove it.**
+2. **Ask Once (Single Confirmation Checkpoint).** Send **one** structured
+   message containing:
+   - the detected project root(s), `guess` defaults, and only `missing` keys (with
+     your concrete recommendation for each);
+   - whether `design_root` (`design/`) should live in the project repository or
+     as a pack-relative fallback;
+   - any missing Python dev packages (`missing_python_tools`) or missing native
+     packages (`missing_native_tools`), paired with the exact install command
+     targeting the project's virtual environment or OS package manager;
+   - optional remote targets (host, user, container name, protected flag) if
+     builds or profiling run on a remote machine;
+   - any project constraints (protected branches, read-only mounts, test runner
+     commands, linter configs).
+
+3. **Install Approved Tooling.** Once the operator confirms, install only the
+   approved missing dev packages into the selected virtual environment (and
+   approved native tools on the host), then re-run `sf install inspect` (and
+   `sf native check` if native) to confirm zero missing requirements.
+
+4. **Dry-Run & Apply Untracked Local Wiring.** Write answers to gitignored
+   `tmp/install-answers.json` (include `toolchains` / `remotes` if needed —
+   never edit tracked `config/pack.json` and never clobber existing `design/`
+   files), preview, and apply:
+
+   ```sh
+   python3 tools/sf.py install apply --answers tmp/install-answers.json --dry-run
+   python3 tools/sf.py install apply --answers tmp/install-answers.json
+   ```
+
+   `apply` creates/updates untracked `config/pack.local.json`, seeds missing
+   `design/{runtime,overlay,policy}.json` files, creates `tmp/<name>`, renders
+   `PROJECT.md` from `PROJECT.md.example` (if missing), and verifies gitignore
+   entries cover all local state.
+
+5. **Populate `PROJECT.md` & Optional Workspace Pointer.** Complete untracked
+   `PROJECT.md` with observed facts (host OS/arch, virtualenvs, source/doc/test
+   trees, constraints, remotes) leaving zero template placeholders. If the
+   workspace has a root agent instruction file and lacks a pointer yet, offer to
+   add a short Cold Start pointer referencing `<pack>/README.md` → `constitution.md`
+   → `PROJECT.md` → `config/pack.local.json`.
+
+6. **Prove Health & Hand Over.** Run and verify all exit `0`:
 
    ```sh
    python3 tools/sf.py doctor --project <name>
+   python3 tools/sf.py arch env
+   git status --short
    ```
 
-   Report every `fail` row with its remedy, and the exit status. A warning is
-   reported, not fixed.
+   Inside the pack, `git status --short` must stay empty after a clean install.
+   Report what was installed and created, any non-blocking warnings, and finish
+   with the standard warm-up sentences for Planner-Lead (and optional Frontier
+   Consultant):
 
-6. **Hand over.** Tell the operator what was created, where the design folder is,
-   and the one thing a human must still write: the project's environment record
-   (`PROJECT.md`). Projects may also check in optional `.swarmforge.json`
-   defaults layered beneath `config/pack.local.json`.
+   - Planner-Lead: `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
+   - Optional Consultant: `"Hello consultant, read <pack>/protocol/consultant.md to warm up your context and tell me when you are ready."`
 
-Never do these: guess a path; edit tracked `config/pack.json`; overwrite an
-existing `design/` file; run `apply` without a dry run on a tree that already
-has a config for another project.
+Never guess paths, never edit tracked `config/pack.json`, never overwrite
+existing `design/` or `PROJECT.md` files, and never use git worktrees.
 
 ---
 
@@ -66,25 +93,37 @@ has a config for another project.
 ```sh
 git clone <remote> swarm-forge-lite
 cd swarm-forge-lite
-python3 tools/install.py inspect --root ../myproject
+python3 tools/sf.py install inspect --root ../myproject
 ```
 
-Read the brief. Answer the `missing` rows by editing the skeleton, then:
+Read `tmp/install-brief.md`, save edited answers to `tmp/install-answers.json`,
+and install any missing packages shown under `## Tooling & Environment`. Then:
 
 ```sh
-python3 tools/install.py apply --answers install.json --dry-run
-python3 tools/install.py apply --answers install.json
+python3 tools/sf.py install apply --answers tmp/install-answers.json --dry-run
+python3 tools/sf.py install apply --answers tmp/install-answers.json
 python3 tools/sf.py doctor --project <name>
 ```
 
-What you should see: `ok` for the config, the project tree, the design folder,
-every declared spec, toolchains, and the capabilities your gates need; `warn`
-for non-blocking items (an uncommitted harness, a missing optional policy);
-`fail` for a missing required path.
+Fill in untracked `PROJECT.md` with your host, toolchain, and constraint notes.
+If `sf doctor` reports a `fail` row, fix the named key in
+`config/pack.local.json` and re-run — it is safe to repeat.
 
-Reading a failure: the row names the exact path and key. Fix the key in
-`config/pack.local.json` and run `sf doctor` again — it is safe to repeat.
+---
 
-If you want the design folder inside the repository, keep `design_root`; if the
-repository will not take new folders, set it to a pack-relative path and note
-that the data then lives outside version control.
+## Part 3 — Selective Sync & Updates
+
+To pull upstream improvements safely (or prepare local harness improvements to
+push back) without overwriting local changes blindly, use `sf update`:
+
+```sh
+python3 tools/sf.py update check                  # fetch + list upstream commits by risk
+python3 tools/sf.py update diff                   # inspect exact unified upstream diff
+python3 tools/sf.py update trial                  # disposable test against live project config
+python3 tools/sf.py update apply --yes            # clean fast-forward + rollback snapshot
+python3 tools/sf.py update pick <paths...> --yes  # selective pull with backup under local/backups/
+python3 tools/sf.py update upstream               # audit local ahead/dirty improvements to push back
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full selective-merge and
+upstream contribution workflow.

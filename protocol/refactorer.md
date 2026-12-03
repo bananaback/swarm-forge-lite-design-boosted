@@ -15,7 +15,7 @@ python3 tools/sf.py brief refactorer --board <goal-id> --task <task-id>
 When dispatched standalone without a board, read `../constitution.md` (and its
 articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
 (never edit tracked `config/pack.json`). Run gates inside `$SWARM_WB`
-(`<PACK>/tmp/wb/<task-id>/`); there are **no git worktrees**.
+(`<PACK>/tmp/wb/<wb-id>/`, or `<goal-id>-<task-id>` on a board); there are **no git worktrees**.
 
 ## Tools & Metrics Rules
 
@@ -28,12 +28,16 @@ articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
 - **CRAP `<= 10.0`** (via `sf gate coverage` + `sf gate lcov` + `sf gate crap`):
   measured by pure-Python AST analysis on **function bodies only** (excludes
   `def` header, docstrings, and stubs) with **branch coverage** (`--branch`,
-  combining `DA` + `BRDA`). Exit `2` means worst unbaselined score exceeds
-  `10.0`; `10.0` passes with zero headroom.
+  combining `DA` + `BRDA`). Always run `coverage lcov` in the same `$SWARM_WB`
+  before `crap`; otherwise `crap` exits `1` instead of scoring phantom `0%`
+  coverage. Exit `2` means worst unbaselined score exceeds `10.0`; `10.0`
+  passes with zero headroom.
 - **DRY `< 0.82`** (via `sf gate dry`): pure-Python AST similarity that
   **preserves Python operators** (`is`, `is not`, `in`, `not in`, `//`, `@`,
   `**=`) and **strips docstrings** (`--min-lines 4`, `--min-nodes 20`). Exit `2`
   means a non-baselined pair meets or exceeds `0.82`.
+- When touching C/C++/GPU plugin files (brief sets `native_mode`), also follow
+  `protocol/native-plugin.md` (`sf native audit`, host sanitizers, and `sf remote`).
 
 ## Procedure
 
@@ -47,10 +51,11 @@ articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
    speculative indirection.
 5. **Pin.** Add property tests where invariants hold: round trips, ordering,
    idempotence, conservation, parsing stability.
-6. **Verify.** Run all gates in `$SWARM_WB`:
+6. **Verify.** Run all gates in `$SWARM_WB` (plus `property` when listed in
+   `available_gates` in the brief):
 
 ```sh
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate unit coverage lcov crap dry acceptance lint format_check
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate unit coverage lcov crap dry acceptance lint format_check
 PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch classes validate
 ```
 

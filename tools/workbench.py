@@ -63,7 +63,7 @@ def wb_dir(pack: Path, wb_id: str) -> Path:
 
 
 def _utc_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 def _expand_token(text: str, pack: Path, project_root: Path, artifacts: Path) -> str:
@@ -224,6 +224,7 @@ def resolve_env_map(
     if tc.get("cmake"):
         env["CMAKE"] = _expand_token(str(tc["cmake"]), pack, project_root, artifacts)
     env["SWARM_WORKERS"] = workers
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env, extra_paths
 
 
@@ -239,6 +240,41 @@ def format_env_shell(env: dict[str, str], extra_paths: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _evict_oldest_inactive(
+    pack: Path, existing: list[str], *, needed: int
+) -> list[str]:
+    """Remove up to *needed* oldest inactive workbenches; raise if blocked."""
+    active = _active_board_wbs(pack)
+    root = wb_root(pack)
+    candidates: list[tuple[str, float, str]] = []
+    for name in existing:
+        if name in active:
+            continue
+        wdir = root / name
+        created = ""
+        meta_path = wdir / "meta.json"
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    created = str(loaded.get("created_at") or "")
+            except (OSError, ValueError):
+                created = ""
+        mtime = wdir.stat().st_mtime if wdir.exists() else 0.0
+        candidates.append((created, mtime, name))
+    candidates.sort(key=lambda item: (item[0] == "", item[0], item[1], item[2]))
+    if len(candidates) < needed:
+        raise WorkbenchError(
+            f"all {len(existing)} workbenches are active on in_progress board tasks; "
+            "complete a task or pass --force"
+        )
+    evicted: list[str] = []
+    for _, _, name in candidates[:needed]:
+        shutil.rmtree(root / name)
+        evicted.append(name)
+    return evicted
+
+
 def create_workbench(
     pack: Path,
     wb_id: str,
@@ -246,17 +282,27 @@ def create_workbench(
     project: str = "",
     toolchain: str = "",
     force: bool = False,
+    evict_inactive: bool = False,
 ) -> dict:
     """Create an isolated workbench directory with ``meta.json`` and ``env.sh``."""
     clean_id = validate_wb_id(wb_id)
     config, project_name, entry, _ = _select_project(pack, project)
     max_agents, workers = _concurrency_settings(config)
     existing = _existing_wb_names(pack)
+    evicted: list[str] = []
     if clean_id not in existing and len(existing) >= max_agents and not force:
-        raise WorkbenchError(
-            f"concurrency cap reached ({len(existing)}/{max_agents} workbenches); "
-            "clean an inactive workbench first"
-        )
+        if evict_inactive:
+            evicted = _evict_oldest_inactive(
+                pack, existing, needed=len(existing) - max_agents + 1
+            )
+        else:
+            active_count = len([n for n in existing if n in _active_board_wbs(pack)])
+            inactive_count = len(existing) - active_count
+            raise WorkbenchError(
+                f"concurrency cap reached ({len(existing)}/{max_agents} workbenches: "
+                f"{active_count} active, {inactive_count} inactive); "
+                "clean an inactive workbench or pass --evict-inactive"
+            )
     tc_name, _ = _resolve_toolchain(config, entry, toolchain)
 
     wdir = wb_dir(pack, clean_id)
@@ -288,7 +334,7 @@ def create_workbench(
     env_sh_path = wdir / "env.sh"
     env_sh_path.write_text(env_sh, encoding="utf-8")
     env_sh_path.chmod(0o755)
-    return {**meta, "path": str(wdir), "env": env}
+    return {**meta, "path": str(wdir), "env": env, "evicted": evicted}
 
 
 def load_meta(pack: Path, wb_id: str) -> dict:
@@ -407,6 +453,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_create.add_argument(
         "--force", action="store_true", help="bypass concurrency cap check"
     )
+    p_create.add_argument(
+        "--evict-inactive",
+        action="store_true",
+        help="evict oldest inactive workbench when at concurrency cap",
+    )
     p_create.add_argument("--json", action="store_true", help="output JSON")
 
     p_env = sub.add_parser("env", help="print resolved workbench environment")
@@ -445,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
                 project=args.project,
                 toolchain=args.toolchain,
                 force=args.force,
+                evict_inactive=args.evict_inactive,
             )
             if args.json:
                 print(json.dumps(result, indent=2))

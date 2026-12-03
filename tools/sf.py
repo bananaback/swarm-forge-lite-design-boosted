@@ -9,14 +9,18 @@ python3 tools/sf.py uml <command...>
 python3 tools/sf.py board <command...>
 python3 tools/sf.py wb <command...>
 python3 tools/sf.py brief <command...>
-python3 tools/sf.py clean [--project <p>] [--boards] [--all] [--dry-run]
-python3 tools/sf.py update <check|trial|apply|rollback>
+python3 tools/sf.py native <check|audit|parse|abi|soak|run> ...
+python3 tools/sf.py remote <list|probe|exec> ...
+python3 tools/sf.py clean [--project <p>] [--boards] [--all] [--force] [--dry-run]
+python3 tools/sf.py install <inspect|apply> ...
+python3 tools/sf.py update <check|diff|trial|pick|apply|upstream|rollback>
 python3 tools/sf.py selftest [--gates] [--coverage]
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -43,9 +47,21 @@ DELEGATED: dict[str, tuple[Path, str]] = {
     "board": (PACK / "tools" / "board.py", "Inspect and update the task board"),
     "wb": (PACK / "tools" / "workbench.py", "Manage isolated agent workbenches"),
     "brief": (PACK / "tools" / "brief.py", "Generate compact agent briefs"),
+    "native": (
+        PACK / "tools" / "native",
+        "Run optional C++/CUDA/GStreamer native checks, soak, and parsers",
+    ),
+    "remote": (
+        PACK / "tools" / "remote.py",
+        "Probe or run optional commands on a configured remote GPU target",
+    ),
+    "install": (
+        PACK / "tools" / "install.py",
+        "Inspect a project and write local harness wiring",
+    ),
     "update": (
         PACK / "tools" / "update.py",
-        "Check, trial, apply, or rollback harness updates",
+        "Check, diff, trial, pick, apply, upstream, or rollback harness updates",
     ),
     "selftest": (
         PACK / "tools" / "selftest.py",
@@ -76,8 +92,11 @@ commands:
   board     Inspect and update the task board
   wb        Manage isolated agent workbenches
   brief     Generate compact agent briefs
+  native    Run optional C++/CUDA/GStreamer native checks, soak, and parsers
+  remote    Probe or run optional commands on a configured remote GPU target
   clean     Remove stale scratch files under tmp/ safely
-  update    Check, trial, apply, or rollback harness updates
+  install   Inspect a project and write local harness wiring
+  update    Check, diff, trial, pick, apply, upstream, or rollback harness updates
   selftest  Run harness self-checks and contract suite
 
 Run `sf.py <command> --help` for subcommand options.
@@ -267,6 +286,29 @@ def _remove_path(path: Path, dry_run: bool) -> None:
     print(f"removed: {path}")
 
 
+def _unfinished_boards(boards_dir: Path) -> list[tuple[str, int]]:
+    """Return ``(goal_id, unfinished_task_count)`` for active/incomplete boards."""
+    unfinished: list[tuple[str, int]] = []
+    for entry in sorted(boards_dir.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        tasks_dir = entry / "tasks"
+        if not tasks_dir.is_dir():
+            continue
+        pending = 0
+        for task_file in tasks_dir.glob("*.json"):
+            try:
+                data = json.loads(task_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pending += 1
+                continue
+            if not isinstance(data, dict) or data.get("status") != "done":
+                pending += 1
+        if pending > 0:
+            unfinished.append((entry.name, pending))
+    return unfinished
+
+
 def _cmd_clean(args: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="sf.py clean",
@@ -289,6 +331,11 @@ def _cmd_clean(args: list[str]) -> int:
         help="also remove tmp/wb/ workbenches and local/boards/ hot boards",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="remove unfinished boards under local/boards/ too",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="print paths without deleting"
     )
     parsed = parser.parse_args(args)
@@ -305,14 +352,27 @@ def _cmd_clean(args: list[str]) -> int:
         if wb_dir.is_dir():
             _remove_path(wb_dir, parsed.dry_run)
             removed += 1
+    blocked = False
     if parsed.all or parsed.boards:
         boards_dir = PACK / "local" / "boards"
         if boards_dir.is_dir():
-            _remove_path(boards_dir, parsed.dry_run)
-            removed += 1
-    if removed == 0:
+            unfinished = _unfinished_boards(boards_dir)
+            if unfinished and not parsed.force:
+                details = ", ".join(
+                    f"{goal} ({count} unfinished)" for goal, count in unfinished
+                )
+                print(
+                    f"clean: warning — keeping {boards_dir} ({details}); "
+                    "pass --force (or finish boards) to remove",
+                    file=sys.stderr,
+                )
+                blocked = not parsed.dry_run
+            else:
+                _remove_path(boards_dir, parsed.dry_run)
+                removed += 1
+    if removed == 0 and not blocked:
         print("clean: nothing to remove")
-    return 0
+    return 1 if blocked else 0
 
 
 def main(argv: list[str] | None = None) -> int:

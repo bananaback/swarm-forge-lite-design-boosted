@@ -20,6 +20,7 @@ TOOLS = sorted(
         *(PACK / "tools" / "arch").glob("*.py"),
         *(PACK / "tools" / "design").glob("*.py"),
         *(PACK / "tools" / "metrics").glob("*.py"),
+        *(PACK / "tools" / "native").glob("*.py"),
         *(PACK / "tools" / "umlview").glob("*.py"),
         PACK / "tools" / "shared" / "packconfig.py",
         PACK / "tools" / "shared" / "packschema.py",

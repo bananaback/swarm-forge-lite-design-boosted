@@ -15,7 +15,7 @@ python3 tools/sf.py brief architect --board <goal-id> --task <task-id>
 When dispatched standalone without a board, read `../constitution.md` (and its
 articles), `../PROJECT.md`, this file, and `../config/pack.local.json` (never edit tracked `config/pack.json`).
 All work runs on a single checkout with **zero git worktrees**; run gates inside
-`$SWARM_WB` (`<PACK>/tmp/wb/<task-id>/`).
+`$SWARM_WB` (`<PACK>/tmp/wb/<wb-id>/`, or `<goal-id>-<task-id>` on a board).
 
 ## Review Lenses & Uncle Bob Architecture
 
@@ -43,11 +43,19 @@ task. For a read-only audit, verify and report without editing.
 Run inside the active `$SWARM_WB` workbench and stop on the first failure:
 
 ```sh
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py uml scan
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py uml validate
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py uml metrics
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py uml render
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate lint format_check dry unit acceptance coverage lcov crap
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py uml scan
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py uml validate
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py uml metrics
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py uml render
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate lint format_check dry unit acceptance coverage lcov crap
+```
+
+Add `property` to the gate list when present in `available_gates` in the
+brief, and always run `coverage lcov` in the same `$SWARM_WB` before `crap`.
+When working on a board, also run scope and receipt verification:
+
+```sh
+python3 $PACK/tools/sf.py board verify <goal-id> <task-id> --require-reviewer
 ```
 
 Then run the Design Gate (`arch` checks structural specs, runtime boxes, and
@@ -60,8 +68,8 @@ PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch docs validate
 PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch render all
 ```
 
-(`sf arch audit` runs class layers, policy rules, cycles, SDP, overlay, runtime,
-and specs in one pass.)
+(`sf arch audit [--strict] [--ignore-type-only]` runs class layers, policy
+rules, cycles, SDP, overlay, runtime, and specs in one pass.)
 
 Threshold precision:
 - **CRAP `<= 10.0`** (body-only AST + `--branch` coverage): `10.0` passes with
@@ -70,7 +78,9 @@ Threshold precision:
   fails when any non-baselined pair is at or above the threshold.
 
 If a gate fails outside your ownership, do not paper over it — report the exact
-command and failure and route back to `coder` or `refactorer`.
+command and failure and route back to `coder` or `refactorer`. When the task
+touches native C/C++/GPU plugins (`native_mode`), also verify the relevant
+`sf native` checks from `protocol/native-plugin.md`.
 
 ## Done When
 

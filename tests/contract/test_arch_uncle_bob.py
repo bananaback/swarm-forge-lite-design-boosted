@@ -1083,3 +1083,28 @@ def test_design_arch_cli_metrics_audit_render_and_remove_edge(
     assert arch.main(["classes", "remove", "edge", "--from", "x"]) == 1
     assert arch.main(["classes", "remove", "edge"]) == 1
     capsys.readouterr()
+
+
+def test_arch_apply_overlay_layers_resolves_class_root_prefix(
+    tmp_path: Path, monkeypatch
+):
+    proj = tmp_path / "proj"
+    _write_tree(
+        proj / "app" / "pipeline",
+        {
+            "__init__.py": "",
+            "mod/comp.py": (
+                "from app.pipeline.mod.shell.impl import Worker\n"
+                "class Composition:\n"
+                "    def build(self) -> Worker:\n"
+                "        return Worker()\n"
+            ),
+            "mod/shell/impl.py": "class Worker:\n    pass\n",
+        },
+    )
+    sr = scan_sources([proj / "app"])
+    monkeypatch.setattr(arch, "PIPELINE", proj / "app" / "pipeline")
+    overlay_data = {"annotations": {"mod.comp.Composition": {"layer": "shell"}}}
+    arch._apply_overlay_layers_to_scan(sr, overlay_data, roots=[proj / "app"])
+    assert sr.classes["app.pipeline.mod.comp.Composition"].layer == "shell"
+    assert check_class_layers(sr.classes, sr.class_edges) == []

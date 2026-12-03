@@ -37,6 +37,11 @@ from .baseline import (
 
 DEFAULT_THRESHOLD = 10.0
 
+
+class CoverageMissingError(Exception):
+    """Raised when ``--use-existing-coverage`` finds no LCOV report on disk."""
+
+
 _LCOV_DA = re.compile(r"DA:(\d+),(-|\d+)")
 _LCOV_BRDA = re.compile(r"BRDA:(\d+),([^,]*),([^,]*),(-|\d+)")
 
@@ -788,6 +793,11 @@ def _load_coverage(
     if options.no_coverage:
         return None
     if options.use_existing_coverage:
+        if not _lcov_paths(root):
+            raise CoverageMissingError(
+                f"crap: no existing LCOV coverage report found under {root}; "
+                "run coverage + lcov gates first (or omit --use-existing-coverage)."
+            )
         return load_lcov_bundle(root)
     if options.coverage_command:
         proc = subprocess.run(
@@ -878,7 +888,11 @@ def run(argv: list[str] | None = None) -> int:
         write_metrics([], root, options.threshold)
         return 0
 
-    lcov = _load_coverage(options, root, source_roots)
+    try:
+        lcov = _load_coverage(options, root, source_roots)
+    except CoverageMissingError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     entries = analyze_files(files, source_roots, root, lcov)
     metrics_file = write_metrics(entries, root, options.threshold)
     print(format_report(entries), end="", flush=True)

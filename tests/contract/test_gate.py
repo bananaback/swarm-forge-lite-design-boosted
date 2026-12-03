@@ -344,3 +344,15 @@ def test_gate_main_in_process_env_receipts_and_error_guards(
     # Unknown project triggers ConfigError
     assert gate.main(["--project", "nope", "ok"]) == 1
     assert "gate:" in capsys.readouterr().err
+
+    # _environment isolates RUFF_CACHE_DIR and PYTHONDONTWRITEBYTECODE into artifacts
+    monkeypatch.delenv("RUFF_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    env = gate._environment(
+        "demo",
+        {"project_root": str(proj)},
+        proj,
+        artifacts=tmp_path / "wb-art",
+    )
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["RUFF_CACHE_DIR"] == str((tmp_path / "wb-art" / ".ruff_cache").resolve())

@@ -246,6 +246,12 @@ class PipelineRuntime:
         encoding="utf-8",
     )
     artifacts = tmp_path / "artifacts"
+    lcov_path = artifacts / "target" / "coverage" / "python" / "lcov.info"
+    lcov_path.parent.mkdir(parents=True, exist_ok=True)
+    lcov_path.write_text(
+        f"SF:{mod.resolve()}\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n",
+        encoding="utf-8",
+    )
     code = crapper_cli.run(
         [
             "--root",
@@ -302,7 +308,12 @@ def test_changed_anchors_git_at_source_root_not_artifacts(tmp_path):
     )
 
     artifacts = tmp_path / "separate_artifacts_not_git"
-    artifacts.mkdir()
+    lcov_path = artifacts / "lcov.info"
+    lcov_path.parent.mkdir(parents=True, exist_ok=True)
+    lcov_path.write_text(
+        f"SF:{dirty.resolve()}\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n",
+        encoding="utf-8",
+    )
     code = crap.run(
         [
             "--root",
@@ -338,6 +349,12 @@ def test_baseline_ratchet_and_strict_changed(tmp_path):
     _git(repo, "commit", "-m", "init")
 
     artifacts = tmp_path / "artifacts"
+    lcov_path = artifacts / "lcov.info"
+    lcov_path.parent.mkdir(parents=True, exist_ok=True)
+    lcov_path.write_text(
+        f"SF:{mod.resolve()}\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n",
+        encoding="utf-8",
+    )
     baseline_file = tmp_path / "crap-baseline.json"
 
     assert (
@@ -631,6 +648,35 @@ def test_crap_cli_options_errors_and_coverage_command(tmp_path, monkeypatch, cap
             ]
         )
         == 0
+    )
+
+    # --use-existing-coverage without any LCOV report fails cleanly (exit 1), never phantom 0% (exit 2)
+    fresh_root = tmp_path / "fresh_proj"
+    assert (
+        crap.run(
+            [
+                "--root",
+                str(fresh_root),
+                "--source-root",
+                str(app),
+                "--use-existing-coverage",
+                "--threshold",
+                "10",
+            ]
+        )
+        == 1
+    )
+    missing_err = capsys.readouterr().err
+    assert "no existing LCOV" in missing_err
+    assert "threshold exceeded" not in missing_err
+    assert not (fresh_root / ".metrics" / "crap.edn").exists()
+
+    # Write real LCOV report so --use-existing-coverage evaluates baseline regression genuinely
+    lcov_path = tmp_path / "proj" / "target" / "coverage" / "python" / "lcov.info"
+    lcov_path.parent.mkdir(parents=True, exist_ok=True)
+    lcov_path.write_text(
+        f"SF:{mod.resolve()}\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n",
+        encoding="utf-8",
     )
 
     # Regression via crap increase in baseline (.edn)

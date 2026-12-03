@@ -238,13 +238,33 @@ def layer_violations(classes, edges) -> list[str]:
     return problems
 
 
-def _apply_overlay_layers_to_scan(scan_result, data: dict) -> None:
+def _apply_overlay_layers_to_scan(
+    scan_result, data: dict, roots: list[Path] | None = None
+) -> None:
     annotations = data.get("annotations", {})
     if not annotations:
         return
+    sub_prefixes: list[str] = []
+    pipeline_resolved = PIPELINE.resolve()
+    for base in roots or (paths.APP,):
+        base_resolved = base.resolve()
+        if pipeline_resolved != base_resolved and pipeline_resolved.is_relative_to(
+            base_resolved
+        ):
+            sub_prefixes.append(
+                pipeline_resolved.relative_to(base_resolved)
+                .as_posix()
+                .replace("/", ".")
+            )
     for sym in scan_result.classes.values():
         rel_cid = f"{sym.module_path.replace('/', '.')}.{sym.name}"
-        meta = annotations.get(sym.id) or annotations.get(rel_cid)
+        candidates = [sym.id, rel_cid]
+        for sub_prefix in sub_prefixes:
+            if rel_cid.startswith(sub_prefix + "."):
+                candidates.append(rel_cid[len(sub_prefix) + 1 :])
+        meta = next(
+            (annotations.get(c) for c in candidates if annotations.get(c)), None
+        )
         if meta and meta.get("layer"):
             sym.layer_override = meta["layer"]
 
@@ -749,7 +769,7 @@ def cmd_audit(args) -> int:
     roots = list(paths.SOURCE_ROOTS) or [paths.APP]
     scan_result = scan_sources(roots)
     data = _overlay()
-    _apply_overlay_layers_to_scan(scan_result, data)
+    _apply_overlay_layers_to_scan(scan_result, data, roots=roots)
     policy = _policy_data()
     prefix = policy.get("prefix", "")
 

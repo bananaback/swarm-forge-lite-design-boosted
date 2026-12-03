@@ -14,7 +14,7 @@ python3 tools/sf.py brief coder --board <goal-id> --task <task-id>
 When dispatched standalone without a board, read `../constitution.md` (and its
 articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
 (never edit tracked `config/pack.json`). Use the assigned `$SWARM_WB` workbench
-(`<PACK>/tmp/wb/<task-id>/`); there are **no git worktrees**.
+(`<PACK>/tmp/wb/<wb-id>/`, or `<goal-id>-<task-id>` on a board); there are **no git worktrees**.
 
 ## Tools
 
@@ -22,6 +22,12 @@ articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
 - `python3 $PACK/tools/sf.py arch classes deps <id>` — direct dependents.
 - `python3 $PACK/tools/sf.py arch classes validate` — run before handoff when
   your change touched class structure.
+- When touching C/C++/GPU plugin files (brief sets `native_mode`), also follow
+  `protocol/native-plugin.md` (`sf native audit`, host sanitizers, and `sf remote`).
+- If the brief links `RESEARCH.md` (`research_brief`) or sets a `research`
+  focus, read it before coding; if an unverified external API failure or
+  epistemic gap surfaces mid-task, follow `protocol/research.md` instead of
+  guessing.
 
 The `test-reviewer` judges your tests after you report. A reject comes back
 with `path:line` findings; fix the tests, not the reviewer.
@@ -70,17 +76,18 @@ example values.
 ## Commands
 
 ```sh
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate unit
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py spec check
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate acceptance
-PACK_PROJECT=<project> SWARM_WB=<task-id> python3 $PACK/tools/sf.py gate lint
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate unit
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py spec check
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate acceptance
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate lint
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate format_check
 ```
 
 ## Done When
 
 The unit test failed for the right reason and now passes; `spec check`, `unit`,
-`acceptance`, and `lint` exit `0`; nothing outside `write_scope` / `test_scope`
-changed.
+`acceptance`, `lint`, and `format_check` exit `0`; nothing outside
+`write_scope` / `test_scope` changed.
 
 ## Report
 

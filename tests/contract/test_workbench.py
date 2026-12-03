@@ -329,3 +329,45 @@ def test_workbench_text_output_errors_and_force_clean(tmp_path, monkeypatch, cap
     (wdir / "meta.json").write_text("[]", encoding="utf-8")
     assert wb.main(["env", "wb-badmeta"]) == 1
     assert "invalid metadata" in capsys.readouterr().err
+
+
+def test_evict_inactive_frees_oldest_inactive_workbench_only(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(
+        tmp_path,
+        concurrency={"max_agents": 2, "pytest_workers_per_agent": 2},
+    )
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    # Create two workbenches: oldest is active, second is inactive
+    assert wb.main(["create", "wb-active"]) == 0
+    assert wb.main(["create", "wb-stale"]) == 0
+    tasks_dir = pack / "local" / "boards" / "g1" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "T01.json").write_text(
+        json.dumps({"id": "T01", "status": "in_progress", "wb": "wb-active"}),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    # Without --evict-inactive, fails with active/inactive hint
+    assert wb.main(["create", "wb-new"]) == 1
+    assert "--evict-inactive" in capsys.readouterr().err
+
+    # --evict-inactive evicts wb-stale while preserving wb-active
+    assert wb.main(["create", "wb-new", "--evict-inactive", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["evicted"] == ["wb-stale"]
+    assert payload["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert not (pack / "tmp" / "wb" / "wb-stale").exists()
+    assert (pack / "tmp" / "wb" / "wb-active").is_dir()
+
+    # If wb-new is also active, all 2/2 are active -> evict refuses safely
+    (tasks_dir / "T02.json").write_text(
+        json.dumps({"id": "T02", "status": "in_progress", "wb": "wb-new"}),
+        encoding="utf-8",
+    )
+    assert wb.main(["create", "wb-third", "--evict-inactive"]) == 1
+    assert "all 2 workbenches are active" in capsys.readouterr().err
