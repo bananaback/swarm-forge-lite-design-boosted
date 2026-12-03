@@ -140,7 +140,7 @@ def test_toolchain_injection_and_invalid_wb_id(tmp_path, monkeypatch, capsys):
     pack, _ = _make_pack(
         tmp_path,
         toolchains={
-            "jetson": {
+            "remote_gpu": {
                 "python": "/opt/py312/bin/python3",
                 "ruff": "/opt/bin/ruff",
                 "cxx": "/usr/bin/aarch64-g++",
@@ -149,7 +149,7 @@ def test_toolchain_injection_and_invalid_wb_id(tmp_path, monkeypatch, capsys):
                 "extra_path": ["/opt/cuda/bin", "<PROJECT>/bin"],
             }
         },
-        project_toolchain="jetson",
+        project_toolchain="remote_gpu",
     )
     wb = _workbench_module()
     monkeypatch.setattr(wb, "PACK", pack)
@@ -157,7 +157,7 @@ def test_toolchain_injection_and_invalid_wb_id(tmp_path, monkeypatch, capsys):
     assert wb.main(["create", "../evil"]) == 1
     assert "invalid workbench id" in capsys.readouterr().err
 
-    assert wb.main(["create", "wb-tc", "--toolchain", "jetson"]) == 0
+    assert wb.main(["create", "wb-tc", "--toolchain", "remote_gpu"]) == 0
     capsys.readouterr()
     assert wb.main(["env", "wb-tc", "--json"]) == 0
     env_json = json.loads(capsys.readouterr().out)

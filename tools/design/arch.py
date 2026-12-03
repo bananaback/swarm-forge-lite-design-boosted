@@ -31,7 +31,14 @@ for _path in (str(HERE), str(PACK)):
 
 import class_model as class_map  # noqa: E402
 import overlay  # noqa: E402
-import paths  # noqa: E402
+
+_PATHS_ERROR: str | None = None
+try:
+    import paths  # noqa: E402
+except SystemExit as _err:
+    paths = None  # type: ignore[assignment]
+    _PATHS_ERROR = str(_err)
+
 import runtime_view  # noqa: E402
 from tools.arch.metrics import format_metrics_table, package_metrics  # noqa: E402
 from tools.arch.scan import scan_sources  # noqa: E402
@@ -42,15 +49,20 @@ from tools.arch.validate import (  # noqa: E402
     validate_architecture,
 )
 
-if paths.SUBSYSTEMS:
-    class_map.DIAGRAMS = paths.SUBSYSTEMS
-
-PIPELINE = paths.PIPELINE
-DOCS = paths.DOCS
-RUNTIME = paths.RUNTIME
-SPEC_DIR = paths.DOCS / "specs"
-
-SPECS = paths.SPECS
+if paths is not None:
+    if paths.SUBSYSTEMS:
+        class_map.DIAGRAMS = paths.SUBSYSTEMS
+    PIPELINE = paths.PIPELINE
+    DOCS = paths.DOCS
+    RUNTIME = paths.RUNTIME
+    SPEC_DIR = paths.DOCS / "specs"
+    SPECS = paths.SPECS
+else:
+    PIPELINE = Path()
+    DOCS = Path()
+    RUNTIME = Path()
+    SPEC_DIR = Path()
+    SPECS = {}
 SECTIONS = (
     "Responsibility",
     "Structure",
@@ -944,6 +956,8 @@ def main(argv: list[str] | None = None) -> int:
     audit_p.set_defaults(func=cmd_audit)
 
     args = parser.parse_args(argv)
+    if paths is None and _PATHS_ERROR is not None:
+        raise SystemExit(_PATHS_ERROR)
     return args.func(args)
 
 

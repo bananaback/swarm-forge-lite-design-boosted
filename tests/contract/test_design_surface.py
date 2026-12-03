@@ -13,12 +13,14 @@ import pytest
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PACK / "tools" / "design"))
+if str(PACK / "tests") not in sys.path:
+    sys.path.insert(0, str(PACK / "tests"))
+if str(PACK / "tools" / "design") not in sys.path:
+    sys.path.insert(0, str(PACK / "tools" / "design"))
 
-try:
-    import arch  # noqa: E402
-except SystemExit as error:  # no pack config yet
-    pytest.skip(f"design surface needs a pack config: {error}", allow_module_level=True)
+from conftest import import_arch  # noqa: E402
+
+arch = import_arch()
 
 import class_model  # noqa: E402
 import overlay  # noqa: E402
@@ -211,7 +213,8 @@ def test_classes_deps_rejects_an_ambiguous_class_name(tmp_path, monkeypatch, cap
     assert "ambiguous" in capsys.readouterr().err
 
 
-def test_classes_deps_agrees_with_classes_show_on_the_real_project(capsys):
+def test_classes_deps_agrees_with_classes_show(tmp_path, monkeypatch, capsys):
+    _fake_project(tmp_path, monkeypatch)
     assert arch.main(["classes", "show", "rule_check_osd.legend.ClassLegend"]) == 0
     dependents = _incoming_names(capsys.readouterr().out)
     assert dependents
@@ -467,7 +470,7 @@ def test_runtime_render_uses_the_authored_title(tmp_path):
     source.write_text(json.dumps(model), encoding="utf-8")
     out = tmp_path / "architecture.html"
 
-    runtime_view.render(source, out, project="deepstream")
+    runtime_view.render(source, out, project="alpha")
 
     page = out.read_text(encoding="utf-8")
     assert "<title>Control server — runtime architecture</title>" in page
@@ -480,10 +483,10 @@ def test_runtime_render_falls_back_to_the_project_name(tmp_path):
     source.write_text(json.dumps(model), encoding="utf-8")
     out = tmp_path / "architecture.html"
 
-    runtime_view.render(source, out, project="control-server")
+    runtime_view.render(source, out, project="beta")
 
     assert (
-        "<title>control-server — runtime architecture</title>"
+        "<title>beta — runtime architecture</title>"
         in out.read_text(encoding="utf-8")
     )
 

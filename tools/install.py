@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Install this pack for one project: inspect, ask, apply.
+"""Install this pack for one project: inspect, ask, apply (with optional scaffold).
 
     python3 tools/install.py inspect --root ../myproj
-    python3 tools/install.py apply --answers tmp/install-answers.json [--dry-run]
+    python3 tools/install.py apply --answers tmp/install-answers.json [--scaffold] [--dry-run]
 
-`inspect` writes a brief: layout facts, guesses, missing answers, and detected
-Python/native tooling. `apply` turns an answers file into
-`config/pack.local.json`, a `design/` folder, and an untracked `PROJECT.md`.
-Neither command ever prompts: an agent asks once, installs approved tools, and
-applies the answers.
+`inspect` writes a brief: workspace mode (`existing`, `multi_project`, or
+`greenfield`), layout facts, guesses, missing answers, and detected Python /
+native tooling while skipping the pack checkout itself. `apply` turns an answers
+file into `config/pack.local.json`, a `design/` folder, an untracked
+`PROJECT.md`, and (when `--scaffold` or `"scaffold": true` is passed for a new
+project) a clean starter layout that validates immediately.
 """
 
 from __future__ import annotations
@@ -30,6 +31,27 @@ DESIGN_FILES = ("runtime.json", "overlay.json", "policy.json")
 CORE_PYTHON_TOOLS = ("pytest", "coverage", "ruff", "hypothesis")
 NATIVE_EXTENSIONS = (".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh")
 NATIVE_FILENAMES = ("CMakeLists.txt",)
+_PROJECT_MANIFESTS = (
+    "pyproject.toml",
+    "setup.py",
+    "Cargo.toml",
+    "package.json",
+    "CMakeLists.txt",
+)
+_NON_SOURCE_DIRS = frozenset(
+    {
+        "tests",
+        "test",
+        "docs",
+        "doc",
+        "scripts",
+        "design",
+        "tmp",
+        "local",
+        "build",
+        "dist",
+    }
+)
 LOCAL_NATIVE_TOOLS = (
     "gcc",
     "g++",
@@ -50,6 +72,7 @@ _SKIP_SCAN_DIRS = frozenset(
         ".git",
         ".venv",
         "venv",
+        ".venvs",
         "node_modules",
         "__pycache__",
         "build",
@@ -66,14 +89,79 @@ _GITIGNORE_DEFAULTS = (
 )
 
 
+def _is_pack_path(path: Path) -> bool:
+    """True when `path` is the pack checkout or sits inside it."""
+    try:
+        resolved = path.resolve()
+        pack_resolved = PACK.resolve()
+    except OSError:
+        return False
+    return resolved == pack_resolved or pack_resolved in resolved.parents
+
+
 def _git_root(path: Path) -> Path:
+    if not path.exists():
+        return path
     result = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
         check=False,
     )
-    return Path(result.stdout.strip()) if result.returncode == 0 else path
+    if result.returncode == 0:
+        top = Path(result.stdout.strip()).resolve()
+        if not _is_pack_path(top):
+            return top
+    return path
+
+
+def _detect_source_root(top: Path) -> str:
+    found = _first_dir(top, SOURCE_CANDIDATES)
+    if found:
+        return found
+    if not top.is_dir():
+        return ""
+    pkg_dirs = [
+        entry.name
+        for entry in sorted(top.iterdir())
+        if entry.is_dir()
+        and not _is_pack_path(entry)
+        and not entry.name.startswith(".")
+        and entry.name not in _SKIP_SCAN_DIRS
+        and entry.name not in _NON_SOURCE_DIRS
+        and (entry / "__init__.py").is_file()
+    ]
+    return "." if pkg_dirs else ""
+
+
+def _discover_siblings(top: Path) -> list[str]:
+    """List direct child directories under `top` that look like standalone projects."""
+    if not top.is_dir():
+        return []
+    siblings: list[str] = []
+    for entry in sorted(top.iterdir()):
+        if not entry.is_dir():
+            continue
+        if (
+            entry.name.startswith(".")
+            or entry.name in _SKIP_SCAN_DIRS
+            or _is_pack_path(entry)
+        ):
+            continue
+        looks_like_project = (
+            (entry / ".git").exists()
+            or any((entry / manifest).is_file() for manifest in _PROJECT_MANIFESTS)
+            or any((entry / candidate).is_dir() for candidate in SOURCE_CANDIDATES)
+        )
+        if looks_like_project:
+            siblings.append(entry.name)
+    return siblings
+
+
+def _has_project_manifest(top: Path) -> bool:
+    return top.is_dir() and any(
+        (top / manifest).is_file() for manifest in _PROJECT_MANIFESTS
+    )
 
 
 def _first_dir(root: Path, names: tuple[str, ...]) -> str:
@@ -159,9 +247,10 @@ def _has_native_sources(root: Path) -> bool:
         dirnames[:] = [
             d
             for d in sorted(dirnames)
-            if d not in _SKIP_SCAN_DIRS and not d.startswith(".")
+            if d not in _SKIP_SCAN_DIRS
+            and not d.startswith(".")
+            and not _is_pack_path(Path(dirpath) / d)
         ]
-        _ = dirpath
         for fname in filenames:
             if (
                 fname in NATIVE_FILENAMES
@@ -201,21 +290,54 @@ def detect_tooling(root: Path) -> dict:
     }
 
 
+def _recommended_scaffold(name: str, top: Path) -> dict:
+    return {
+        "name": name,
+        "root": str(top),
+        "source_roots": ["src"],
+        "class_root": "src",
+        "test_paths": ["tests"],
+        "unit_paths": "tests/unit",
+        "features": "tests/features",
+        "docs_root": "docs",
+        "design_root": "design",
+        "specs": {"01-core.md": "core"},
+        "subsystems": [{"number": "01", "label": "core", "packages": ["core"]}],
+        "acceptance_command": "",
+        "artifacts_root": f"<PACK>/tmp/{name}",
+        "umlview": {
+            "policy": "design/policy.json",
+            "out": f"<PACK>/tmp/{name}/uml",
+        },
+        "scaffold": True,
+    }
+
+
 def detect(root: Path) -> dict:
-    """Facts, guesses, tooling, and gaps for one project tree; never writes."""
+    """Facts, guesses, tooling, workspace mode, and gaps for one path; never writes."""
     root = root.resolve()
     top = _git_root(root)
-    source = _first_dir(top, SOURCE_CANDIDATES)
+    exists = top.is_dir()
+    source = _detect_source_root(top)
     docs = top / "docs"
     tests = top / "tests"
     acceptance = tests / "acceptance" / "run_acceptance.py"
     subsystems = []
     if source and (top / source).is_dir():
-        for package in sorted(p for p in (top / source).iterdir() if p.is_dir()):
-            if not package.name.startswith(("__", ".")):
-                subsystems.append(
-                    {"number": "", "label": package.name, "packages": [package.name]}
-                )
+        scan_root = top if source == "." else (top / source)
+        for package in sorted(p for p in scan_root.iterdir() if p.is_dir()):
+            if (
+                package.name.startswith(("__", "."))
+                or package.name in _SKIP_SCAN_DIRS
+                or _is_pack_path(package)
+                or (source == "." and package.name in _NON_SOURCE_DIRS)
+            ):
+                continue
+            if source == "." and not (package / "__init__.py").is_file():
+                continue
+            subsystems.append(
+                {"number": "", "label": package.name, "packages": [package.name]}
+            )
     entry = {
         "project_root": os.path.relpath(top, PACK),
         "source_roots": [source] if source else [],
@@ -242,24 +364,55 @@ def detect(root: Path) -> dict:
     for key in ("design_root", "artifacts_root", "umlview"):
         certainties[key] = "guess"
     questions = [key for key, value in certainties.items() if value == "missing"]
+    siblings = _discover_siblings(top)
+    if (
+        entry["source_roots"]
+        or entry["test_paths"]
+        or entry["docs_root"]
+        or _has_project_manifest(top)
+    ):
+        workspace_mode = "existing"
+    elif siblings:
+        workspace_mode = "multi_project"
+    else:
+        workspace_mode = "greenfield"
+
+    name = top.name.lower()
     tooling = detect_tooling(top)
-    return {
-        "name": top.name.lower(),
+    report = {
+        "name": name,
         "root": str(top),
+        "exists": exists,
+        "workspace_mode": workspace_mode,
+        "sibling_projects": siblings,
         "entry": entry,
         "certainties": certainties,
         "questions": questions,
         "tooling": tooling,
     }
+    if workspace_mode == "greenfield":
+        report["recommended_scaffold"] = _recommended_scaffold(name, top)
+    return report
 
 
 def brief(report: dict) -> str:
     tooling = report.get("tooling") or {}
+    mode = report.get("workspace_mode", "existing")
+    siblings = report.get("sibling_projects") or []
     lines = [
         f"# Install brief — {report['name']}",
         "",
-        f"Detected root: `{report['root']}`",
+        f"Detected root: `{report['root']}` (mode: `{mode}`, exists: `{'yes' if report.get('exists', True) else 'no'}`)",
         "",
+    ]
+    if siblings:
+        lines += [
+            "## Sibling projects",
+            "",
+            *[f"- `{sub}` (`{(Path(report['root']) / sub).resolve()}`)" for sub in siblings],
+            "",
+        ]
+    lines += [
         "| key | value | certainty |",
         "|---|---|---|",
     ]
@@ -299,15 +452,22 @@ def brief(report: dict) -> str:
         "",
     ]
     lines += [f"- {question}" for question in report["questions"]] or ["- none"]
+    skeleton = report.get("recommended_scaffold") or {
+        "name": report["name"],
+        "root": report["root"],
+        **report["entry"],
+    }
+    heading = (
+        "## Recommended greenfield scaffold answers"
+        if "recommended_scaffold" in report
+        else "## Answers skeleton"
+    )
     lines += [
         "",
-        "## Answers skeleton",
+        heading,
         "",
         "```json",
-        json.dumps(
-            {"name": report["name"], "root": report["root"], **report["entry"]},
-            indent=2,
-        ),
+        json.dumps(skeleton, indent=2),
         "```",
     ]
     return "\n".join(lines) + "\n"
@@ -340,13 +500,160 @@ def _merge_mapping_section(config: dict, key: str, additions: object) -> None:
             section[sub_key] = sub_val
 
 
-def apply_answers(pack: Path, answers: dict, dry_run: bool = False) -> list[str]:
-    """Create local config, optional toolchains/remotes, design folder, and `PROJECT.md`."""
+def _render_design_template(
+    filename: str,
+    raw_text: str,
+    *,
+    name: str,
+    entry: dict,
+    scaffold: bool,
+) -> str:
+    text = raw_text.replace("<project>", name)
+    data = json.loads(text)
+    if filename == "policy.json":
+        src_roots = entry.get("source_roots") or []
+        if src_roots and src_roots[0] != ".":
+            data["root"] = str(src_roots[0])
+    elif filename == "runtime.json" and scaffold and not data.get("nodes"):
+        subsystems = entry.get("subsystems") or []
+        label = (
+            str(subsystems[0].get("label") or "core")
+            if subsystems and isinstance(subsystems[0], dict)
+            else "core"
+        )
+        pkgs = (
+            list(subsystems[0].get("packages") or [label])
+            if subsystems and isinstance(subsystems[0], dict)
+            else [label]
+        )
+        data["nodes"] = [
+            {
+                "id": label,
+                "package": pkgs[0],
+                "x": 80,
+                "y": 80,
+                "w": 220,
+                "h": 80,
+                "label": label,
+                "sub": "initial module boundary",
+                "note": None,
+                "tone": "core",
+            }
+        ]
+    return json.dumps(data, indent=2) + "\n"
+
+
+def _scaffold_file(path: Path, content: str, *, dry_run: bool, actions: list[str]) -> None:
+    if path.exists():
+        return
+    actions.append(f"scaffold: {path}")
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def _scaffold_dir(path: Path, *, dry_run: bool, actions: list[str]) -> None:
+    if path.exists():
+        return
+    actions.append(f"scaffold: {path}/")
+    if not dry_run:
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def _apply_scaffold(project: Path, *, name: str, entry: dict, dry_run: bool) -> list[str]:
+    actions: list[str] = []
+    _scaffold_dir(project, dry_run=dry_run, actions=actions)
+    src_roots = list(entry.get("source_roots") or ["src"])
+    pkg_rel = "src" if src_roots[0] == "." else src_roots[0]
+    src_dir = project if src_roots[0] == "." else project / pkg_rel
+    _scaffold_dir(src_dir, dry_run=dry_run, actions=actions)
+
+    subsystems = entry.get("subsystems") or [{"number": "01", "label": "core", "packages": ["core"]}]
+    first_pkg = "core"
+    if isinstance(subsystems[0], dict) and subsystems[0].get("packages"):
+        first_pkg = str(subsystems[0]["packages"][0])
+    pkg_dir = src_dir / first_pkg
+    _scaffold_file(
+        pkg_dir / "__init__.py",
+        f'"""Starter `{first_pkg}` package for {name}."""\n',
+        dry_run=dry_run,
+        actions=actions,
+    )
+
+    unit_rel = str(entry.get("unit_paths") or "tests/unit")
+    unit_dir = project / unit_rel
+    _scaffold_dir(unit_dir, dry_run=dry_run, actions=actions)
+    has_existing_unit = unit_dir.is_dir() and any(unit_dir.glob("test_*.py"))
+    if not has_existing_unit:
+        _scaffold_file(
+            unit_dir / "test_smoke.py",
+            f"import {first_pkg}\n\n\ndef test_package_imports():\n    assert {first_pkg}.__name__ == {first_pkg!r}\n",
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+    features_rel = str(entry.get("features") or "tests/features")
+    _scaffold_dir(project / features_rel, dry_run=dry_run, actions=actions)
+
+    docs_rel = str(entry.get("docs_root") or "docs")
+    specs = entry.get("specs") or {"01-core.md": first_pkg}
+    for spec_name, subsystem_label in specs.items():
+        spec_text = (
+            f"# {subsystem_label}\n\n"
+            "## Responsibility\n"
+            f"Owns the `{subsystem_label}` module boundaries for `{name}`.\n\n"
+            "## Structure\n"
+            f"Minimal package layout under `{pkg_rel}/{first_pkg}/`.\n\n"
+            "## Classes\n"
+            "| Class | What it does |\n"
+            "|---|---|\n\n"
+            "## Flow\n"
+            "Domain logic executes inside pure core modules behind explicit adapter seams.\n\n"
+            "## Design rules\n"
+            "- Keep pure core independent of concrete I/O adapters.\n\n"
+            "## Rejected\n"
+            "- None recorded yet.\n"
+        )
+        _scaffold_file(
+            project / docs_rel / "specs" / spec_name,
+            spec_text,
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+    pyproject_text = (
+        "[project]\n"
+        f'name = "{name}"\n'
+        'version = "0.1.0"\n'
+        'requires-python = ">=3.11"\n\n'
+        "[tool.pytest.ini_options]\n"
+        f'pythonpath = [{pkg_rel!r}]\n\n'
+        "[tool.ruff]\n"
+        "line-length = 88\n"
+    )
+    _scaffold_file(project / "pyproject.toml", pyproject_text, dry_run=dry_run, actions=actions)
+    _scaffold_file(
+        project / ".gitignore",
+        "__pycache__/\n*.py[cod]\n.venv/\n.pytest_cache/\n.ruff_cache/\n.coverage\ndist/\nbuild/\n",
+        dry_run=dry_run,
+        actions=actions,
+    )
+    return actions
+
+
+def apply_answers(
+    pack: Path,
+    answers: dict,
+    dry_run: bool = False,
+    scaffold: bool = False,
+) -> list[str]:
+    """Create local config, optional scaffold/toolchains/remotes, design folder, and `PROJECT.md`."""
     actions: list[str] = []
     name = answers.get("name")
     root = answers.get("root")
     if not name or not root:
         raise ValueError("answers need `name` and `root`")
+    use_scaffold = bool(scaffold or answers.get("scaffold", False))
     project = Path(root).expanduser().resolve()
 
     config_file = pack / "config" / "pack.local.json"
@@ -359,9 +666,26 @@ def apply_answers(pack: Path, answers: dict, dry_run: bool = False) -> list[str]
             "projects": {},
         }
 
-    reserved = {"name", "root", "toolchains", "remotes"}
+    reserved = {"name", "root", "toolchains", "remotes", "scaffold"}
     entry = {key: value for key, value in answers.items() if key not in reserved}
+    if use_scaffold and not entry.get("source_roots"):
+        entry["source_roots"] = ["src"]
+        entry.setdefault("class_root", "src")
     entry["project_root"] = os.path.relpath(project, pack)
+    if use_scaffold:
+        entry.setdefault("test_paths", ["tests"])
+        entry.setdefault("unit_paths", "tests/unit")
+        entry.setdefault("features", "tests/features")
+        entry.setdefault("docs_root", "docs")
+        entry.setdefault("design_root", "design")
+        entry.setdefault("specs", {"01-core.md": "core"})
+        entry.setdefault(
+            "subsystems", [{"number": "01", "label": "core", "packages": ["core"]}]
+        )
+        actions.extend(
+            _apply_scaffold(project, name=name, entry=entry, dry_run=dry_run)
+        )
+
     config["projects"][name] = entry
     if not config.get("default_project"):
         config["default_project"] = name
@@ -381,7 +705,11 @@ def apply_answers(pack: Path, answers: dict, dry_run: bool = False) -> list[str]
             actions.append(f"copy: {source} -> {destination}")
             if not dry_run:
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, destination)
+                raw = source.read_text(encoding="utf-8")
+                rendered_design = _render_design_template(
+                    filename, raw, name=name, entry=entry, scaffold=use_scaffold
+                )
+                destination.write_text(rendered_design, encoding="utf-8")
 
     project_md = pack / "PROJECT.md"
     if not project_md.exists():
@@ -424,6 +752,11 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--json", action="store_true")
     apply = commands.add_parser("apply", help="install from an answers file")
     apply.add_argument("--answers", required=True)
+    apply.add_argument(
+        "--scaffold",
+        action="store_true",
+        help="create missing starter src/, tests/, docs/specs/, and pyproject.toml for a greenfield project",
+    )
     apply.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -440,7 +773,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         answers = json.loads(Path(args.answers).read_text(encoding="utf-8"))
-        for action in apply_answers(PACK, answers, dry_run=args.dry_run):
+        for action in apply_answers(
+            PACK, answers, dry_run=args.dry_run, scaffold=args.scaffold
+        ):
             print(action)
     except (OSError, ValueError, KeyError) as error:
         print(f"install: {error}", file=sys.stderr)

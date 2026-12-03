@@ -67,6 +67,10 @@ def test_inspect_asks_only_for_what_it_cannot_find(tmp_path):
 def test_apply_writes_config_design_and_project_record(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
     root = _tree(tmp_path)
     answers = {
         "name": "demo",
@@ -94,6 +98,10 @@ def test_apply_writes_config_design_and_project_record(tmp_path):
 def test_apply_is_idempotent(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
     root = _tree(tmp_path)
     answers = {
         "name": "demo",
@@ -114,6 +122,10 @@ def test_apply_is_idempotent(tmp_path):
 def test_dry_run_writes_nothing(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
     root = _tree(tmp_path)
     answers = {
         "name": "demo",
@@ -131,6 +143,10 @@ def test_dry_run_writes_nothing(tmp_path):
 def test_answers_without_a_name_are_refused(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
 
     try:
         install.apply_answers(pack, {"root": str(tmp_path / "x")})
@@ -143,6 +159,10 @@ def test_answers_without_a_name_are_refused(tmp_path):
 def test_a_missing_project_record_is_copied_from_the_example(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
     root = _tree(tmp_path)
     (pack / "PROJECT.md.example").unlink()
 
@@ -176,6 +196,10 @@ def test_apply_merges_toolchains_remotes_and_renders_project_md(tmp_path):
     install = _install()
     pack = _pack(tmp_path)
     _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
+    _write(
         pack / "PROJECT.md.example",
         "# Project\n| <name> | <project_root> | <source_roots> | <docs_root> | <design_root> | <artifacts_root> |\n",
     )
@@ -207,3 +231,99 @@ def test_apply_merges_toolchains_remotes_and_renders_project_md(tmp_path):
     (pack / "PROJECT.md").write_text("# Custom keep\n", encoding="utf-8")
     install.apply_answers(pack, answers)
     assert (pack / "PROJECT.md").read_text(encoding="utf-8") == "# Custom keep\n"
+
+
+def test_greenfield_detection_and_pack_self_exclusion(tmp_path, monkeypatch):
+    install = _install()
+    workspace = tmp_path / "fresh-app"
+    pack = workspace / "swarm-forge-lite"
+    # Pollute pack with its own tools/tests/native files to ensure self-exclusion works
+    _write(pack / "tools" / "helper.cpp", "int main() { return 0; }\n")
+    _write(pack / "src" / "internal.py", "x = 1\n")
+    monkeypatch.setattr(install, "PACK", pack)
+
+    report = install.detect(workspace)
+    assert report["workspace_mode"] == "greenfield"
+    assert report["exists"] is True
+    assert report["sibling_projects"] == []
+    assert report["entry"]["source_roots"] == []
+    assert report["tooling"]["has_native"] is False
+    assert report["recommended_scaffold"]["scaffold"] is True
+    assert "## Recommended greenfield scaffold answers" in install.brief(report)
+
+
+def test_multi_project_detection_lists_siblings_and_skips_pack(tmp_path, monkeypatch):
+    install = _install()
+    ws = tmp_path / "workspace"
+    pack = ws / "swarm-forge-lite"
+    _write(pack / "tools" / "sf.py", "# pack\n")
+    _write(ws / "service-a" / "pyproject.toml", "[project]\nname = 'service-a'\n")
+    _write(ws / "service-b" / "src" / "pkg.py", "x = 1\n")
+    _write(ws / "notes" / "readme.txt", "ignore non-project folder\n")
+    monkeypatch.setattr(install, "PACK", pack)
+
+    report = install.detect(ws)
+    assert report["workspace_mode"] == "multi_project"
+    assert report["sibling_projects"] == ["service-a", "service-b"]
+    rendered = install.brief(report)
+    assert "## Sibling projects" in rendered
+    assert "service-a" in rendered
+
+
+def test_greenfield_scaffold_dry_run_and_doctor_passes(tmp_path):
+    install = _install()
+    import sys
+
+    sys.path.insert(0, str(PACK / "tools"))
+    sys.path.insert(0, str(PACK / "tools" / "shared"))
+    import doctor
+    import packconfig
+
+    pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
+    _write(
+        pack / "examples" / "design" / "runtime.json",
+        json.dumps({"title": "<project> — runtime architecture", "canvas": [1200, 700], "zones": [], "nodes": [], "edges": []}),
+    )
+    _write(
+        pack / "examples" / "design" / "policy.json",
+        json.dumps({"title": "<project>", "root": "app", "prefix": "", "order": [], "levels": [], "foreign": [], "edge_kinds": {}, "omit": [], "proposals": []}),
+    )
+    project = tmp_path / "brand-new"
+    project.mkdir()
+
+    report = install.detect(project)
+    answers = report["recommended_scaffold"]
+
+    dry_actions = install.apply_answers(pack, answers, dry_run=True, scaffold=True)
+    assert any(a.startswith("scaffold:") for a in dry_actions)
+    assert not (project / "src").exists()
+    assert not (pack / "config" / "pack.local.json").exists()
+
+    install.apply_answers(pack, answers, scaffold=True)
+    assert (project / "src" / "core" / "__init__.py").is_file()
+    assert (project / "tests" / "unit" / "test_smoke.py").is_file()
+    assert (project / "docs" / "specs" / "01-core.md").is_file()
+    assert (project / "pyproject.toml").is_file()
+
+    runtime_data = json.loads((project / "design" / "runtime.json").read_text(encoding="utf-8"))
+    assert runtime_data["title"] == "brand-new — runtime architecture"
+    assert runtime_data["nodes"][0]["package"] == "core"
+    policy_data = json.loads((project / "design" / "policy.json").read_text(encoding="utf-8"))
+    assert policy_data["title"] == "brand-new"
+    assert policy_data["root"] == "src"
+
+    cfg = packconfig.load(pack)
+    assert "scaffold" not in cfg["projects"]["brand-new"]
+    rows = doctor.run(pack, cfg, "brand-new")
+    failures = [text for status, text in rows if status == "fail"]
+    assert failures == [], failures
+
+    # Idempotency: existing scaffolded files are never overwritten
+    custom_spec = "# custom kept\n"
+    (project / "docs" / "specs" / "01-core.md").write_text(custom_spec, encoding="utf-8")
+    install.apply_answers(pack, answers, scaffold=True)
+    assert (project / "docs" / "specs" / "01-core.md").read_text(encoding="utf-8") == custom_spec

@@ -8,14 +8,86 @@ developer's environment cannot leak into a test.
 
 from __future__ import annotations
 
+import atexit
+import importlib
+import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 PACK = Path(__file__).resolve().parents[1]
+
+
+def _has_pack_config() -> bool:
+    if os.environ.get("SWARM_CONFIG", "").strip():
+        return True
+    return (
+        (PACK / "config" / "pack.local.json").is_file()
+        or (PACK / "config" / "pack.json").is_file()
+    )
+
+
+def import_arch():
+    """Import `tools/design/arch.py`, using an ephemeral synthetic config on bare clones."""
+    design_dir = str(PACK / "tools" / "design")
+    if design_dir not in sys.path:
+        sys.path.insert(0, design_dir)
+    if "arch" in sys.modules:
+        return sys.modules["arch"]
+    if _has_pack_config():
+        return importlib.import_module("arch")
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="sf-bare-arch-"))
+    atexit.register(shutil.rmtree, tmp_root, ignore_errors=True)
+    proj = tmp_root / "demo"
+    (proj / "app" / "pkg").mkdir(parents=True)
+    (proj / "app" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (proj / "docs" / "specs").mkdir(parents=True)
+    (proj / "design").mkdir(parents=True)
+    (proj / "design" / "runtime.json").write_text(
+        json.dumps({"title": "demo", "canvas": [100, 100], "zones": [], "nodes": [], "edges": []}),
+        encoding="utf-8",
+    )
+    (proj / "design" / "overlay.json").write_text(
+        json.dumps({"nodes": [], "edges": [], "annotations": {}}),
+        encoding="utf-8",
+    )
+    (proj / "design" / "policy.json").write_text(
+        json.dumps({"title": "demo", "root": "app", "prefix": "", "order": [], "levels": [], "foreign": [], "edge_kinds": {}, "omit": [], "proposals": []}),
+        encoding="utf-8",
+    )
+    cfg = tmp_root / "pack.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "default_project": "demo",
+                "projects": {
+                    "demo": {
+                        "project_root": str(proj),
+                        "source_roots": ["app"],
+                        "class_root": "app",
+                        "docs_root": "docs",
+                        "design_root": "design",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    prev = os.environ.get("SWARM_CONFIG")
+    os.environ["SWARM_CONFIG"] = str(cfg)
+    try:
+        return importlib.import_module("arch")
+    finally:
+        if prev is None:
+            os.environ.pop("SWARM_CONFIG", None)
+        else:
+            os.environ["SWARM_CONFIG"] = prev
 
 
 def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:

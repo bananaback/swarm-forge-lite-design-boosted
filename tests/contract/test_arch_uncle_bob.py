@@ -13,10 +13,14 @@ if str(PACK) not in sys.path:
     sys.path.insert(0, str(PACK))
 if str(PACK / "tools" / "design") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "design"))
+if str(PACK / "tests") not in sys.path:
+    sys.path.insert(0, str(PACK / "tests"))
 if str(PACK / "tools" / "umlview") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "umlview"))
 
-import arch
+from conftest import import_arch
+
+arch = import_arch()
 import class_model
 import metrics as uml_metrics
 import overlay

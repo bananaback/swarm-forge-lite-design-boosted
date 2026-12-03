@@ -43,7 +43,7 @@ def _write_pack(
             "demo": {
                 "project_root": str(project_dir),
                 "source_roots": ["app"],
-                "remote": "jetson-dev",
+                "remote": "gpu-dev",
             }
         },
     }
@@ -55,22 +55,22 @@ def _write_pack(
 
 def _default_remotes() -> dict:
     return {
-        "jetson-dev": {
+        "gpu-dev": {
             "host": "10.0.0.50",
-            "user": "nvidia",
+            "user": "dev",
             "port": 2222,
-            "identity_file": "~/.ssh/id_jetson",
+            "identity_file": "~/.ssh/id_gpu",
             "remote_root": "/workspace",
-            "container": "ds-dev",
+            "container": "app-dev",
             "control_persist": "120s",
             "timeout_seconds": 30,
             "protected": False,
             "env": {"CUDA_VISIBLE_DEVICES": "0", "MODE": "dev"},
         },
-        "jetson-live": {
+        "gpu-prod": {
             "host": "10.0.0.99",
-            "user": "nvidia",
-            "remote_root": "/opt/ds91",
+            "user": "dev",
+            "remote_root": "/opt/app",
             "protected": True,
         },
     }
@@ -81,13 +81,13 @@ def test_load_remote_explicit_project_and_single_fallback(tmp_path, monkeypatch)
     pack = _write_pack(tmp_path, remotes=_default_remotes())
     monkeypatch.delenv("PACK_PROJECT", raising=False)
 
-    rname, cfg = remote.load_remote(pack, "jetson-live")
-    assert rname == "jetson-live"
+    rname, cfg = remote.load_remote(pack, "gpu-prod")
+    assert rname == "gpu-prod"
     assert cfg["host"] == "10.0.0.99"
 
     rname, cfg = remote.load_remote(pack, project="demo")
-    assert rname == "jetson-dev"
-    assert cfg["container"] == "ds-dev"
+    assert rname == "gpu-dev"
+    assert cfg["container"] == "app-dev"
 
     # Single-remote fallback when project has no `remote`
     single_pack = _write_pack(
@@ -131,7 +131,7 @@ def test_load_remote_errors_are_helpful(tmp_path, monkeypatch):
         },
         default_project="bare",
     )
-    with pytest.raises(remote.RemoteError, match="jetson-dev"):
+    with pytest.raises(remote.RemoteError, match="gpu-dev"):
         remote.load_remote(multi)
 
     # Unknown remote / unknown project / missing host
@@ -149,13 +149,13 @@ def test_load_remote_errors_are_helpful(tmp_path, monkeypatch):
 
 def test_build_ssh_command_container_and_host_only(tmp_path):
     remote = _remote_mod()
-    cfg = _default_remotes()["jetson-dev"]
+    cfg = _default_remotes()["gpu-dev"]
     ctrl = tmp_path / "ssh"
 
     cmd = remote.build_ssh_command(
         cfg,
         ["pytest", "-q", "tests/unit"],
-        cwd="deepstream",
+        cwd="service",
         extra_env={"MODE": "test", "NEW_VAR": "a b"},
         control_dir=ctrl,
     )
@@ -172,16 +172,16 @@ def test_build_ssh_command_container_and_host_only(tmp_path):
     assert f"ControlPath={ctrl / 'cm-%C'}" in cmd
     assert "-p" in cmd and cmd[cmd.index("-p") + 1] == "2222"
     assert "-i" in cmd and "~" not in cmd[cmd.index("-i") + 1]
-    assert cmd[-2] == "nvidia@10.0.0.50"
+    assert cmd[-2] == "dev@10.0.0.50"
 
     inner_argv = shlex.split(cmd[-1])
     assert inner_argv[:3] == ["docker", "exec", "-i"]
-    assert inner_argv[inner_argv.index("-w") + 1] == "/workspace/deepstream"
+    assert inner_argv[inner_argv.index("-w") + 1] == "/workspace/service"
     env_pairs = [inner_argv[i + 1] for i, tok in enumerate(inner_argv) if tok == "-e"]
     assert "CUDA_VISIBLE_DEVICES=0" in env_pairs
     assert "MODE=test" in env_pairs
     assert "NEW_VAR=a b" in env_pairs
-    assert inner_argv[-4:] == ["ds-dev", "sh", "-lc", "pytest -q tests/unit"]
+    assert inner_argv[-4:] == ["app-dev", "sh", "-lc", "pytest -q tests/unit"]
 
     # host_only=True bypasses docker exec and uses absolute cwd override
     host_cmd = remote.build_ssh_command(
@@ -220,9 +220,9 @@ def test_probe_remote_allows_protected_and_parses_tools(tmp_path):
         return SimpleNamespace(returncode=0, stdout="\n".join(lines), stderr="")
 
     # Protected target MUST be allowed by probe
-    report = remote.probe_remote(pack, "jetson-live", timeout=12, runner=fake_runner)
+    report = remote.probe_remote(pack, "gpu-prod", timeout=12, runner=fake_runner)
     assert seen_timeouts[-1] == 12
-    assert report["name"] == "jetson-live"
+    assert report["name"] == "gpu-prod"
     assert report["host"] == "10.0.0.99"
     assert report["container"] == ""
     assert report["reachable"] is True
@@ -236,12 +236,12 @@ def test_probe_remote_allows_protected_and_parses_tools(tmp_path):
     assert "docker" not in seen_cmds[0][-1]
 
     # Container target vs host_only=True
-    c_report = remote.probe_remote(pack, "jetson-dev", runner=fake_runner)
-    assert c_report["container"] == "ds-dev"
+    c_report = remote.probe_remote(pack, "gpu-dev", runner=fake_runner)
+    assert c_report["container"] == "app-dev"
     assert "docker exec" in seen_cmds[1][-1]
 
     h_report = remote.probe_remote(
-        pack, "jetson-dev", host_only=True, runner=fake_runner
+        pack, "gpu-dev", host_only=True, runner=fake_runner
     )
     assert h_report["host_only"] is True
     assert h_report["container"] == ""
@@ -255,7 +255,7 @@ def test_probe_remote_unreachable_and_timeout(tmp_path):
     def fail_runner(cmd, **kwargs):
         return SimpleNamespace(returncode=255, stdout="", stderr="Connection refused")
 
-    res = remote.probe_remote(pack, "jetson-dev", runner=fail_runner)
+    res = remote.probe_remote(pack, "gpu-dev", runner=fail_runner)
     assert res["reachable"] is False
     assert res["exit_code"] == 255
     assert "Connection refused" in res["stderr"]
@@ -265,7 +265,7 @@ def test_probe_remote_unreachable_and_timeout(tmp_path):
     def timeout_runner(cmd, **kwargs):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
 
-    t_res = remote.probe_remote(pack, "jetson-dev", timeout=5, runner=timeout_runner)
+    t_res = remote.probe_remote(pack, "gpu-dev", timeout=5, runner=timeout_runner)
     assert t_res["reachable"] is False
     assert t_res["exit_code"] == 124
     assert "timeout" in t_res["stderr"].lower()
@@ -277,9 +277,9 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
 
     # Protected target blocked even on dry_run unless allow_protected=True
     with pytest.raises(remote.RemoteError, match="--allow-protected"):
-        remote.exec_remote(pack, ["ls"], name="jetson-live")
+        remote.exec_remote(pack, ["ls"], name="gpu-prod")
     with pytest.raises(remote.RemoteError, match="--allow-protected"):
-        remote.exec_remote(pack, ["ls"], name="jetson-live", dry_run=True)
+        remote.exec_remote(pack, ["ls"], name="gpu-prod", dry_run=True)
 
     # dry_run does not call runner
     called = False
@@ -290,13 +290,13 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0)
 
     dry = remote.exec_remote(
-        pack, ["echo", "hi"], name="jetson-dev", dry_run=True, runner=boom_runner
+        pack, ["echo", "hi"], name="gpu-dev", dry_run=True, runner=boom_runner
     )
     assert called is False
     assert dry["ok"] is True
     assert dry["dry_run"] is True
     assert dry["exit_code"] == 0
-    assert dry["container"] == "ds-dev"
+    assert dry["container"] == "app-dev"
     assert isinstance(dry["ssh_command"], list)
 
     # Real exec with SWARM_WB writes receipt under pack/tmp/wb/<wb>/artifacts/receipts/
@@ -312,7 +312,7 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
     res = remote.exec_remote(
         pack,
         ["cmake", "--build", "build"],
-        name="jetson-dev",
+        name="gpu-dev",
         cwd="sub",
         extra_env={"NINJA_STATUS": "[%f/%t] "},
         receipt_name="remote-build",
@@ -333,9 +333,9 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
     )
     assert receipt_file.is_file()
     payload = json.loads(receipt_file.read_text(encoding="utf-8"))
-    assert payload["remote"] == "jetson-dev"
+    assert payload["remote"] == "gpu-dev"
     assert payload["host"] == "10.0.0.50"
-    assert payload["container"] == "ds-dev"
+    assert payload["container"] == "app-dev"
     assert payload["host_only"] is False
     assert payload["command"] == ["cmake", "--build", "build"]
     assert payload["exit_code"] == 0
@@ -347,7 +347,7 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
     res_no_wb = remote.exec_remote(
         pack,
         ["true"],
-        name="jetson-live",
+        name="gpu-prod",
         allow_protected=True,
         receipt_name="ignored",
         runner=ok_runner,
@@ -371,7 +371,7 @@ def test_cli_list_probe_exec_and_error_cases(tmp_path, monkeypatch, capsys):
     # list --json
     assert remote.main(["list", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)
-    assert set(listed) == {"jetson-dev", "jetson-live"}
+    assert set(listed) == {"gpu-dev", "gpu-prod"}
 
     # probe --json (reachable vs unreachable)
     monkeypatch.setattr(
@@ -381,7 +381,7 @@ def test_cli_list_probe_exec_and_error_cases(tmp_path, monkeypatch, capsys):
             returncode=0, stdout="OS=Linux aarch64\nTOOL:gcc=/usr/bin/gcc\n", stderr=""
         ),
     )
-    assert remote.main(["probe", "jetson-dev", "--json"]) == 0
+    assert remote.main(["probe", "gpu-dev", "--json"]) == 0
     probed = json.loads(capsys.readouterr().out)
     assert probed["reachable"] is True
     assert probed["tools"]["gcc"] == "/usr/bin/gcc"
@@ -393,11 +393,11 @@ def test_cli_list_probe_exec_and_error_cases(tmp_path, monkeypatch, capsys):
             returncode=255, stdout="", stderr="ssh: connect failed"
         ),
     )
-    assert remote.main(["probe", "jetson-dev"]) == 1
+    assert remote.main(["probe", "gpu-dev"]) == 1
     capsys.readouterr()
 
     # exec missing `-- <cmd...>` -> 1
-    assert remote.main(["exec", "jetson-dev"]) == 1
+    assert remote.main(["exec", "gpu-dev"]) == 1
     assert "requires `-- <cmd...>`" in capsys.readouterr().err
 
     # exec unknown remote -> 1
@@ -405,7 +405,7 @@ def test_cli_list_probe_exec_and_error_cases(tmp_path, monkeypatch, capsys):
     assert "unknown remote" in capsys.readouterr().err
 
     # exec protected blocked -> 1
-    assert remote.main(["exec", "jetson-live", "--", "ls"]) == 1
+    assert remote.main(["exec", "gpu-prod", "--", "ls"]) == 1
     assert "--allow-protected" in capsys.readouterr().err
 
     # exec `--` preserves flags in remote command and propagates exact exit code
@@ -420,7 +420,7 @@ def test_cli_list_probe_exec_and_error_cases(tmp_path, monkeypatch, capsys):
     code = remote.main(
         [
             "exec",
-            "jetson-live",
+            "gpu-prod",
             "--allow-protected",
             "--cwd",
             "/tmp",
@@ -457,7 +457,7 @@ def test_exec_artifacts_dir_and_timeout_and_cli_text_outputs(
     res = remote.exec_remote(
         pack,
         "echo ok",
-        name="jetson-dev",
+        name="gpu-dev",
         receipt_name="custom",
         runner=lambda cmd, **kw: SimpleNamespace(returncode=0),
     )
@@ -470,13 +470,13 @@ def test_exec_artifacts_dir_and_timeout_and_cli_text_outputs(
 
     with pytest.raises(remote.RemoteError, match="timed out"):
         remote.exec_remote(
-            pack, ["sleep", "10"], name="jetson-dev", timeout=4, runner=timeout_exec
+            pack, ["sleep", "10"], name="gpu-dev", timeout=4, runner=timeout_exec
         )
 
     # Text `list`, subcommand `--help`, and `--dry-run`
     assert remote.main(["list"]) == 0
     list_out = capsys.readouterr().out
-    assert "jetson-dev" in list_out
+    assert "gpu-dev" in list_out
     assert "protected" in list_out
 
     for sub in ("list", "probe", "exec"):
@@ -485,7 +485,7 @@ def test_exec_artifacts_dir_and_timeout_and_cli_text_outputs(
         assert sub_help.value.code == 0
         capsys.readouterr()
 
-    assert remote.main(["exec", "jetson-dev", "--dry-run", "--", "uname", "-a"]) == 0
+    assert remote.main(["exec", "gpu-dev", "--dry-run", "--", "uname", "-a"]) == 0
     dry_out = capsys.readouterr().out
     assert "docker exec -i" in dry_out
 
@@ -500,7 +500,7 @@ def test_long_pack_path_uses_short_control_socket_dir(tmp_path):
 def test_container_root_overrides_host_remote_root_only_inside_container():
     remote = _remote_mod()
     cfg = {
-        "host": "jetson.local",
+        "host": "gpu.local",
         "user": "dev",
         "remote_root": "/host/checkout",
         "container": "app-dev",

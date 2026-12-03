@@ -1,4 +1,4 @@
-"""Pure-stdlib static analyzer for C++ / CUDA / GStreamer / DeepStream code."""
+"""Pure-stdlib static analyzer for C++ / CUDA / GStreamer / NVBuf media code."""
 
 from __future__ import annotations
 

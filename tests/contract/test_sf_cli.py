@@ -324,16 +324,16 @@ def test_sf_trailing_project_flag_forwarded_via_env_before_double_dash(
     monkeypatch.setattr(subprocess, "call", fake_call)
     monkeypatch.delenv("PACK_PROJECT", raising=False)
 
-    assert sf.main(["uml", "validate", "--strict", "--project", "deepstream"]) == 0
+    assert sf.main(["uml", "validate", "--strict", "--project", "alpha"]) == 0
     assert seen[-1][0][2:] == ["validate", "--strict"]
-    assert seen[-1][1]["PACK_PROJECT"] == "deepstream"
+    assert seen[-1][1]["PACK_PROJECT"] == "alpha"
 
     assert (
         sf.main(
             [
                 "gate",
                 "unit",
-                "--project=control-server",
+                "--project=beta",
                 "--",
                 "--project",
                 "kept-literal",
@@ -342,7 +342,7 @@ def test_sf_trailing_project_flag_forwarded_via_env_before_double_dash(
         == 0
     )
     assert seen[-1][0][2:] == ["unit", "--", "--project", "kept-literal"]
-    assert seen[-1][1]["PACK_PROJECT"] == "control-server"
+    assert seen[-1][1]["PACK_PROJECT"] == "beta"
 
     assert sf.main(["uml", "validate", "--project"]) == 2
     assert "--project requires a value" in capsys.readouterr().err

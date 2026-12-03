@@ -62,9 +62,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = packconfig.load(PACK)
         projects = sorted(config.get("projects") or {})
-    except packconfig.ConfigError as error:
-        print(f"FAIL config: {error}")
-        return 1
+    except packconfig.ConfigError:
+        rows.append(
+            (
+                "project checks",
+                0,
+                "skipped (no local config/pack.local.json yet; run sf install)",
+            )
+        )
+        projects = []
 
     for project in projects:
         code, message = _run([sys.executable, str(PACK / "tools" / "doctor.py")], project)

@@ -103,3 +103,31 @@ def test_the_guard_catches_host_and_obsolete_workflow_leaks(tmp_path):
     assert any("pack.json" in p for p in problems)
     assert any("stale rm -f" in p for p in problems)
     assert any("raw codegraph" in p for p in problems)
+
+
+def test_no_tracked_project_wiring_or_architecture_dumps_exist():
+    assert not (PACK / "config" / "pack.json").exists()
+    assert not (PACK / "architecture").exists()
+
+
+def test_config_and_examples_contain_no_project_leaks():
+    leak_re = re.compile(
+        r"ds91|deepstream|control-server|whalm|protector-ai|mediamtx|pyservicemaker|192\.168\.|/home/",
+        re.IGNORECASE,
+    )
+    targets = [
+        PACK / "config" / "pack.example.json",
+        PACK / "config" / "pack.schema.json",
+        PACK / "PROJECT.md.example",
+        *sorted((PACK / "examples").rglob("*")),
+    ]
+    leaks: list[str] = []
+    for path in targets:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for line_number, line in enumerate(text.splitlines(), start=1):
+            match = leak_re.search(line)
+            if match:
+                leaks.append(f"{_label(path)}:{line_number}: {match.group(0)!r}")
+    assert not leaks, "leaks in shipped config/examples:\n" + "\n".join(leaks)

@@ -26,7 +26,10 @@ LEGACY_NAME = "pack.json"
 EXAMPLE_NAME = "pack.example.json"
 PROJECT_CONFIG_NAME = ".swarmforge.json"
 TOKEN = "<PACK>"
-INSTALL_HINT = "run python3 tools/install.py, or copy config/pack.example.json"
+INSTALL_HINT = (
+    "run python3 tools/sf.py install inspect --root <project> "
+    "(or python3 tools/install.py / @INSTALL.md)"
+)
 _TOP_LAYER_KEYS = ("thresholds", "toolchains", "concurrency")
 
 

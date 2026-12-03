@@ -516,7 +516,7 @@ def test_cli_entrypoints_check_audit_parse(tmp_path, monkeypatch, capsys):
     }
     monkeypatch.setitem(sys.modules, "tools.native.remote", fake_remote)
 
-    assert native_cli.main(["check", "--remote", "jetson-dev", "--json"]) == 0
+    assert native_cli.main(["check", "--remote", "gpu-dev", "--json"]) == 0
     check_payload = json.loads(capsys.readouterr().out)
     assert check_payload["remote"]["cuda"] == "13.2"
     assert "gcc" in check_payload["local"]
