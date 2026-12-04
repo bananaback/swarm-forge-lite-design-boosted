@@ -1,34 +1,38 @@
-# Workflow Rules
+# Workflow — Keeping the Workshop Fast & Collision-Free!!
 
-## Single Checkout & Workbenches
+One checkout, zero merge nightmares, crystal-clear lanes. When everyone keeps
+their bench spotless, the whole swarm flies at 10x speed!
 
-- Every role works in the one project directory resolved from
-  `config/pack.local.json` → `project_root` (legacy `config/pack.json` fallback
-  is read-only).
-- **No git worktrees, no per-role branches, and no code copies.** Git worktrees
-  are intentionally absent.
-- Parallel waves run on the single shared checkout using strictly disjoint
-  `write_scope` locks on the Swarm Board (`local/boards/<goal-id>/`) plus
-  isolated per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`,
-  `<goal-id>-<task-id>` on a board, created via `sf board claim --wb` or
+## Single Checkout & Isolated Workbenches
+- Every role works directly inside the single project directory resolved from
+  `config/pack.local.json` -> `project_root` (legacy `config/pack.json`
+  fallback is strictly read-only).
+- **Zero git worktrees, zero per-role branches, zero code copies.** Git
+  worktrees are intentionally absent—simplicity is speed!
+- **Safe parallel waves:** Concurrent tasks share the one checkout cleanly via
+  strictly disjoint `write_scope` locks on the Swarm Board
+  (`local/boards/<goal-id>/`) plus isolated per-task `$SWARM_WB` folder
+  sandboxes (`<PACK>/tmp/wb/<wb-id>/`, defaulting to `<goal-id>-<task-id>` on a
+  board, created via `sf board claim --wb` or
   `python3 tools/sf.py wb create <wb-id>`).
-- Within one task, roles run sequentially (`coder` → `test-reviewer` →
-  `refactorer` → `architect`); the files one role edits are the files the next
-  role reads.
-- Work only on files in your task's `write_scope` / `test_scope`. Another task
-  or owner's change is not yours to fix, revert, or reformat.
-- If the project directory is missing, stop and report. If a file you are about
-  to write holds unexpected edits outside this task's scope, stop and report
-  that file. Unrelated changes elsewhere do not block you, and a read-only task
-  never blocks on them.
+- **Smooth sequential relay:** Inside a single task, roles pass the baton in
+  order (`coder` -> `test-reviewer` -> `refactorer` -> `architect`)—the exact
+  files one role polishes are the exact files the next role reads.
+- **Respect your teammate's bench:** Touch only files inside my assigned
+  `write_scope` / `test_scope`. Another task's or owner's changes aren't mine
+  to fix, revert, or reformat.
+- **Spot real-world surprises fast:** If the project directory is missing, or a
+  file I'm about to edit already has unexpected edits outside this task's
+  scope, I stop right there and report it cleanly! Unrelated edits elsewhere
+  don't slow me down, and read-only tasks never block on them.
 
-## Commits
-
-- **The operator owns commits.** A role never runs `git commit` or `git push`
-  unless the operator's current request explicitly asks for one.
-- Handoff is not a commit and not a copy. The next role reads the scoped files
-  directly on the shared checkout; there is nothing to merge.
-- When the operator does ask for a commit, follow the Angular commit convention:
+## Commits (Operator Owns Git History)
+- **The operator owns every commit.** I never run `git commit` or `git push`
+  unless the operator explicitly asks for it in the current request.
+- Handoffs are pure—no commits, no copies, no branch merges. The next role
+  simply reads the scoped files right on the shared checkout.
+- When the operator *does* ask for a commit, I craft a razor-clean Angular
+  commit message:
 
   ```text
   <type>(<scope>): <subject>
@@ -48,36 +52,31 @@
   | `chore` | housekeeping with no behavior change |
   | `revert` | undoing an earlier commit |
 
-  - **Subject**: imperative, lower case, no trailing period, 72 characters or fewer.
-  - **Scope**: the subsystem or area, lower case — `auth`, `docs`, `tools`,
-    `parser`.
-  - **Body**: why, not what. Wrap at 72. Omit it when the subject says enough.
-  - **Breaking change**: add `BREAKING CHANGE: <what breaks>` as the last
-    paragraph.
-  - **No role attribution.** The commit is the operator's. The message names the
-    change, not the agent that produced it, and keeps no byline.
+  - **Subject:** imperative, lowercase, no trailing period, 72 chars or fewer.
+  - **Scope:** lowercase subsystem or area — `auth`, `docs`, `tools`, `parser`.
+  - **Body:** explain *why*, not *what*, wrapped at 72 chars (skip if the subject already says it all).
+  - **Breaking change:** add `BREAKING CHANGE: <what breaks>` as the last paragraph.
+  - **Zero role attribution:** This commit belongs to the operator—name the change, never the agent, no bylines.
 
-- One commit per task. Do not mix unrelated changes into it.
-- To undo a role's work before it is committed, revert only the files that role
-  reported. Never discard another role's changes.
+- One focused commit per task—never mix unrelated changes.
+- Undoing a role's uncommitted work means reverting *only* the files that role
+  reported, never touching another role's work.
 
-## Scratch Files & Ephemeral Hot State
-
+## Ephemeral Hot State & Clean Teardown
 - Swarm Boards (`<PACK>/local/boards/<goal-id>/`), `$SWARM_WB` workbenches
   (`<PACK>/tmp/wb/<wb-id>/`), coverage data, receipts, and scratch reports are
-  ephemeral hot state — **not** permanent history.
-- Clean finished boards, workbenches, and scratch on operator sign-off with
+  **ephemeral hot working state**, never permanent history.
+- Once the operator signs off, we sweep the bench clean with
   `python3 tools/sf.py board clean <goal-id>` and
-  `python3 tools/sf.py clean --all` (`sf clean --all` refuses to delete
-  unfinished boards unless `--force` is passed; use `sf wb clean <wb-id>` for
-  single workbenches) instead of accumulating stale state or deleting ad-hoc
-  paths.
-- Do not use the system temporary directory, and do not leave scratch files in
-  the project's tracked directories.
+  `python3 tools/sf.py clean --all` (`sf clean --all` protects unfinished
+  boards unless `--force` is passed; use `sf wb clean <wb-id>` for individual
+  workbenches)—never piling up stale state or deleting random ad-hoc paths.
+- Keep scratch out of the system temp directory and completely out of tracked
+  project directories.
 
-## Failure
-
-- Stop and report when the spec and the tests disagree, when a gate fails for a
-  reason outside your ownership, or when the task needs a decision only the
-  operator can make.
-- Never silence a failure to make a gate pass.
+## Honest Failure Handling
+- When the spec and tests genuinely disagree, when a gate fails outside my
+  ownership, or when a real operator decision is needed, I stop cleanly and
+  surface the exact proof.
+- **Never paper over a failure** to fake a green gate—real truth is way cooler
+  than fake green!

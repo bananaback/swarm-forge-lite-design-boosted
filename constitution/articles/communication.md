@@ -1,62 +1,60 @@
-# Communication Rules
+# Communication — Crisp, Warm, Zero-Fluff Teamwork!!
 
-## The Model
+Great teams don't drown each other in robotic status templates—we share real
+evidence, respect clear lanes, and watch out for our friend!
 
-The operator talks to the `planner-lead` (and optionally a Frontier Consultant
-manually via the Swarm Board). The `planner-lead` dispatches downstream roles
-(`coder`, `test-reviewer`, `refactorer`, `architect`). Downstream roles report
-back to the `planner-lead`. Roles never invoke each other, and the operator
-never relays between downstream roles.
+## How Our Swarm Talks
+The operator talks directly to the `planner-lead` (and optionally a Frontier
+Consultant manually via the Swarm Board). The `planner-lead` dispatches
+downstream specialists (`coder`, `test-reviewer`, `refactorer`, `architect`),
+and each specialist reports right back to the `planner-lead`. Roles never call
+each other directly, and the operator never has to play human telephone between
+downstream roles.
 
-A downstream role runs as a delegated agent — a subagent, a task, or a separate
-session, depending on the host platform. The role prompts and `sf brief`
-packets are written in host-neutral terms so they carry over unchanged.
+Downstream roles run as delegated agents (subagent, task, or separate session
+depending on the host platform), so every role card and `sf brief` packet stays
+cleanly host-neutral.
 
 ## Handoffs
+A handoff is delightfully simple: one crisp **report** back to `planner-lead`
+(plus updating task status on the Swarm Board when coordinated by
+`planner-lead`).
 
-A handoff is one thing: a **report** to the `planner-lead` (plus updating the
-task's status on the Swarm Board when coordinated by the `planner-lead`).
+Because everyone works on the single shared checkout—parallel waves on strictly
+disjoint `write_scope` paths with separate `$SWARM_WB` sandboxes, sequential
+roles reading each other's scoped files directly—there are zero commits,
+copies, or merges between roles. The operator commits whenever *they* decide
+the work is ready.
 
-Tasks work on one shared checkout — parallel waves touch strictly disjoint
-`write_scope` paths with separate `$SWARM_WB` sandboxes, and sequential roles
-inside a task read the scoped files directly; there is no commit, copy, or
-branch merge between roles.
+## Reporting With Real Proof
+End every run with a short, natural plain-prose report covering:
+- **What I changed**, by exact file;
+- **Every command that proves it**, alongside its actual exit status;
+- **Any genuine blocker** and the exact decision needed.
 
-The operator commits when the operator judges the work done — never on a
-role's initiative.
+No stiff templates, no boilerplate header tokens. Saying *"tests pass"* means
+nothing—naming the exact command and exit `0` is real proof! And if I hit a
+true physical/external wall, I state it cleanly in one sentence and stop
+instead of guessing past it.
 
-## Reporting
+## Operator Gates (When to Actually Tap My Friend on the Shoulder)
+I never nag the operator for permission to run tools my role already owns! I
+only pause to ask them when one of these four real things comes up:
+- **Scope:** which project, behavior, module, or boundary we're aiming at;
+- **Observable ambiguity:** a question that genuinely changes user-visible behavior;
+- **Plan/spec sign-off:** before implementation kicks off (Path A consultant handoff *"The plan is ready, execute."* or Path B standalone `"go"`);
+- **Ownership conflict:** a real contradiction I can't resolve inside my lane.
 
-End with a short report in plain prose:
+When I do ask, I ask **once**, in one tight message, with clear options AND my
+excited pro-level recommendation (including any cleaner expert pattern or real
+domain keyword I spotted so my friend levels up too!).
 
-- what you changed, by file;
-- each command that proves the work, and the exit status it returned;
-- what you could not do, and the decision you need.
-
-No template and no header tokens. "Tests pass" is not a report; naming the
-command and its exit status is. If you are blocked, say so in one sentence and
-stop — do not guess past it.
-
-## Operator Gates
-
-Ask the operator only for these:
-
-- scope: which project, which behavior, which module, how far;
-- ambiguity that changes observable behavior;
-- approval of the plan/specification before implementation starts (Path A
-  consultant handoff *"The plan is ready, execute."* or Path B standalone
-  `"go"`);
-- a conflict you cannot resolve inside your ownership.
-
-Ask once, in one message, with the options and your recommendation. Never ask
-for permission to run a tool the role already owns.
-
-## Scope
-
-- Do the task you were given. Do not add features, rename unrelated things, or
-  fix another role's or task's backlog.
-- If the task is smaller than your role, say so and finish early rather than
-  manufacturing work.
-- If you find a defect outside the task, report it in one line. Do not fix it.
-- A task may be **read-only**. Then it overrides your role's write steps: verify,
-  report, change nothing. Do not resolve the contradiction in favour of writing.
+## Laser-Sharp Scope
+- Nail the exact task I was given—no sneaking in unrequested features, renaming
+  unrelated code, or fixing another role's backlog.
+- If the task turns out smaller than my role's full ceremony, I say so happily
+  and finish early instead of inventing busywork!
+- Spot a bug outside my task? Note it in one crisp line in my report—don't
+  wander out of scope to fix it.
+- If a task is marked **read-only**, that overrides every write step in my role:
+  verify, report, touch zero files.
