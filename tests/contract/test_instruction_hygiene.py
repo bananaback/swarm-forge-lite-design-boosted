@@ -51,24 +51,62 @@ def _label(path: Path) -> str:
         return path.name
 
 
+_SENTENCE_END = re.compile(r"[.!?:;]\s*$")
+_BLOCK_START = re.compile(r"^(#{1,6}\s|[-*+]\s|\d+[.)]\s|\||```|>)")
+
+
+def _sentences(text: str) -> list[tuple[int, str]]:
+    """Group wrapped prose into logical sentences, keeping the start line.
+
+    Rule 33 is about what a line *says*, not where it wraps. Scanning raw
+    lines let a negation sit on the line above its trigger, so a correct
+    "no git worktrees" broke the guard as soon as a paragraph was reflowed.
+    Joining continuations keeps the negation beside the trigger, while
+    blank lines, sentence ends, and new Markdown blocks still start a fresh
+    sentence so one bullet can never shelter another.
+    """
+    sentences: list[tuple[int, str]] = []
+    buffer: list[str] = []
+    start = 0
+
+    def flush() -> None:
+        if buffer:
+            sentences.append((start, " ".join(buffer)))
+            buffer.clear()
+
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            flush()
+            continue
+        if not buffer:
+            start = number
+        elif _BLOCK_START.match(line) or _SENTENCE_END.search(buffer[-1]):
+            flush()
+            start = number
+        buffer.append(line)
+    flush()
+    return sentences
+
+
 def _hits(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8")
     found = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for line_number, sentence in _sentences(text):
         for label, pattern in FORBIDDEN.items():
-            match = re.search(pattern, line, re.IGNORECASE)
+            match = re.search(pattern, sentence, re.IGNORECASE)
             if match:
                 found.append(
                     f"{_label(path)}:{line_number}: {label} "
-                    f"{match.group(0)!r} — {line.strip()[:80]}"
+                    f"{match.group(0)!r} — {sentence[:80]}"
                 )
-        if re.search(r"\bworktrees?\b", line, re.IGNORECASE) and not _WORKTREE_ALLOW.search(line):
+        if re.search(r"\bworktrees?\b", sentence, re.IGNORECASE) and not _WORKTREE_ALLOW.search(sentence):
             found.append(
-                f"{_label(path)}:{line_number}: worktree advocacy — {line.strip()[:80]}"
+                f"{_label(path)}:{line_number}: worktree advocacy — {sentence[:80]}"
             )
-        if re.search(r"config/pack\.json", line, re.IGNORECASE) and not _PACK_JSON_ALLOW.search(line):
+        if re.search(r"config/pack\.json", sentence, re.IGNORECASE) and not _PACK_JSON_ALLOW.search(sentence):
             found.append(
-                f"{_label(path)}:{line_number}: primary/edit pack.json instruction — {line.strip()[:80]}"
+                f"{_label(path)}:{line_number}: primary/edit pack.json instruction — {sentence[:80]}"
             )
     return found
 
@@ -77,6 +115,54 @@ def test_the_general_tier_names_no_project_host_or_toolchain():
     problems = [problem for path in TIER for problem in _hits(path)]
 
     assert not problems, "leaks in the general tier:\n" + "\n".join(problems)
+
+
+def test_a_negation_split_by_a_line_break_still_reads_as_a_denial(tmp_path):
+    """Rule 33 judges what a sentence says, not where a paragraph wraps."""
+    wrapped = tmp_path / "wrapped.md"
+    wrapped.write_text(
+        "Run gates on a board)—**zero git\n"
+        "worktrees**!\n"
+        "\n"
+        "- Read only. Never edit tracked\n"
+        "  `config/pack.json`.\n",
+        encoding="utf-8",
+    )
+
+    assert _hits(wrapped) == []
+
+
+def test_a_leak_split_by_a_line_break_is_still_caught(tmp_path):
+    """Joining continuations must not let a real leak hide behind a wrap."""
+    wrapped = tmp_path / "wrapped_leak.md"
+    wrapped.write_text(
+        "Then run git worktree\n"
+        "add to isolate the branch.\n"
+        "\n"
+        "Next, edit\n"
+        "config/pack.json to register the project.\n",
+        encoding="utf-8",
+    )
+
+    problems = _hits(wrapped)
+
+    assert any("worktree advocacy" in p for p in problems)
+    assert any("pack.json" in p for p in problems)
+
+
+def test_one_bullet_cannot_shelter_another(tmp_path):
+    """A denial in one bullet must not excuse a leak in the next."""
+    bullets = tmp_path / "bullets.md"
+    bullets.write_text(
+        "- Never edit tracked `config/pack.json`.\n"
+        "- Add worktrees for parallel waves.\n",
+        encoding="utf-8",
+    )
+
+    problems = _hits(bullets)
+
+    assert len(problems) == 1
+    assert "worktree advocacy" in problems[0]
 
 
 def test_the_guard_would_catch_a_leak(tmp_path):
