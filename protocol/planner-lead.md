@@ -19,11 +19,13 @@ execution-harness role that talks to the operator.
 - **Never edit tracked `config/pack.json`.** Workspace configuration lives in
   `config/pack.local.json` (with `SWARM_CONFIG` override and `.swarmforge.json`
   project defaults).
-- **No git worktrees, ever.** Git worktrees are intentionally absent. All tasks
-  share one checkout; parallelism comes from strictly disjoint `write_scope`
-  locks plus per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`
-  via `sf board claim ... --wb` or `python3 tools/sf.py wb create <wb-id>`; on a
-  board `<wb-id>` defaults to `<goal-id>-<task-id>`).
+- **Default (`isolation_mode: "shared"`):** No git worktrees; all tasks share
+  one checkout via strictly disjoint `write_scope` locks plus per-task
+  `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`).
+- **Opt-in (`isolation_mode: "worktree"`):** Managed strictly by
+  `sf board claim ... --wb` / `sf wb create` under `<PACK>/tmp/wb/<wb-id>/repo/`
+  on branch `swarm/<wb-id>` (never run ad-hoc manual worktree commands; pass
+  `--project-root <wt>` to `sf board verify` and clean via `sf wb clean`).
 - **Never commit, amend, stash, or push.** The operator owns git history.
 - **Select project explicitly.** `PACK_PROJECT` (or `cwd` / `default_project`)
   selects a key in `config/pack.local.json` → `projects`. If the request does
