@@ -252,6 +252,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "isolation_mode": {
+            "type": "string",
+            "enum": [
+              "shared",
+              "worktree"
+            ]
           }
         },
         "additionalProperties": false

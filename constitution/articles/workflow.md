@@ -5,8 +5,12 @@
 - Every role works in the one project directory resolved from
   `config/pack.local.json` → `project_root` (legacy `config/pack.json` fallback
   is read-only).
-- **No git worktrees, no per-role branches, and no code copies.** Git worktrees
-  are intentionally absent.
+- **Default mode (`isolation_mode: "shared"`):** No git worktrees, no per-role
+  branches, and no code copies. Parallel waves run on the single shared checkout.
+- **Opt-in worktree mode (`isolation_mode: "worktree"` in `config/pack.local.json`):**
+  Managed strictly by `sf board claim --wb` / `sf wb create` under
+  `<PACK>/tmp/wb/<wb-id>/repo/` on branch `swarm/<wb-id>` (never run manual
+  ad-hoc worktree commands; managed and cleaned automatically by `sf wb clean`).
 - Parallel waves run on the single shared checkout using strictly disjoint
   `write_scope` locks on the Swarm Board (`local/boards/<goal-id>/`) plus
   isolated per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`,

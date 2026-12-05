@@ -35,7 +35,7 @@ FORBIDDEN = {
 }
 
 _WORKTREE_ALLOW = re.compile(
-    r"\b(no|never|zero|without|absent|ban|free|not|neither)\b|worktree-free",
+    r"\b(no|never|zero|without|absent|ban|free|not|neither|opt-in|isolation_mode|managed)\b|worktree-free",
     re.IGNORECASE,
 )
 _PACK_JSON_ALLOW = re.compile(
