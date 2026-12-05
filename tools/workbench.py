@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Manage worktree-free per-agent folder sandboxes under ``<PACK>/tmp/wb/``.
+"""Manage per-agent workbenches under ``<PACK>/tmp/wb/``.
 
     python3 tools/workbench.py create <wb-id> [--project <p>] [--toolchain <t>]
     python3 tools/workbench.py env <wb-id> [--json | --shell]
     python3 tools/workbench.py status [--json]
     python3 tools/workbench.py clean [<wb-id> | --all]
 
-Zero git worktrees, zero branches, zero DB. Each workbench isolates
-``artifacts``, ``build``, and ``scratch`` directories and resolves toolchain
-and concurrency environment variables from ``packconfig``.
+Supports default ``isolation_mode="shared"`` (folder sandboxes on one shared
+checkout) and opt-in ``isolation_mode="worktree"`` (managed git worktree at
+``<PACK>/tmp/wb/<wb-id>/repo`` on branch ``swarm/<wb-id>``).
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -60,6 +61,61 @@ def wb_root(pack: Path) -> Path:
 def wb_dir(pack: Path, wb_id: str) -> Path:
     """Return the directory for one validated workbench."""
     return wb_root(pack) / validate_wb_id(wb_id)
+
+
+def _isolation_mode(entry: dict) -> str:
+    mode = str(entry.get("isolation_mode") or "shared").strip().lower()
+    if mode not in {"shared", "worktree"}:
+        raise WorkbenchError(
+            f"invalid isolation_mode {mode!r}; expected 'shared' or 'worktree'"
+        )
+    return mode
+
+
+def _ensure_worktree(base_root: Path, wdir: Path, wb_id: str) -> tuple[Path, str]:
+    repo_dir = (wdir / "repo").resolve()
+    branch = f"swarm/{wb_id}"
+    if repo_dir.is_dir() and (repo_dir / ".git").exists():
+        return repo_dir, branch
+    if not base_root.is_dir():
+        raise WorkbenchError(f"project_root not found for worktree: {base_root}")
+    proc = subprocess.run(
+        ["git", "-C", str(base_root), "worktree", "add", "-B", branch, str(repo_dir), "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise WorkbenchError(f"failed to create git worktree at {repo_dir}: {detail}")
+    return repo_dir, branch
+
+
+def _cleanup_worktree(wdir: Path) -> None:
+    meta_path = wdir / "meta.json"
+    if not meta_path.is_file():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(meta, dict) or meta.get("isolation_mode") != "worktree":
+        return
+    wt_path = str(meta.get("worktree_path") or "").strip()
+    base_root = str(meta.get("base_project_root") or "").strip()
+    if wt_path and base_root and Path(base_root).is_dir():
+        subprocess.run(
+            ["git", "-C", base_root, "worktree", "remove", "--force", wt_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        subprocess.run(
+            ["git", "-C", base_root, "worktree", "prune"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
 
 def _utc_now() -> str:
@@ -183,7 +239,11 @@ def resolve_env_map(
     projects = cfg.get("projects") or {}
     entry = projects.get(project_name, {}) if project_name else {}
     raw_root = entry.get("project_root")
-    project_root = (pack / str(raw_root)).resolve() if raw_root else pack.resolve()
+    wt_override = str(meta.get("worktree_path") or "").strip()
+    if wt_override:
+        project_root = Path(wt_override).resolve()
+    else:
+        project_root = (pack / str(raw_root)).resolve() if raw_root else pack.resolve()
     toolchains = cfg.get("toolchains") or {}
     tc = toolchains.get(tc_name)
     tc = dict(tc) if isinstance(tc, dict) else {}
@@ -194,6 +254,9 @@ def resolve_env_map(
     }
     if project_name:
         env["PACK_PROJECT"] = project_name
+    if meta.get("isolation_mode") == "worktree" and meta.get("worktree_path"):
+        env["SWARM_WORKTREE_PATH"] = str(meta["worktree_path"])
+        env["SWARM_WORKTREE_BRANCH"] = str(meta.get("worktree_branch") or "")
 
     uv_cache = tc.get("uv_cache") or (entry.get("gate_env") or {}).get("UV_CACHE_DIR")
     env["UV_CACHE_DIR"] = (
@@ -270,6 +333,7 @@ def _evict_oldest_inactive(
         )
     evicted: list[str] = []
     for _, _, name in candidates[:needed]:
+        _cleanup_worktree(root / name)
         shutil.rmtree(root / name)
         evicted.append(name)
     return evicted
@@ -286,7 +350,8 @@ def create_workbench(
 ) -> dict:
     """Create an isolated workbench directory with ``meta.json`` and ``env.sh``."""
     clean_id = validate_wb_id(wb_id)
-    config, project_name, entry, _ = _select_project(pack, project)
+    config, project_name, entry, base_project_root = _select_project(pack, project)
+    iso_mode = _isolation_mode(entry)
     max_agents, workers = _concurrency_settings(config)
     existing = _existing_wb_names(pack)
     evicted: list[str] = []
@@ -319,14 +384,26 @@ def create_workbench(
         except (OSError, ValueError):
             pass
 
+    worktree_path = ""
+    worktree_branch = ""
+    if iso_mode == "worktree":
+        wt_dir, wt_branch = _ensure_worktree(base_project_root, wdir, clean_id)
+        worktree_path = str(wt_dir)
+        worktree_branch = wt_branch
+
     meta = {
         "wb_id": clean_id,
         "project": project_name,
         "toolchain": tc_name,
+        "isolation_mode": iso_mode,
         "created_at": created_at,
         "max_agents": max_agents,
         "pytest_workers_per_agent": workers,
     }
+    if worktree_path:
+        meta["worktree_path"] = worktree_path
+        meta["worktree_branch"] = worktree_branch
+        meta["base_project_root"] = str(base_project_root)
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     env, extra_paths = resolve_env_map(pack, meta, config=config)
@@ -384,6 +461,8 @@ def list_workbenches(pack: Path) -> list[dict]:
                 "wb_id": str(meta.get("wb_id") or name),
                 "project": str(meta.get("project") or ""),
                 "toolchain": str(meta.get("toolchain") or ""),
+                "isolation_mode": str(meta.get("isolation_mode") or "shared"),
+                "worktree_path": str(meta.get("worktree_path") or ""),
                 "created_at": str(meta.get("created_at") or ""),
                 "disk_bytes": disk_bytes,
                 "receipt_count": receipt_count,
@@ -412,6 +491,7 @@ def clean_workbenches(
             raise WorkbenchError(
                 f"workbench {clean_id!r} is active on a board task; pass --force to remove"
             )
+        _cleanup_worktree(wdir)
         shutil.rmtree(wdir)
         return [clean_id]
     if clean_all:
@@ -422,6 +502,7 @@ def clean_workbenches(
         for name in _existing_wb_names(pack):
             if name in active:
                 continue
+            _cleanup_worktree(root / name)
             shutil.rmtree(root / name)
             removed.append(name)
         return removed
@@ -440,7 +521,7 @@ def _human_size(num_bytes: int) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="workbench.py",
-        description="Manage worktree-free per-agent folder sandboxes under tmp/wb/.",
+        description="Manage per-agent workbenches under tmp/wb/ (shared or opt-in worktree).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -503,8 +584,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(
                     f"workbench {result['wb_id']} ready: {result['path']} "
-                    f"(project={result['project']}, toolchain={result['toolchain']}, "
-                    f"workers={result['pytest_workers_per_agent']})"
+                    f"(project={result['project']}, mode={result['isolation_mode']}, "
+                    f"toolchain={result['toolchain']}, workers={result['pytest_workers_per_agent']})"
                 )
             return 0
 
@@ -525,11 +606,11 @@ def main(argv: list[str] | None = None) -> int:
             if not rows:
                 print("No workbenches.")
                 return 0
-            print("| WB | Project | Toolchain | Size | Receipts | Active |")
-            print("|---|---|---|---|---|---|")
+            print("| WB | Project | Mode | Toolchain | Size | Receipts | Active |")
+            print("|---|---|---|---|---|---|---|")
             for row in rows:
                 print(
-                    f"| {row['wb_id']} | {row['project'] or '-'} | "
+                    f"| {row['wb_id']} | {row['project'] or '-'} | {row['isolation_mode']} | "
                     f"{row['toolchain'] or '-'} | {_human_size(row['disk_bytes'])} | "
                     f"{row['receipt_count']} | {'yes' if row['active'] else 'no'} |"
                 )
