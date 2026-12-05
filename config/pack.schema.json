@@ -64,6 +64,24 @@
           "uv_cache": {
             "type": "string"
           },
+          "node": {
+            "type": "string"
+          },
+          "npm": {
+            "type": "string"
+          },
+          "pnpm": {
+            "type": "string"
+          },
+          "tsc": {
+            "type": "string"
+          },
+          "biome": {
+            "type": "string"
+          },
+          "eslint": {
+            "type": "string"
+          },
           "extra_path": {
             "type": [
               "string",
@@ -225,6 +243,14 @@
           },
           "layer": {
             "type": "string"
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "python",
+              "typescript",
+              "mixed"
+            ]
           },
           "toolchain": {
             "type": "string"

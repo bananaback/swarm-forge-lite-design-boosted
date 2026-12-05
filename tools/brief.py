@@ -63,11 +63,11 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
         "boundaries": [
             "Tests first (red -> green); edit ONLY files in write_scope + test_scope.",
             "Do not run CRAP/DRY quality refactors or redesign architecture.",
-            "One statement per line; no comments/docstrings except pragmas; no ad-hoc git commits.",
+            "Follow project lint/docstring rules; run sf gate from the pack root (not inside the worktree); no ad-hoc git commits.",
         ],
         "done_when": [
             "All listed scenarios pass in test_scope.",
-            "Required gates (`lint`, `format_check`, `unit`) exit 0 inside SWARM_WB.",
+            "Task-declared gates exit 0 inside SWARM_WB (gate writes artifacts/receipts/<gate>.json -> board verify consumes them).",
         ],
     },
     "test-reviewer": {

@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
 """Run one or more named gates from the project config.
 
-The protocol names **gates** — `lint`, `format_check`, `unit`, `acceptance`,
-`coverage`, `lcov`, `dry`, `crap` — and the project maps a gate to the command
-that implements it. That is what keeps the harness language-neutral: a project
-that does not use Python changes its config, not the role prompts.
-
-    python3 tools/gate.py unit
-    python3 tools/gate.py lint format_check unit
-    python3 tools/gate.py unit -- -k test_mqtt
-    python3 tools/gate.py dry --dry-run
-    python3 tools/gate.py --list
-
-The gate's exit code is returned unchanged, so a caller can trust it exactly as
-it would trust the underlying tool.
+The protocol names **gates** — `lint`, `format_check`, `typecheck`, `unit`,
+`build`, `acceptance`, `coverage`, `lcov`, `dry`, `crap` — and the project maps
+a gate to the command that implements it (Python or TypeScript defaults).
 """
 
 from __future__ import annotations
@@ -23,6 +13,7 @@ import datetime
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -40,8 +31,6 @@ ARTIFACTS_TOKEN = "<ARTIFACTS>"
 DEFAULTS_NOTE = "built from the project config"
 DEFAULT_THRESHOLDS = {"crap": 10, "dry": 0.82, "min_lines": 4, "min_nodes": 20}
 
-# A gate that depends on an optional capability refuses to run when the project
-# disabled it, so a disabled check can never look like a passing one.
 CAPABILITY = {"dry": "duplication", "crap": "crap", "acceptance": "gherkin"}
 
 
@@ -92,6 +81,48 @@ def _extra_args(raw) -> list[str]:
     return [str(item) for item in raw]
 
 
+def _is_typescript_project(project: Path, entry: dict) -> bool:
+    lang = str(entry.get("language") or "").strip().lower()
+    if lang == "typescript":
+        return True
+    if lang == "python":
+        return False
+    return (project / "package.json").is_file() and not (project / "pyproject.toml").is_file()
+
+
+def _typescript_default_gates(
+    project: Path,
+    entry: dict,
+    *,
+    config: dict | None = None,
+    artifacts: Path | None = None,
+) -> dict[str, list[str]]:
+    resolved_artifacts = artifacts or packconfig.artifacts_dir(PACK, entry, project)
+    tc = _toolchain(entry, config)
+    npm_exe = (
+        _expand_str(str(tc["npm"]), project, resolved_artifacts, PACK)
+        if tc.get("npm")
+        else "npm"
+    )
+    tsc_exe = (
+        _expand_str(str(tc["tsc"]), project, resolved_artifacts, PACK)
+        if tc.get("tsc")
+        else "npx"
+    )
+    typecheck_cmd = (
+        [tsc_exe, "--noEmit"]
+        if tc.get("tsc")
+        else [tsc_exe, "--no-install", "tsc", "--noEmit"]
+    )
+    return {
+        "typecheck": typecheck_cmd,
+        "lint": [npm_exe, "run", "lint"],
+        "format_check": [npm_exe, "run", "format:check"],
+        "unit": [npm_exe, "test"],
+        "build": [npm_exe, "run", "build"],
+    }
+
+
 def _default_gates(
     project: Path,
     entry: dict,
@@ -100,7 +131,9 @@ def _default_gates(
     config: dict | None = None,
     artifacts: Path | None = None,
 ) -> dict[str, list[str]]:
-    """The Python reference implementation, derived from the project entry."""
+    """Default gates derived from project language (Python or TypeScript)."""
+    if _is_typescript_project(project, entry):
+        return _typescript_default_gates(project, entry, config=config, artifacts=artifacts)
     resolved_artifacts = artifacts or packconfig.artifacts_dir(PACK, entry, project)
     thresh = dict(DEFAULT_THRESHOLDS)
     thresh.update(thresholds or ((config or {}).get("thresholds") or {}))
@@ -308,20 +341,28 @@ def _write_receipt(
     command: list[str],
     exit_code: int,
     duration_seconds: float,
+    cwd: str = "",
+    started_at: str = "",
+    output_tail: list[str] | None = None,
 ) -> None:
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "gate": gate_name,
         "project": project_name,
+        "cwd": cwd,
         "command": command,
         "exit_code": exit_code,
         "duration_seconds": round(duration_seconds, 4),
+        "started_at": started_at,
         "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+        "output_tail": output_tail or [],
     }
     receipt_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     raw = list(sys.argv[1:] if argv is None else argv)
     if "--" in raw:
         sep = raw.index("--")
@@ -360,14 +401,29 @@ def main(argv: list[str] | None = None) -> int:
     active_wb = os.environ.get("SWARM_WB", "").strip()
     if active_wb:
         wb_meta_path = PACK / "tmp" / "wb" / active_wb / "meta.json"
-        if wb_meta_path.is_file():
-            try:
-                wb_meta = json.loads(wb_meta_path.read_text(encoding="utf-8"))
-                wt_override = str(wb_meta.get("worktree_path") or "").strip()
-                if wt_override and Path(wt_override).is_dir():
-                    project = Path(wt_override).resolve()
-            except (OSError, ValueError):
-                pass
+        if not wb_meta_path.is_file():
+            print(
+                f"gate: SWARM_WB={active_wb!r} set but workbench meta missing: {wb_meta_path}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            wb_meta = json.loads(wb_meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            print(f"gate: cannot read workbench meta {wb_meta_path}: {error}", file=sys.stderr)
+            return 1
+        iso_mode = str(wb_meta.get("isolation_mode") or "shared").strip().lower()
+        wt_override = str(wb_meta.get("worktree_path") or "").strip()
+        if iso_mode == "worktree":
+            if not wt_override or not Path(wt_override).is_dir():
+                print(
+                    f"gate: SWARM_WB={active_wb!r} uses worktree mode but worktree_path is missing: {wt_override!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            project = Path(wt_override).resolve()
+        elif wt_override and Path(wt_override).is_dir():
+            project = Path(wt_override).resolve()
     if not project.is_dir():
         print(f"gate: project tree not found: {project}", file=sys.stderr)
         return 1
@@ -419,9 +475,28 @@ def main(argv: list[str] | None = None) -> int:
         artifacts.mkdir(parents=True, exist_ok=True)
         if env.get("UV_CACHE_DIR"):
             Path(env["UV_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+        started_iso = datetime.datetime.now(datetime.UTC).isoformat()
         started = time.monotonic()
-        code = subprocess.call(command, cwd=workdir, env=env)
+        proc = subprocess.run(
+            command,
+            cwd=workdir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        code = proc.returncode
         elapsed = time.monotonic() - started
+        out_text = proc.stdout or ""
+        if out_text:
+            try:
+                sys.stdout.write(out_text)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                pass
+        tail_lines = out_text.splitlines()[-20:]
+        receipt_note = ""
         if want_receipt:
             receipt_path = (
                 Path(args.receipt_file).expanduser().resolve()
@@ -435,7 +510,16 @@ def main(argv: list[str] | None = None) -> int:
                 command=command,
                 exit_code=code,
                 duration_seconds=elapsed,
+                cwd=str(workdir),
+                started_at=started_iso,
+                output_tail=tail_lines,
             )
+            receipt_note = f" -> {receipt_path}"
+        verdict_label = "PASS" if code == 0 else f"FAIL (exit={code})"
+        try:
+            print(f"gate {gate_name}: {verdict_label}{receipt_note}", file=sys.stderr)
+        except BrokenPipeError:
+            pass
         if code != 0:
             return code
     return 0
