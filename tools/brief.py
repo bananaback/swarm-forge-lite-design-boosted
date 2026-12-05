@@ -40,7 +40,7 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
     "planner-lead": {
         "boundaries": [
             "Own PLAN.md, specs, design, and board tasks; edit zero project source or tests.",
-            "Keep parallel tasks strictly disjoint on write_scope; never use git worktrees.",
+            "Keep parallel tasks strictly disjoint on write_scope (or use opt-in isolation_mode=worktree).",
             "Never run git commit or git push.",
         ],
         "done_when": [
@@ -63,7 +63,7 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
         "boundaries": [
             "Tests first (red -> green); edit ONLY files in write_scope + test_scope.",
             "Do not run CRAP/DRY quality refactors or redesign architecture.",
-            "One statement per line; no comments/docstrings except pragmas; no worktrees/commits.",
+            "One statement per line; no comments/docstrings except pragmas; no ad-hoc git commits.",
         ],
         "done_when": [
             "All listed scenarios pass in test_scope.",
@@ -166,6 +166,24 @@ def _resolve_context(
 
     entry = projects[project_name]
     project_root = (pack / str(entry["project_root"])).resolve()
+    isolation_mode = str(entry.get("isolation_mode") or "shared").strip().lower()
+    wb_candidate = (
+        wb_id.strip()
+        or str(task_data.get("wb") or "").strip()
+        or os.environ.get("SWARM_WB", "").strip()
+        or (f"{board_id}-{task_id}" if board_id and task_id else "")
+    )
+    if wb_candidate:
+        wb_meta_file = pack / "tmp" / "wb" / wb_candidate / "meta.json"
+        if wb_meta_file.is_file():
+            try:
+                wb_meta = json.loads(wb_meta_file.read_text(encoding="utf-8"))
+                wt_override = str(wb_meta.get("worktree_path") or "").strip()
+                if wt_override and Path(wt_override).is_dir():
+                    project_root = Path(wt_override).resolve()
+                    isolation_mode = "worktree"
+            except (OSError, ValueError):
+                pass
     source_roots = [
         str((project_root / rel).resolve()) for rel in (entry.get("source_roots") or [])
     ]
@@ -211,6 +229,7 @@ def _resolve_context(
         "task_id": task_id,
         "wb": resolved_wb,
         "wb_exists": wb_exists,
+        "isolation_mode": isolation_mode,
         "available_gates": available_gates,
         "native_mode": native_mode,
         "remote": remote_name,
@@ -301,7 +320,10 @@ def _role_commands(role: str, ctx: dict) -> list[str]:
         cmds.append(
             f"python3 tools/sf.py native audit {_native_scope_args(ctx)} --strict"
         )
-    cmds.append(f"python3 tools/sf.py board verify {board_id} {task_id}")
+    verify_cmd = f"python3 tools/sf.py board verify {board_id} {task_id}"
+    if ctx.get("isolation_mode") == "worktree":
+        verify_cmd += f" --project-root {ctx['paths']['project_root']}"
+    cmds.append(verify_cmd)
     return cmds
 
 

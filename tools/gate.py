@@ -357,6 +357,17 @@ def main(argv: list[str] | None = None) -> int:
 
     entry = config["projects"][name]
     project = (PACK / entry["project_root"]).resolve()
+    active_wb = os.environ.get("SWARM_WB", "").strip()
+    if active_wb:
+        wb_meta_path = PACK / "tmp" / "wb" / active_wb / "meta.json"
+        if wb_meta_path.is_file():
+            try:
+                wb_meta = json.loads(wb_meta_path.read_text(encoding="utf-8"))
+                wt_override = str(wb_meta.get("worktree_path") or "").strip()
+                if wt_override and Path(wt_override).is_dir():
+                    project = Path(wt_override).resolve()
+            except (OSError, ValueError):
+                pass
     if not project.is_dir():
         print(f"gate: project tree not found: {project}", file=sys.stderr)
         return 1
