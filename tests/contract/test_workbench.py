@@ -106,15 +106,15 @@ def test_create_env_status_and_clean_with_defaults(tmp_path, monkeypatch, capsys
     meta = json.loads((wdir / "meta.json").read_text(encoding="utf-8"))
     assert meta["wb_id"] == "T01"
     assert meta["project"] == "demo"
-    assert meta["max_agents"] == 3
-    assert meta["pytest_workers_per_agent"] == 3
+    assert meta["max_agents"] == 12
+    assert meta["pytest_workers_per_agent"] == 2
     assert (wdir / "env.sh").is_file()
 
     assert wb.main(["env", "T01", "--json"]) == 0
     env_json = json.loads(capsys.readouterr().out)
     assert env_json["SWARM_WB"] == "T01"
     assert env_json["PACK_PROJECT"] == "demo"
-    assert env_json["SWARM_WORKERS"] == "3"
+    assert env_json["SWARM_WORKERS"] == "2"
     assert env_json["SWARM_ARTIFACTS_DIR"] == str((wdir / "artifacts").resolve())
 
     assert wb.main(["env", "T01", "--shell"]) == 0
@@ -371,3 +371,76 @@ def test_evict_inactive_frees_oldest_inactive_workbench_only(
     )
     assert wb.main(["create", "wb-third", "--evict-inactive"]) == 1
     assert "all 2 workbenches are active" in capsys.readouterr().err
+
+
+def _init_git_repo(proj: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=proj, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=proj, check=True)
+    subprocess.run(["git", "add", "."], cwd=proj, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj, check=True)
+
+
+def test_worktree_symlinks_land_conflict_check_and_cleanup(tmp_path, monkeypatch, capsys):
+    pack, proj = _make_pack(tmp_path, concurrency={"max_agents": 4})
+    # Add ignored dependency folders that should be symlinked, not copied
+    (proj / ".gitignore").write_text("node_modules/\nweb/node_modules/\n", encoding="utf-8")
+    (proj / "node_modules" / "pkg").mkdir(parents=True)
+    (proj / "node_modules" / "pkg" / "index.js").write_text("module.exports=1;\n", encoding="utf-8")
+    (proj / "web" / "node_modules" / "react").mkdir(parents=True)
+    (proj / "web" / "node_modules" / "react" / "index.js").write_text("export default {};\n", encoding="utf-8")
+    (proj / "web" / "package.json").write_text("{}\n", encoding="utf-8")
+    _init_git_repo(proj)
+
+    cfg = json.loads((pack / "config" / "pack.json").read_text(encoding="utf-8"))
+    cfg["projects"]["demo"]["isolation_mode"] = "worktree"
+    cfg["projects"]["demo"]["gates_cwd"] = "web"
+    (pack / "config" / "pack.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    assert wb.main(["create", "wt-1", "--project", "demo"]) == 0
+    capsys.readouterr()
+
+    wt_repo = pack / "tmp" / "wb" / "wt-1" / "repo"
+    assert (wt_repo / "node_modules").is_symlink()
+    assert (wt_repo / "web" / "node_modules").is_symlink()
+
+    # Make tracked edit and untracked file inside worktree
+    (wt_repo / "app" / "calc.py").write_text(
+        "def add(left: int, right: int) -> int:\n    return left + right + 1\n",
+        encoding="utf-8",
+    )
+    (wt_repo / "app" / "extra.py").write_text("VAL = 42\n", encoding="utf-8")
+
+    # Dry-run land leaves base untouched
+    assert wb.main(["land", "wt-1", "--dry-run", "--json"]) == 0
+    dry_res = json.loads(capsys.readouterr().out)
+    assert dry_res["dry_run"] is True
+    assert dry_res["applied"] is False
+    assert "app/extra.py" in dry_res["untracked_files"]
+    assert not (proj / "app" / "extra.py").exists()
+
+    # Real land applies tracked diff + untracked file without committing
+    assert wb.main(["land", "wt-1", "--json"]) == 0
+    landed = json.loads(capsys.readouterr().out)
+    assert landed["applied"] is True
+    assert "return left + right + 1" in (proj / "app" / "calc.py").read_text(encoding="utf-8")
+    assert (proj / "app" / "extra.py").read_text(encoding="utf-8") == "VAL = 42\n"
+
+    # Re-landing same untracked file fails cleanly with conflict
+    assert wb.main(["land", "wt-1"]) == 1
+    assert "conflict" in capsys.readouterr().err
+
+    # Clean removes worktree and prunes git worktree list
+    assert wb.main(["clean", "wt-1"]) == 0
+    capsys.readouterr()
+    assert not (pack / "tmp" / "wb" / "wt-1").exists()
+    wt_list = subprocess.run(
+        ["git", "-C", str(proj), "worktree", "list"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "wt-1" not in wt_list.stdout

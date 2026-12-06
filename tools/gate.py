@@ -23,6 +23,7 @@ PACK = Path(__file__).resolve().parents[1]
 if str(PACK / "tools" / "shared") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "shared"))
 
+import gatepool
 import packconfig
 
 PACK_TOKEN = "<PACK>"
@@ -326,6 +327,10 @@ def _environment(
         environment["UV_CACHE_DIR"] = _expand_str(
             str(tc["uv_cache"]), project, resolved_artifacts, PACK
         )
+    for key, value in gatepool.resource_env(
+        (config or {}).get("concurrency") if config else None, environment
+    ).items():
+        environment[key] = value
     for key, value in (entry.get("gate_env") or {}).items():
         environment[key] = _expand_str(str(value), project, resolved_artifacts, PACK)
     if not environment.get("UV_CACHE_DIR") and not _home_cache_writable():
@@ -398,32 +403,35 @@ def main(argv: list[str] | None = None) -> int:
 
     entry = config["projects"][name]
     project = (PACK / entry["project_root"]).resolve()
+    entry_iso = str(entry.get("isolation_mode") or "shared").strip().lower()
     active_wb = os.environ.get("SWARM_WB", "").strip()
     if active_wb:
         wb_meta_path = PACK / "tmp" / "wb" / active_wb / "meta.json"
         if not wb_meta_path.is_file():
-            print(
-                f"gate: SWARM_WB={active_wb!r} set but workbench meta missing: {wb_meta_path}",
-                file=sys.stderr,
-            )
-            return 1
-        try:
-            wb_meta = json.loads(wb_meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            print(f"gate: cannot read workbench meta {wb_meta_path}: {error}", file=sys.stderr)
-            return 1
-        iso_mode = str(wb_meta.get("isolation_mode") or "shared").strip().lower()
-        wt_override = str(wb_meta.get("worktree_path") or "").strip()
-        if iso_mode == "worktree":
-            if not wt_override or not Path(wt_override).is_dir():
+            if entry_iso == "worktree":
                 print(
-                    f"gate: SWARM_WB={active_wb!r} uses worktree mode but worktree_path is missing: {wt_override!r}",
+                    f"gate: SWARM_WB={active_wb!r} set but workbench meta missing: {wb_meta_path}",
                     file=sys.stderr,
                 )
                 return 1
-            project = Path(wt_override).resolve()
-        elif wt_override and Path(wt_override).is_dir():
-            project = Path(wt_override).resolve()
+        else:
+            try:
+                wb_meta = json.loads(wb_meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                print(f"gate: cannot read workbench meta {wb_meta_path}: {error}", file=sys.stderr)
+                return 1
+            iso_mode = str(wb_meta.get("isolation_mode") or "shared").strip().lower()
+            wt_override = str(wb_meta.get("worktree_path") or "").strip()
+            if iso_mode == "worktree":
+                if not wt_override or not Path(wt_override).is_dir():
+                    print(
+                        f"gate: SWARM_WB={active_wb!r} uses worktree mode but worktree_path is missing: {wt_override!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                project = Path(wt_override).resolve()
+            elif wt_override and Path(wt_override).is_dir():
+                project = Path(wt_override).resolve()
     if not project.is_dir():
         print(f"gate: project tree not found: {project}", file=sys.stderr)
         return 1
@@ -477,15 +485,20 @@ def main(argv: list[str] | None = None) -> int:
             Path(env["UV_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
         started_iso = datetime.datetime.now(datetime.UTC).isoformat()
         started = time.monotonic()
-        proc = subprocess.run(
-            command,
-            cwd=workdir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
+        concurrency = config.get("concurrency") if isinstance(config, dict) else None
+        limits = gatepool.resolve_limits(concurrency)
+        preexec = gatepool.make_nice_preexec(limits["nice_increment"])
+        run_kwargs: dict = {
+            "cwd": workdir,
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+        }
+        if preexec is not None:
+            run_kwargs["preexec_fn"] = preexec
+        with gatepool.acquire_slot(PACK, gate_name, concurrency):
+            proc = subprocess.run(command, check=False, **run_kwargs)
         code = proc.returncode
         elapsed = time.monotonic() - started
         out_text = proc.stdout or ""

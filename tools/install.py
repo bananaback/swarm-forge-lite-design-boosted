@@ -646,6 +646,7 @@ def apply_answers(
     answers: dict,
     dry_run: bool = False,
     scaffold: bool = False,
+    init_docs: bool = False,
 ) -> list[str]:
     """Create local config, optional scaffold/toolchains/remotes, design folder, and `PROJECT.md`."""
     actions: list[str] = []
@@ -666,7 +667,7 @@ def apply_answers(
             "projects": {},
         }
 
-    reserved = {"name", "root", "toolchains", "remotes", "scaffold"}
+    reserved = {"name", "root", "toolchains", "remotes", "scaffold", "init_docs"}
     entry = {key: value for key, value in answers.items() if key not in reserved}
     if use_scaffold and not entry.get("source_roots"):
         entry["source_roots"] = ["src"]
@@ -725,6 +726,23 @@ def apply_answers(
     if not dry_run:
         scratch.mkdir(parents=True, exist_ok=True)
 
+    if use_scaffold or init_docs or answers.get("init_docs", False):
+        tools_dir = Path(__file__).resolve().parent
+        if (tools_dir / "init_docs.py").is_file():
+            if str(tools_dir) not in sys.path:
+                sys.path.insert(0, str(tools_dir))
+            import init_docs as init_docs_tool
+
+            actions.extend(
+                init_docs_tool.init_project_docs(
+                    pack,
+                    project,
+                    name,
+                    docs_dir_rel=str(entry.get("project_docs_root") or "."),
+                    dry_run=dry_run,
+                )
+            )
+
     if not dry_run:
         config_file.parent.mkdir(parents=True, exist_ok=True)
         config_file.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -757,6 +775,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="create missing starter src/, tests/, docs/specs/, and pyproject.toml for a greenfield project",
     )
+    apply.add_argument(
+        "--init-docs",
+        action="store_true",
+        help="bootstrap tracked per-repo AGENTS.md/PROJECT.md/CHARTER.md/MILESTONES.md/WISHLIST.md/TASKBOARD.md",
+    )
     apply.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -774,7 +797,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         answers = json.loads(Path(args.answers).read_text(encoding="utf-8"))
         for action in apply_answers(
-            PACK, answers, dry_run=args.dry_run, scaffold=args.scaffold
+            PACK,
+            answers,
+            dry_run=args.dry_run,
+            scaffold=args.scaffold,
+            init_docs=args.init_docs,
         ):
             print(action)
     except (OSError, ValueError, KeyError) as error:

@@ -1,7 +1,9 @@
 # SwarmForge Lite
 
 A pure-Python 3.11+ stdlib, role-based engineering pipeline you drop into any
-project. Zero daemons, **zero git worktrees**, zero third-party parser binaries.
+project. Zero daemons, **default worktree-free** (with opt-in managed worktrees),
+zero third-party parser binaries, and resource-gated execution for 10–20+
+parallel agents.
 
 ```text
 operator
@@ -113,10 +115,20 @@ is a read-only legacy fallback.
 
 ## Design Rules
 
-1. **Zero git worktrees.** Git worktrees are intentionally absent. Wave
-   parallelism runs on one checkout via strictly disjoint `write_scope` locks
-   plus per-task `$SWARM_WB` sandboxes (`<PACK>/tmp/wb/<wb-id>/`,
-   `<goal-id>-<task-id>` when on a board).
+1. **Default shared checkout + opt-in managed worktrees.** By default
+   (`isolation_mode: "shared"`), wave parallelism runs on one checkout via
+   strictly disjoint `write_scope` locks plus per-task `$SWARM_WB` sandboxes
+   (`<PACK>/tmp/wb/<wb-id>/`). When `isolation_mode: "worktree"` is enabled in
+   `config/pack.local.json`, `sf board claim --wb` creates managed worktrees
+   with dependency symlinks and `sf wb land <wb-id>` applies verified work back
+   to base cleanly without committing.
+2. **Resource-gated parallel execution.** `sf gate` enforces host-tuned heavy
+   and light execution slots (`tmp/.gate_slots/`) plus native thread and Node
+   heap caps so 10–20 concurrent agents never thrash CPU or RAM.
+3. **Tracked per-repo docs & cross-harness coordination.** `sf init-docs`
+   bootstraps `AGENTS.md`, `PROJECT.md`, `CHARTER.md`, `MILESTONES.md`,
+   `WISHLIST.md`, and `TASKBOARD.md` inside each project repo so every harness
+   boots in order and avoids stepping on active claims.
 2. **Pure stdlib Python 3.11+ core.** Gherkin APS, CRAP, DRY, Clean
    Architecture scanning, Swarm Board, workbenches, and `sf` CLI run with zero
    external parser binaries.

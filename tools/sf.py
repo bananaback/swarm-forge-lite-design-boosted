@@ -59,6 +59,10 @@ DELEGATED: dict[str, tuple[Path, str]] = {
         PACK / "tools" / "install.py",
         "Inspect a project and write local harness wiring",
     ),
+    "init-docs": (
+        PACK / "tools" / "init_docs.py",
+        "Bootstrap tracked per-repo project docs (AGENTS, PROJECT, CHARTER, MILESTONES, WISHLIST, TASKBOARD)",
+    ),
     "update": (
         PACK / "tools" / "update.py",
         "Check, diff, trial, pick, apply, upstream, or rollback harness updates",
@@ -96,6 +100,7 @@ commands:
   remote    Probe or run optional commands on a configured remote GPU target
   clean     Remove stale scratch files under tmp/ safely
   install   Inspect a project and write local harness wiring
+  init-docs Bootstrap tracked per-repo project docs (AGENTS, PROJECT, CHARTER, MILESTONES, WISHLIST, TASKBOARD)
   update    Check, diff, trial, pick, apply, upstream, or rollback harness updates
   selftest  Run harness self-checks and contract suite
 
@@ -350,8 +355,17 @@ def _cmd_clean(args: list[str]) -> int:
     if parsed.all:
         wb_dir = tmp_root / "wb"
         if wb_dir.is_dir():
-            _remove_path(wb_dir, parsed.dry_run)
-            removed += 1
+            if not parsed.dry_run:
+                tools_dir = Path(__file__).resolve().parent
+                if (tools_dir / "workbench.py").is_file():
+                    if str(tools_dir) not in sys.path:
+                        sys.path.insert(0, str(tools_dir))
+                    import workbench as workbench_tool
+
+                    workbench_tool.clean_workbenches(PACK, clean_all=True, force=True)
+            if wb_dir.exists() or parsed.dry_run:
+                _remove_path(wb_dir, parsed.dry_run)
+                removed += 1
     blocked = False
     if parsed.all or parsed.boards:
         boards_dir = PACK / "local" / "boards"

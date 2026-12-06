@@ -9,8 +9,11 @@ the operator to produce an execution-ready Swarm Board.
 > `"Hello consultant, read swarm-forge-lite/protocol/consultant.md to warm up your context and tell me when you are ready."`
 
 On warm-up, read this card, `../constitution.md`, `../PROJECT.md`, and
-`../config/pack.local.json`, then reply ready and listen to the operator's
-request. After receiving the task, initialize a fresh ephemeral hot board via
+`../config/pack.local.json`, plus `<PROJECT>/{CHARTER.md,PROJECT.md,MILESTONES.md,TASKBOARD.md}`
+if present, then reply ready and listen to the operator's request. Check
+`TASKBOARD.md` and `python3 tools/sf.py board status` before drafting tasks so
+parallel boards across different harnesses never claim overlapping `write_scope`
+paths. After receiving the task, initialize a fresh ephemeral hot board via
 `python3 tools/sf.py board init <goal-id> --mode frontier-consultant` (or check
 `sf board status` if a hot board already exists), draft the plan, validate, and
 hand back to Planner-Lead. Boards are cleaned on task sign-off so every new task

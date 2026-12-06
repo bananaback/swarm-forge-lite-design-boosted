@@ -10,7 +10,12 @@
 - **Opt-in worktree mode (`isolation_mode: "worktree"` in `config/pack.local.json`):**
   Managed strictly by `sf board claim --wb` / `sf wb create` under
   `<PACK>/tmp/wb/<wb-id>/repo/` on branch `swarm/<wb-id>` (never run manual
-  ad-hoc worktree commands; managed and cleaned automatically by `sf wb clean`).
+  ad-hoc worktree commands; managed worktrees land verified changes via
+  `sf wb land <wb-id>` without committing, and clean via `sf wb clean`).
+- **Cross-board & multi-harness scope locks:** `sf board claim` locks
+  `write_scope` across all active boards for the same project and syncs live
+  claims into the project's `TASKBOARD.md`. Never claim or edit an overlapping
+  `write_scope` held by another active task.
 - Parallel waves run on the single shared checkout using strictly disjoint
   `write_scope` locks on the Swarm Board (`local/boards/<goal-id>/`) plus
   isolated per-task `$SWARM_WB` folder sandboxes (`<PACK>/tmp/wb/<wb-id>/`,

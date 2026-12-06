@@ -155,6 +155,26 @@
         "pytest_workers_per_agent": {
           "type": "integer",
           "minimum": 1
+        },
+        "max_concurrent_heavy_gates": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_concurrent_light_gates": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "threads_per_gate": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "node_max_old_space_mb": {
+          "type": "integer",
+          "minimum": 256
+        },
+        "nice_increment": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -285,6 +305,15 @@
               "shared",
               "worktree"
             ]
+          },
+          "worktree_symlinks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "project_docs_root": {
+            "type": "string"
           }
         },
         "additionalProperties": false

@@ -61,6 +61,10 @@ REQUIRED_TASK_KEYS = (
 )
 
 
+TASKBOARD_START = "<!-- SWARMFORGE:TASKBOARD:START -->"
+TASKBOARD_END = "<!-- SWARMFORGE:TASKBOARD:END -->"
+
+
 class BoardError(RuntimeError):
     """Raised when board validation, scheduling, or state transition fails."""
 
@@ -172,6 +176,79 @@ def _board_lock(bdir: Path):
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _project_lock(pack: Path, project_name: str):
+    root = boards_root(pack)
+    root.mkdir(parents=True, exist_ok=True)
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in project_name) or "default"
+    lock_path = root / f".project-{safe}.lock"
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _other_boards_active_tasks(
+    pack: Path, project_name: str, exclude_goal: str
+) -> list[tuple[str, dict]]:
+    root = boards_root(pack)
+    if not root.is_dir():
+        return []
+    hits: list[tuple[str, dict]] = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name == exclude_goal:
+            continue
+        tasks_dir = entry / "tasks"
+        if not tasks_dir.is_dir():
+            continue
+        for tpath in sorted(tasks_dir.glob("*.json")):
+            try:
+                data = _read_json(tpath, f"task {tpath.stem}")
+            except BoardError:
+                continue
+            if data.get("status") != "in_progress":
+                continue
+            if project_name and str(data.get("project") or "") != project_name:
+                continue
+            hits.append((entry.name, data))
+    return hits
+
+
+def _resolve_taskboard_path(
+    pack: Path, project: str = "", out_path: Path | None = None
+) -> Path | None:
+    if out_path is not None:
+        return out_path.expanduser().resolve()
+    try:
+        config = packconfig.load(pack)
+    except packconfig.ConfigError:
+        return None
+    projects = config.get("projects") or {}
+    chosen = project.strip()
+    if not chosen:
+        try:
+            chosen, _ = packconfig.select(config, pack=pack)
+        except packconfig.ConfigError:
+            return None
+    entry = projects.get(chosen)
+    if not isinstance(entry, dict) or not entry.get("project_root"):
+        return None
+    proj_root = (pack / str(entry["project_root"])).resolve()
+    docs_rel = str(entry.get("project_docs_root") or ".").strip() or "."
+    return (proj_root / docs_rel / "TASKBOARD.md").resolve()
+
+
+def _maybe_auto_sync(pack: Path, project: str = "") -> None:
+    try:
+        target = _resolve_taskboard_path(pack, project)
+        if target is not None and target.is_file():
+            sync_taskboard(pack, project=project, out_path=target)
+    except (BoardError, OSError, ValueError) as error:
+        print(f"board sync warning: {error}", file=sys.stderr)
 
 
 def _split_list_args(values: list[str] | None) -> list[str]:
@@ -373,7 +450,8 @@ def add_task(
         _atomic_write_json(task_path, task)
         board["updated_at"] = _utc_now()
         _atomic_write_json(bdir / "board.json", board)
-        return task
+    _maybe_auto_sync(pack, resolved_project)
+    return task
 
 
 def update_task(
@@ -601,6 +679,22 @@ def next_tasks(pack: Path, goal_id: str) -> dict:
                 }
             )
             continue
+        other_hits = [
+            f"{other_goal}/{other_task['id']}"
+            for other_goal, other_task in _other_boards_active_tasks(
+                pack, str(candidate.get("project") or ""), goal_id
+            )
+            if scopes_overlap(candidate["write_scope"], other_task.get("write_scope") or [])
+        ]
+        if other_hits:
+            held_back.append(
+                {
+                    "id": candidate["id"],
+                    "reason": "overlaps other board",
+                    "conflicts_with": other_hits,
+                }
+            )
+            continue
         wave_hits = [
             sel["id"]
             for sel in wave
@@ -638,8 +732,10 @@ def claim_task(
     clean_goal = _validate_id(goal_id, "goal_id")
     clean_task = _validate_id(task_id, "task_id")
     bdir = board_dir(pack, clean_goal)
+    pre_task = _read_json(bdir / "tasks" / f"{clean_task}.json", f"task {clean_task}")
+    proj_for_lock = str(pre_task.get("project") or "").strip() or "default"
 
-    with _board_lock(bdir):
+    with _project_lock(pack, proj_for_lock), _board_lock(bdir):
         board = _read_json(bdir / "board.json", "board.json")
         tasks = _load_tasks(bdir)
         if clean_task not in tasks:
@@ -669,6 +765,17 @@ def claim_task(
             raise BoardError(
                 f"write_scope overlap with in_progress task(s): {', '.join(conflicts)}"
             )
+        other_conflicts = [
+            f"{other_goal}/{other_task['id']}"
+            for other_goal, other_task in _other_boards_active_tasks(
+                pack, str(task.get("project") or ""), clean_goal
+            )
+            if scopes_overlap(task["write_scope"], other_task.get("write_scope") or [])
+        ]
+        if other_conflicts:
+            raise BoardError(
+                f"write_scope overlap with in_progress task(s) on other board(s): {', '.join(other_conflicts)}"
+            )
 
         wb_id = ""
         if create_wb:
@@ -687,6 +794,7 @@ def claim_task(
 
         task["status"] = "in_progress"
         task["owner"] = owner.strip() or task.get("owner") or "agent"
+        task["claimed_at"] = _utc_now()
         if wb_id:
             task["wb"] = wb_id
         _atomic_write_json(bdir / "tasks" / f"{clean_task}.json", task)
@@ -694,7 +802,8 @@ def claim_task(
             board["status"] = "in_progress"
         board["updated_at"] = _utc_now()
         _atomic_write_json(bdir / "board.json", board)
-        return task
+    _maybe_auto_sync(pack, str(task.get("project") or ""))
+    return task
 
 
 def _resolve_project_root(pack: Path, project_name: str, override: Path | None) -> Path:
@@ -907,7 +1016,8 @@ def complete_task(pack: Path, goal_id: str, task_id: str, *, notes: str = "") ->
             board["status"] = "in_progress"
         board["updated_at"] = _utc_now()
         _atomic_write_json(bdir / "board.json", board)
-        return task
+    _maybe_auto_sync(pack, str(task.get("project") or ""))
+    return task
 
 
 def block_task(pack: Path, goal_id: str, task_id: str, *, reason: str) -> dict:
@@ -925,7 +1035,177 @@ def block_task(pack: Path, goal_id: str, task_id: str, *, reason: str) -> dict:
         _atomic_write_json(task_path, task)
         board["updated_at"] = _utc_now()
         _atomic_write_json(bdir / "board.json", board)
-        return task
+    _maybe_auto_sync(pack, str(task.get("project") or ""))
+    return task
+
+
+def release_task(
+    pack: Path, goal_id: str, task_id: str, *, reason: str = ""
+) -> dict:
+    """Release an in_progress or blocked task back to queued and clear owner."""
+    clean_goal = _validate_id(goal_id, "goal_id")
+    clean_task = _validate_id(task_id, "task_id")
+    bdir = board_dir(pack, clean_goal)
+    with _board_lock(bdir):
+        board = _read_json(bdir / "board.json", "board.json")
+        task_path = bdir / "tasks" / f"{clean_task}.json"
+        task = _read_json(task_path, f"task {clean_task}")
+        if task.get("status") not in {"in_progress", "blocked"}:
+            raise BoardError(
+                f"task {clean_task!r} is {task.get('status')!r}, expected 'in_progress' or 'blocked'"
+            )
+        task["status"] = "queued"
+        task["owner"] = ""
+        task.pop("claimed_at", None)
+        if reason.strip():
+            prev = str(task.get("notes") or "").strip()
+            note = f"released: {reason.strip()}"
+            task["notes"] = f"{prev}\n{note}".strip() if prev else note
+        _atomic_write_json(task_path, task)
+        board["updated_at"] = _utc_now()
+        _atomic_write_json(bdir / "board.json", board)
+    _maybe_auto_sync(pack, str(task.get("project") or ""))
+    return task
+
+
+def render_taskboard(pack: Path, project: str = "") -> str:
+    """Render live active claims, queued tasks, and board summaries as Markdown."""
+    root = boards_root(pack)
+    target_project = project.strip()
+    active_rows: list[str] = []
+    queued_rows: list[str] = []
+    summary_rows: list[str] = []
+
+    if root.is_dir():
+        for entry in sorted(root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            if not (entry / "board.json").is_file():
+                continue
+            try:
+                board = _read_json(entry / "board.json", "board.json")
+                tasks = _load_tasks(entry)
+            except BoardError:
+                continue
+            goal_id = str(board.get("goal_id") or entry.name)
+            board_proj = str(board.get("project") or "")
+            filtered_tasks = [
+                t
+                for _, t in sorted(tasks.items())
+                if not target_project or str(t.get("project") or board_proj) == target_project
+            ]
+            if target_project and board_proj != target_project and not filtered_tasks:
+                continue
+            counts = {s: 0 for s in VALID_TASK_STATUSES}
+            for task in filtered_tasks:
+                st = str(task.get("status") or "queued")
+                counts[st] = counts.get(st, 0) + 1
+                scope = ", ".join(task.get("write_scope") or []) or "-"
+                if st == "in_progress":
+                    wb_label = str(task.get("wb") or "-")
+                    claimed = str(task.get("claimed_at") or "-")
+                    owner = str(task.get("owner") or "-")
+                    active_rows.append(
+                        f"| `{goal_id}` | `{task['id']}` | `{owner}` | `{wb_label}` | "
+                        f"{claimed} | `{scope}` | {task.get('title', '')} |"
+                    )
+                elif st == "queued":
+                    deps = ", ".join(task.get("depends_on") or []) or "-"
+                    queued_rows.append(
+                        f"| `{goal_id}` | `{task['id']}` | {deps} | `{scope}` | {task.get('title', '')} |"
+                    )
+            summary_rows.append(
+                f"| `{goal_id}` | `{board_proj or '-'}` | `{board.get('mode', '-')}` | "
+                f"`{board.get('status', '-')}` | {counts['queued']} | "
+                f"{counts['in_progress']} | {counts['done']} | {counts['blocked']} |"
+            )
+
+    lines = [
+        f"_Last synced: `{_utc_now()}`"
+        + (f" (project: `{target_project}`)" if target_project else "")
+        + "_",
+        "",
+        "### Active Claims & Locked Write Scopes",
+        "",
+    ]
+    if active_rows:
+        lines.extend(
+            [
+                "| Goal | Task | Owner | WB | Claimed At | Write Scope | Title |",
+                "|---|---|---|---|---|---|---|",
+                *active_rows,
+            ]
+        )
+    else:
+        lines.append("_None currently active._")
+
+    lines.extend(["", "### Ready / Queued Tasks", ""])
+    if queued_rows:
+        lines.extend(
+            [
+                "| Goal | Task | Depends | Write Scope | Title |",
+                "|---|---|---|---|---|",
+                *queued_rows,
+            ]
+        )
+    else:
+        lines.append("_No queued tasks._")
+
+    lines.extend(["", "### Board Summaries", ""])
+    if summary_rows:
+        lines.extend(
+            [
+                "| Goal | Project | Mode | Status | Queued | In Progress | Done | Blocked |",
+                "|---|---|---|---|---|---|---|---|",
+                *summary_rows,
+            ]
+        )
+    else:
+        lines.append("_No active boards._")
+
+    lines.extend(
+        [
+            "",
+            (
+                "Coordinate claims with `sf board claim <goal> <task> --owner <agent> --wb`, "
+                "`sf board release <goal> <task>`, and `sf board sync`."
+            ),
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def sync_taskboard(
+    pack: Path,
+    project: str = "",
+    *,
+    out_path: Path | None = None,
+) -> Path | None:
+    """Sync live board claims into ``TASKBOARD.md`` preserving manual notes."""
+    target = _resolve_taskboard_path(pack, project, out_path)
+    if target is None:
+        raise BoardError("cannot resolve TASKBOARD.md path (pass --out or configure project)")
+    inner = render_taskboard(pack, project)
+    block = f"{TASKBOARD_START}\n{inner.rstrip()}\n{TASKBOARD_END}"
+
+    if target.is_file():
+        existing = target.read_text(encoding="utf-8")
+        start_idx = existing.find(TASKBOARD_START)
+        end_idx = existing.find(TASKBOARD_END)
+        if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+            updated = (
+                existing[:start_idx]
+                + block
+                + existing[end_idx + len(TASKBOARD_END) :]
+            )
+        else:
+            updated = existing.rstrip("\n") + "\n\n" + block + "\n"
+    else:
+        updated = f"# Taskboard\n\n{block}\n"
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(updated, encoding="utf-8")
+    return target
 
 
 def approve_board(pack: Path, goal_id: str) -> dict:
@@ -1092,6 +1372,7 @@ def clean_boards(
         if not dry_run:
             shutil.rmtree(bdir)
             removed_wbs = _clean_board_workbenches(pack, wb_ids)
+            _maybe_auto_sync(pack)
         else:
             wb_root_dir = workbench.wb_root(pack)
             removed_wbs = [wb for wb in wb_ids if (wb_root_dir / wb).is_dir()]
@@ -1131,6 +1412,8 @@ def clean_boards(
             for wb in wb_ids:
                 if (wb_root_dir / wb).is_dir() and wb not in removed_wbs:
                     removed_wbs.append(wb)
+    if not dry_run and removed:
+        _maybe_auto_sync(pack)
     return {
         "removed": removed,
         "removed_workbenches": removed_wbs,
@@ -1349,6 +1632,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_block.add_argument("task_id", help="task identifier")
     p_block.add_argument("--reason", required=True, help="blocking reason")
     p_block.add_argument("--json", action="store_true", help="output JSON")
+
+    p_release = sub.add_parser(
+        "release", help="release an in_progress or blocked task back to queued"
+    )
+    p_release.add_argument("goal_id", help="board identifier")
+    p_release.add_argument("task_id", help="task identifier")
+    p_release.add_argument("--reason", default="", help="optional release reason")
+    p_release.add_argument("--json", action="store_true", help="output JSON")
+
+    p_sync = sub.add_parser(
+        "sync", help="sync active claims and queued tasks into project TASKBOARD.md"
+    )
+    p_sync.add_argument("--project", default="", help="filter/target project name")
+    p_sync.add_argument("--out", default="", help="explicit output TASKBOARD.md path")
+    p_sync.add_argument("--json", action="store_true", help="output JSON")
 
     p_approve = sub.add_parser("approve", help="validate and approve a draft board")
     p_approve.add_argument("goal_id", help="board identifier")
@@ -1587,6 +1885,26 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(task, indent=2))
             else:
                 print(f"blocked {args.goal_id}/{task['id']}: {task['notes']}")
+            return 0
+        if args.command == "release":
+            task = release_task(PACK, args.goal_id, args.task_id, reason=args.reason)
+            if args.json:
+                print(json.dumps(task, indent=2))
+            else:
+                print(f"released {args.goal_id}/{task['id']} back to queued")
+            return 0
+        if args.command == "sync":
+            out_path = Path(args.out) if args.out else None
+            target = sync_taskboard(PACK, project=args.project, out_path=out_path)
+            if args.json:
+                print(
+                    json.dumps(
+                        {"synced": str(target) if target else "", "project": args.project},
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"synced taskboard: {target}")
             return 0
         if args.command == "approve":
             board = approve_board(PACK, args.goal_id)

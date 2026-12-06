@@ -23,6 +23,7 @@ python3 tools/sf.py native <check|audit|parse|abi|soak|run> ...
 python3 tools/sf.py remote <list|probe|exec> ...
 python3 tools/sf.py clean [--project <p>] [--boards] [--all] [--force] [--dry-run]
 python3 tools/sf.py install <inspect|apply> ...
+python3 tools/sf.py init-docs [--project <p>] [--dir <rel>] [--dry-run] [--force]
 python3 tools/sf.py update <check|diff|trial|pick|apply|upstream|rollback>
 python3 tools/sf.py selftest [--gates] [--coverage]
 ```
@@ -47,15 +48,18 @@ PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch env
 ```
 
 `toolchains` and `thresholds` (`crap`, `dry`, `min_lines`, `min_nodes`) plus
-`concurrency` (`max_agents`, `pytest_workers_per_agent`) live in
-`config/pack.schema.json`.
+`concurrency` (`max_agents`, `pytest_workers_per_agent`,
+`max_concurrent_heavy_gates`, `max_concurrent_light_gates`, `threads_per_gate`,
+`node_max_old_space_mb`, `nice_increment`) and `isolation_mode` (`shared` vs
+opt-in managed `worktree`) live in `config/pack.schema.json`.
 
 ## Workbenches (`wb`), Swarm Board (`board`), & Briefs (`brief`)
 
-Git worktrees are **intentionally absent**. Concurrent tasks in a wave share
-one checkout with strictly disjoint `write_scope` locks and isolated
-workbenches under `<PACK>/tmp/wb/<wb-id>/` (where `<wb-id>` defaults to
-`<goal-id>-<task-id>` on a board and is created automatically by `sf board claim --wb`):
+Default mode is worktree-free (`isolation_mode: "shared"`): concurrent tasks
+share one checkout with strictly disjoint `write_scope` locks and isolated
+workbenches under `<PACK>/tmp/wb/<wb-id>/`. Opt-in `isolation_mode: "worktree"`
+creates managed worktrees via `sf board claim --wb` with dependency symlinks
+and lands verified diffs via `sf wb land <wb-id>`:
 
 ```sh
 python3 $PACK/tools/sf.py board init <goal-id> [--mode frontier-consultant]
@@ -64,24 +68,31 @@ python3 $PACK/tools/sf.py board update-task <goal-id> <task-id> [options]
 python3 $PACK/tools/sf.py board validate <goal-id>
 python3 $PACK/tools/sf.py board next <goal-id>
 python3 $PACK/tools/sf.py board claim <goal-id> <task-id> --owner <agent> --wb
+python3 $PACK/tools/sf.py board release <goal-id> <task-id> [--reason ...]
+python3 $PACK/tools/sf.py board sync [--project <p>] [--out <path>]
 python3 $PACK/tools/sf.py board receipt <goal-id> <task-id> <role> --verdict accept|reject [--notes ...]
 python3 $PACK/tools/sf.py board verify <goal-id> <task-id> [--require-reviewer]
 python3 $PACK/tools/sf.py board complete|block|approve|status ...
 python3 $PACK/tools/sf.py board clean [<goal-id> | --all] [--force] [--dry-run]
 python3 $PACK/tools/sf.py wb create <wb-id> [--project <p>] [--toolchain <t>] [--evict-inactive]
+python3 $PACK/tools/sf.py wb land <wb-id> [--dry-run]
 python3 $PACK/tools/sf.py wb env <wb-id> [--json | --shell]
 python3 $PACK/tools/sf.py wb status|clean [<wb-id> | --all]
 python3 $PACK/tools/sf.py brief <role> --board <goal-id> --task <task-id>
+python3 $PACK/tools/sf.py init-docs [--project <p>] [--dry-run]
 ```
 
 Boards (`local/boards/`) and workbenches (`tmp/wb/`) are ephemeral hot working
-state. When `SWARM_WB=<wb-id>` (or `SWARM_ARTIFACTS_DIR`) is set, `sf gate`
-isolates artifacts, coverage `.coverage` / `lcov.info`, test caches, and JSON
-receipts (`artifacts/receipts/<gate>.json`) inside
-`<PACK>/tmp/wb/<wb-id>/artifacts/` automatically. `sf brief` reports
-`wb_status` (`ready` vs `NOT CREATED`), `available_gates`, optional
-`native_mode`, and optional `research`/`research_brief`. On task sign-off, run
-`sf board clean <goal-id>` and `sf clean --all` so subsequent tasks start clean.
+state. `sf board claim` enforces cross-board `write_scope` locking per project
+and auto-syncs `<PROJECT>/TASKBOARD.md` when present. When `SWARM_WB=<wb-id>`
+(or `SWARM_ARTIFACTS_DIR`) is set, `sf gate` isolates artifacts, coverage
+`.coverage` / `lcov.info`, test caches, and JSON receipts
+(`artifacts/receipts/<gate>.json`) inside `<PACK>/tmp/wb/<wb-id>/artifacts/`
+automatically, while throttling concurrent heavy and light gates via host-tuned
+slot locks under `tmp/.gate_slots/`. `sf brief` reports `wb_status` (`ready` vs
+`NOT CREATED`), `available_gates`, optional `native_mode`, and optional
+`research`/`research_brief`. On task sign-off, run `sf board clean <goal-id>`
+and `sf clean --all` so subsequent tasks start clean.
 
 ## Quality Gates (`gate`)
 

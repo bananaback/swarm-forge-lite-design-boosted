@@ -25,6 +25,7 @@ PACK = Path(__file__).resolve().parents[1]
 if str(PACK / "tools" / "shared") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "shared"))
 
+import gatepool
 import packconfig
 import packschema
 
@@ -263,6 +264,17 @@ def _project_rows(pack: Path, entry: dict, name: str) -> list[tuple[str, str]]:
             rows.append(_row("ok" if path.exists() else "warn", f"{label}: {path}"))
     if not entry.get("acceptance_command"):
         rows.append(_row("warn", "acceptance: no command configured"))
+    docs_rel = str(entry.get("project_docs_root") or ".").strip() or "."
+    repo_agents = (project / docs_rel / "AGENTS.md").resolve()
+    if repo_agents.is_file():
+        rows.append(_row("ok", f"AGENTS.md: {repo_agents}"))
+    else:
+        rows.append(
+            _row(
+                "warn",
+                f"AGENTS.md: missing — run python3 tools/sf.py init-docs --project {name}",
+            )
+        )
     return rows
 
 
@@ -279,19 +291,45 @@ def run(pack: Path, config: dict, name: str) -> list[tuple[str, str]]:
     if not errors:
         rows.append(_row("ok", "schema: valid"))
 
-    project_md = pack / "PROJECT.md"
-    if not project_md.is_file():
-        rows.append(_row("warn", "PROJECT.md: missing — copy PROJECT.md.example"))
-    elif "## Environment" not in project_md.read_text(encoding="utf-8"):
-        rows.append(_row("warn", "PROJECT.md: no ## Environment section"))
-    else:
-        rows.append(_row("ok", f"PROJECT.md: {project_md}"))
-
     entry = config["projects"][name]
     project = (
         (pack / entry["project_root"]).resolve()
         if isinstance(entry, dict) and entry.get("project_root")
         else None
+    )
+    docs_rel = (
+        str(entry.get("project_docs_root") or ".").strip() or "."
+        if isinstance(entry, dict)
+        else "."
+    )
+    repo_project_md = (
+        (project / docs_rel / "PROJECT.md").resolve() if project is not None else None
+    )
+    pack_project_md = pack / "PROJECT.md"
+    if repo_project_md is not None and repo_project_md.is_file():
+        rows.append(_row("ok", f"PROJECT.md: {repo_project_md}"))
+    elif pack_project_md.is_file():
+        if "## Environment" not in pack_project_md.read_text(encoding="utf-8"):
+            rows.append(_row("warn", "PROJECT.md: no ## Environment section"))
+        else:
+            rows.append(_row("ok", f"PROJECT.md: {pack_project_md}"))
+    else:
+        rows.append(
+            _row(
+                "warn",
+                "PROJECT.md: missing — run sf init-docs or copy PROJECT.md.example",
+            )
+        )
+
+    res_info = gatepool.host_resources()
+    pool_limits = gatepool.resolve_limits(config.get("concurrency"))
+    rows.append(
+        _row(
+            "ok",
+            f"gate pool: {pool_limits['heavy_slots']} heavy / {pool_limits['light_slots']} "
+            f"light slot(s), {pool_limits['threads_per_gate']} thread(s)/gate "
+            f"({res_info['logical_cpus']} CPUs, {res_info['total_ram_gib']} GiB RAM)",
+        )
     )
     tc_rows, active_tc = _toolchains(pack, config, entry, project)
     rows.extend(tc_rows)

@@ -95,13 +95,29 @@ class Hud:
 }
 
 
+_DEFAULT_FAKE_DIAGRAMS = (
+    ("01 · 02", "detector", ("detector",)),
+    ("04", "safety_rule_engine", ("safety_rule_engine",)),
+    ("05", "detection_extraction", ("detection_extraction",)),
+    ("06", "rule_check_osd", ("rule_check_osd",)),
+    ("07", "audio / alerts", ("audio/alert", "audio/catalog", "audio/gate")),
+    ("08", "audio / output", ("audio/output", "audio/playback")),
+    ("09", "message_publish", ("message_publish",)),
+    ("10", "latency_monitoring", ("latency_monitoring",)),
+    ("03", "privacy_record", ("privacy_record",)),
+)
+
+
 def _fake_project(tmp_path: Path, monkeypatch) -> None:
     for name, body in FAKE.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body, encoding="utf-8")
     monkeypatch.setattr(arch, "PIPELINE", tmp_path)
-    monkeypatch.setattr(arch.paths, "DESIGN", tmp_path / "design.json")
+    monkeypatch.setattr(arch.class_map, "DIAGRAMS", _DEFAULT_FAKE_DIAGRAMS)
+    if arch.paths is not None:
+        monkeypatch.setattr(arch.paths, "SUBSYSTEMS", ())
+        monkeypatch.setattr(arch.paths, "DESIGN", tmp_path / "design.json")
 
 
 def _printed_names(output: str) -> list[str]:

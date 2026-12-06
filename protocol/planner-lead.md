@@ -41,10 +41,12 @@ When the operator sends the single standard warm-up sentence:
 
 > `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
 
-1. Read the lean cold-start index: `constitution.md` → `PROJECT.md` →
+1. Read the lean cold-start index (and project-root `CHARTER.md`, `PROJECT.md`,
+   `MILESTONES.md`, `TASKBOARD.md` if present): `constitution.md` → `PROJECT.md` →
    `protocol/planner-lead.md` → `config/pack.local.json`.
 2. Run `python3 tools/sf.py doctor` (exit 0 required; report warnings without
-   silencing them).
+   silencing them) and `python3 tools/sf.py board status` to verify no active
+   claims overlap new work.
 3. Reply verbatim and wait to hear the task (whether the operator wants a
    Frontier Consultant or direct planning):
 
@@ -146,6 +148,15 @@ children; Main Sequence chart plots `A` vs `I`.
   pure-Python `tools/aps/` parse + IR DRY check). IR DRY findings are advisory:
   report counts, never rewrite features merely to silence them.
 
+## Wishlist Promotion
+
+- `<PROJECT>/WISHLIST.md` holds raw operator ideas (`[raw]`). Never implement
+  items from `WISHLIST.md` automatically.
+- When the operator asks to promote a wishlist item: update the structural spec
+  (`NN-*.md`) + `overlay.json` + `.feature` file, create the Swarm Board task via
+  `sf board add-task`, and mark the item `[promoted -> <goal-id>/<task-id>]` in
+  `WISHLIST.md`.
+
 ## Wave Dispatch & Execution Loop
 
 Match ceremony to change:
@@ -187,9 +198,12 @@ For each ready wave from `python3 tools/sf.py board next <goal-id>`:
    - On a **pack tooling defect report**: run the command yourself to classify
      `real` (report/fix upstream), `misuse` (fix brief), or `unclear` (minimal repro).
 4. Verify scope hygiene and recorded receipts with `python3 tools/sf.py board
-   verify <goal-id> <task-id> --require-reviewer`, mark the task done via
-   `python3 tools/sf.py board complete <goal-id> <task-id>`, and clean the
-   finished workbench with `python3 tools/sf.py wb clean <wb-id>`.
+   verify <goal-id> <task-id> --require-reviewer` (passing `--project-root <wt>`
+   in opt-in worktree mode). In opt-in `isolation_mode: "worktree"`, land the
+   verified changes onto base with `python3 tools/sf.py wb land <wb-id>` (never
+   commit). Then mark the task done via `python3 tools/sf.py board complete
+   <goal-id> <task-id>` and clean the finished workbench with
+   `python3 tools/sf.py wb clean <wb-id>`.
 5. After the final implementation task and before the final `architect` gate,
    reconcile `overlay.json` once (`sf arch classes diff`, then `sf arch classes
    remove ...` for stale entries).

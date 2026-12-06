@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import shlex
@@ -29,8 +30,9 @@ if str(PACK / "tools" / "shared") not in sys.path:
 
 import packconfig
 
-DEFAULT_MAX_AGENTS = 3
-DEFAULT_PYTEST_WORKERS = 3
+DEFAULT_MAX_AGENTS = 12
+DEFAULT_PYTEST_WORKERS = 2
+DEFAULT_WORKTREE_SYMLINKS = ("node_modules", ".venv", "venv")
 
 
 class WorkbenchError(RuntimeError):
@@ -72,11 +74,49 @@ def _isolation_mode(entry: dict) -> str:
     return mode
 
 
-def _ensure_worktree(base_root: Path, wdir: Path, wb_id: str) -> tuple[Path, str]:
+def _link_worktree_deps(
+    base_root: Path, repo_dir: Path, entry: dict | None = None
+) -> None:
+    """Symlink read-only dependency trees (e.g. node_modules, .venv) into a worktree."""
+    raw_links = list((entry or {}).get("worktree_symlinks") or DEFAULT_WORKTREE_SYMLINKS)
+    gates_cwd = str((entry or {}).get("gates_cwd") or "").strip().strip("/")
+    if gates_cwd and gates_cwd != ".":
+        nested_nm = f"{gates_cwd}/node_modules"
+        if nested_nm not in raw_links:
+            raw_links.append(nested_nm)
+    for raw_rel in raw_links:
+        rel = str(raw_rel).strip().strip("/")
+        if not rel or rel == "." or ".." in Path(rel).parts:
+            continue
+        src = (base_root / rel).resolve()
+        dst = repo_dir / rel
+        if (
+            src.is_dir()
+            and not dst.exists()
+            and not dst.is_symlink()
+            and dst.parent.is_dir()
+        ):
+            dst.symlink_to(src, target_is_directory=True)
+
+
+def _ensure_worktree(
+    base_root: Path, wdir: Path, wb_id: str, entry: dict | None = None
+) -> tuple[Path, str, str]:
     repo_dir = (wdir / "repo").resolve()
     branch = f"swarm/{wb_id}"
+    base_head = ""
+    if base_root.is_dir():
+        head_proc = subprocess.run(
+            ["git", "-C", str(base_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head_proc.returncode == 0:
+            base_head = head_proc.stdout.strip()
     if repo_dir.is_dir() and (repo_dir / ".git").exists():
-        return repo_dir, branch
+        _link_worktree_deps(base_root, repo_dir, entry)
+        return repo_dir, branch, base_head
     if not base_root.is_dir():
         raise WorkbenchError(f"project_root not found for worktree: {base_root}")
     proc = subprocess.run(
@@ -88,7 +128,8 @@ def _ensure_worktree(base_root: Path, wdir: Path, wb_id: str) -> tuple[Path, str
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise WorkbenchError(f"failed to create git worktree at {repo_dir}: {detail}")
-    return repo_dir, branch
+    _link_worktree_deps(base_root, repo_dir, entry)
+    return repo_dir, branch, base_head
 
 
 def _cleanup_worktree(wdir: Path) -> None:
@@ -103,6 +144,7 @@ def _cleanup_worktree(wdir: Path) -> None:
         return
     wt_path = str(meta.get("worktree_path") or "").strip()
     base_root = str(meta.get("base_project_root") or "").strip()
+    branch = str(meta.get("worktree_branch") or "").strip()
     if wt_path and base_root and Path(base_root).is_dir():
         subprocess.run(
             ["git", "-C", base_root, "worktree", "remove", "--force", wt_path],
@@ -116,6 +158,13 @@ def _cleanup_worktree(wdir: Path) -> None:
             text=True,
             check=False,
         )
+        if branch:
+            subprocess.run(
+                ["git", "-C", base_root, "branch", "-d", branch],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
 
 def _utc_now() -> str:
@@ -386,8 +435,11 @@ def create_workbench(
 
     worktree_path = ""
     worktree_branch = ""
+    base_head = ""
     if iso_mode == "worktree":
-        wt_dir, wt_branch = _ensure_worktree(base_project_root, wdir, clean_id)
+        wt_dir, wt_branch, base_head = _ensure_worktree(
+            base_project_root, wdir, clean_id, entry
+        )
         worktree_path = str(wt_dir)
         worktree_branch = wt_branch
 
@@ -404,6 +456,8 @@ def create_workbench(
         meta["worktree_path"] = worktree_path
         meta["worktree_branch"] = worktree_branch
         meta["base_project_root"] = str(base_project_root)
+        if base_head:
+            meta["base_head"] = base_head
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     env, extra_paths = resolve_env_map(pack, meta, config=config)
@@ -509,6 +563,135 @@ def clean_workbenches(
     raise WorkbenchError("specify <wb-id> or --all")
 
 
+def land_workbench(pack: Path, wb_id: str, *, dry_run: bool = False) -> dict:
+    """Apply a worktree workbench's tracked and untracked changes onto base without committing."""
+    clean_id = validate_wb_id(wb_id)
+    meta = load_meta(pack, clean_id)
+    if meta.get("isolation_mode") != "worktree":
+        raise WorkbenchError(
+            f"workbench {clean_id!r} uses isolation_mode={meta.get('isolation_mode')!r}; land requires 'worktree'"
+        )
+    wt_raw = str(meta.get("worktree_path") or "").strip()
+    base_raw = str(meta.get("base_project_root") or "").strip()
+    if not wt_raw or not Path(wt_raw).is_dir():
+        raise WorkbenchError(f"worktree directory missing for {clean_id!r}: {wt_raw!r}")
+    if not base_raw or not Path(base_raw).is_dir():
+        raise WorkbenchError(f"base project_root missing for {clean_id!r}: {base_raw!r}")
+    wt_path = Path(wt_raw).resolve()
+    base_root = Path(base_raw).resolve()
+
+    lock_path = (pack / "tmp" / ".land.lock").resolve()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            diff_target = "HEAD"
+            base_head = str(meta.get("base_head") or "").strip()
+            if base_head:
+                rev_proc = subprocess.run(
+                    ["git", "-C", str(wt_path), "rev-list", "--count", f"{base_head}..HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if (
+                    rev_proc.returncode == 0
+                    and rev_proc.stdout.strip().isdigit()
+                    and int(rev_proc.stdout.strip()) > 0
+                ):
+                    diff_target = base_head
+
+            diff_proc = subprocess.run(
+                ["git", "-C", str(wt_path), "diff", "--binary", diff_target],
+                capture_output=True,
+                check=False,
+            )
+            if diff_proc.returncode != 0:
+                err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise WorkbenchError(f"git diff failed in {clean_id!r}: {err}")
+            patch_bytes = diff_proc.stdout
+
+            ls_proc = subprocess.run(
+                ["git", "-C", str(wt_path), "ls-files", "--others", "--exclude-standard", "-z"],
+                capture_output=True,
+                check=False,
+            )
+            if ls_proc.returncode != 0:
+                err = ls_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise WorkbenchError(f"git ls-files failed in {clean_id!r}: {err}")
+
+            untracked_files: list[str] = []
+            for raw_item in ls_proc.stdout.decode("utf-8", errors="replace").split("\0"):
+                if not raw_item:
+                    continue
+                cand = wt_path / raw_item
+                if cand.is_symlink():
+                    try:
+                        if cand.resolve().is_relative_to(base_root):
+                            continue
+                    except OSError:
+                        continue
+                if cand.is_file():
+                    untracked_files.append(raw_item)
+
+            if not patch_bytes and not untracked_files:
+                return {
+                    "wb_id": clean_id,
+                    "applied": False,
+                    "tracked_patch_bytes": 0,
+                    "untracked_files": [],
+                    "dry_run": dry_run,
+                }
+
+            if patch_bytes:
+                chk_proc = subprocess.run(
+                    ["git", "-C", str(base_root), "apply", "--check", "-"],
+                    input=patch_bytes,
+                    capture_output=True,
+                    check=False,
+                )
+                if chk_proc.returncode != 0:
+                    err = chk_proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise WorkbenchError(
+                        f"conflict landing {clean_id} onto {base_root}: {err}"
+                    )
+
+            for rel in untracked_files:
+                dest = base_root / rel
+                if dest.exists() or dest.is_symlink():
+                    raise WorkbenchError(
+                        f"untracked file conflict landing {clean_id}: {rel} already exists in base"
+                    )
+
+            if not dry_run:
+                if patch_bytes:
+                    app_proc = subprocess.run(
+                        ["git", "-C", str(base_root), "apply", "-"],
+                        input=patch_bytes,
+                        capture_output=True,
+                        check=False,
+                    )
+                    if app_proc.returncode != 0:
+                        err = app_proc.stderr.decode("utf-8", errors="replace").strip()
+                        raise WorkbenchError(
+                            f"failed applying patch for {clean_id}: {err}"
+                        )
+                for rel in untracked_files:
+                    dest = base_root / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(wt_path / rel, dest)
+
+            return {
+                "wb_id": clean_id,
+                "applied": not dry_run,
+                "tracked_patch_bytes": len(patch_bytes),
+                "untracked_files": untracked_files,
+                "dry_run": dry_run,
+            }
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
 def _human_size(num_bytes: int) -> str:
     value = float(num_bytes)
     for unit in ("B", "KB", "MB", "GB"):
@@ -563,6 +746,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="remove even if bound to an active task"
     )
     p_clean.add_argument("--json", action="store_true", help="output JSON")
+
+    p_land = sub.add_parser(
+        "land",
+        help="apply a worktree workbench's changes onto base project_root without committing",
+    )
+    p_land.add_argument("wb_id", help="workbench identifier")
+    p_land.add_argument(
+        "--dry-run", action="store_true", help="check conflicts without modifying base"
+    )
+    p_land.add_argument("--json", action="store_true", help="output JSON")
     return parser
 
 
@@ -629,6 +822,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"removed: {', '.join(removed)}")
             else:
                 print("clean: no inactive workbenches to remove")
+            return 0
+
+        if args.command == "land":
+            result = land_workbench(PACK, args.wb_id, dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            elif not result["tracked_patch_bytes"] and not result["untracked_files"]:
+                print(f"land: {result['wb_id']} has no changes to apply")
+            else:
+                verb = "would apply" if result["dry_run"] else "landed"
+                print(
+                    f"land: {verb} {result['wb_id']} "
+                    f"(patch={result['tracked_patch_bytes']} bytes, "
+                    f"untracked={len(result['untracked_files'])})"
+                )
             return 0
     except WorkbenchError as error:
         print(f"workbench: {error}", file=sys.stderr)

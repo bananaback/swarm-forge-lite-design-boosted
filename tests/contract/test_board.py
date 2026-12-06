@@ -949,3 +949,72 @@ def test_task_research_focus_add_update_clear_and_validate(
         t01_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
         assert board.main(["validate", "g-res"]) == 1
         assert "non-empty string or boolean" in capsys.readouterr().err
+
+
+def test_cross_board_scope_locking_release_and_taskboard_sync(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    # Pre-seed TASKBOARD.md with custom operator notes outside markers
+    tb_path = proj / "TASKBOARD.md"
+    tb_path.write_text(
+        "# Taskboard\n\n"
+        "<!-- SWARMFORGE:TASKBOARD:START -->\n"
+        "stale\n"
+        "<!-- SWARMFORGE:TASKBOARD:END -->\n\n"
+        "## Custom Notes\n\nKeep this manual note.\n",
+        encoding="utf-8",
+    )
+
+    board.init_board(pack, "g-alpha", project="demo")
+    board.add_task(pack, "g-alpha", "T01", title="Edit A", write_scope=["app/a.py"])
+    board.init_board(pack, "g-beta", project="demo")
+    board.add_task(pack, "g-beta", "T01", title="Conflict A", write_scope=["app/a.py"])
+    board.add_task(pack, "g-beta", "T02", title="Safe B", write_scope=["app/b.py"])
+
+    claimed = board.claim_task(pack, "g-alpha", "T01", owner="frontier-1")
+    assert claimed["status"] == "in_progress"
+    assert "claimed_at" in claimed
+
+    # Auto-sync updated TASKBOARD.md while preserving custom notes
+    tb_text = tb_path.read_text(encoding="utf-8")
+    assert "frontier-1" in tb_text
+    assert "`app/a.py`" in tb_text
+    assert "Keep this manual note." in tb_text
+
+    # next_tasks on g-beta holds back T01 due to cross-board conflict, keeps T02 ready
+    nxt = board.next_tasks(pack, "g-beta")
+    assert nxt["ready_ids"] == ["T02"]
+    assert nxt["held_back"] == [
+        {
+            "id": "T01",
+            "reason": "overlaps other board",
+            "conflicts_with": ["g-alpha/T01"],
+        }
+    ]
+
+    # claim_task on g-beta/T01 fails loudly due to cross-board conflict
+    assert board.main(["claim", "g-beta", "T01", "--owner", "frontier-2"]) == 1
+    assert "other board" in capsys.readouterr().err
+
+    # Release g-alpha/T01 -> g-beta/T01 becomes claimable
+    assert (
+        board.main(["release", "g-alpha", "T01", "--reason", "handoff", "--json"]) == 0
+    )
+    released = json.loads(capsys.readouterr().out)
+    assert released["status"] == "queued"
+    assert released["owner"] == ""
+    assert "released: handoff" in released["notes"]
+
+    assert board.main(["claim", "g-beta", "T01", "--owner", "frontier-2", "--json"]) == 0
+    claimed_beta = json.loads(capsys.readouterr().out)
+    assert claimed_beta["status"] == "in_progress"
+
+    # Explicit sync CLI
+    assert board.main(["sync", "--project", "demo", "--json"]) == 0
+    sync_out = json.loads(capsys.readouterr().out)
+    assert Path(sync_out["synced"]) == tb_path.resolve()
+    assert "frontier-2" in tb_path.read_text(encoding="utf-8")

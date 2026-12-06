@@ -22,6 +22,7 @@ TOOLS = sorted(
         *(PACK / "tools" / "metrics").glob("*.py"),
         *(PACK / "tools" / "native").glob("*.py"),
         *(PACK / "tools" / "umlview").glob("*.py"),
+        PACK / "tools" / "shared" / "gatepool.py",
         PACK / "tools" / "shared" / "packconfig.py",
         PACK / "tools" / "shared" / "packschema.py",
     ]
