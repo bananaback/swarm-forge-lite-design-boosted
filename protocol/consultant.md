@@ -25,7 +25,7 @@ starts clean.
   `source_roots`, `test_paths`, `tools/`, or tracked `config/pack.json` (never edit).
 - **Zero inter-harness calls (ToS-safe).** Never spawn or call another agent
   harness programmatically; all handoffs go manually through the operator.
-- **No git worktrees, no git commits or pushes.**
+- **No ad-hoc manual worktrees (only opt-in managed worktrees via `sf wb`), no git commits or pushes.**
 - **Write scope:** ONLY `swarm-forge-lite/local/boards/<goal-id>/PLAN.md`,
   optional `swarm-forge-lite/local/boards/<goal-id>/RESEARCH.md`, and
   `swarm-forge-lite/local/boards/<goal-id>/tasks/T01.json..Tn.json` (plus

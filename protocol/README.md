@@ -65,23 +65,28 @@ operator
 | [native-plugin](native-plugin.md) | optional C/C++/GPU plugin & soak playbook (`native_mode` only) | scoped native `write_scope` + `test_scope` |
 | [research](research.md) | optional research-first playbook for external epistemic grounding and primary-source verification | `local/boards/<goal-id>/RESEARCH.md` |
 
-*Deprecated in v0.3.0:* [orchestrator.md](orchestrator.md),
-[designer.md](designer.md), and [specifier.md](specifier.md) redirect to
-[planner-lead.md](planner-lead.md).
-
 ## Parallelism & Reporting
 
-- **Zero git worktrees.** Parallel waves run on one shared checkout using
+- **Default shared checkout + opt-in managed worktrees.** By default
+  (`isolation_mode: "shared"`), parallel waves run on one shared checkout using
   strictly disjoint `write_scope` locks plus isolated per-task `$SWARM_WB`
   workbenches (`<PACK>/tmp/wb/<wb-id>/` — `<goal-id>-<task-id>` on a board,
-  created via `sf board claim --wb` or `sf wb create`).
+  created via `sf board claim --wb` or `sf wb create`). When
+  `isolation_mode: "worktree"` is configured, `sf board claim --wb` creates
+  managed worktrees with dependency symlinks and `sf wb land <wb-id>` applies
+  verified changes back to base without committing.
+- **Resource-gated gates & cross-board locks.** `sf gate` throttles concurrent
+  heavy and light executions via host-tuned slot locks under `tmp/.gate_slots/`.
+  `sf board claim` locks `write_scope` across all boards of a project and syncs
+  live claims into `<PROJECT>/TASKBOARD.md`.
 - Roles inside one task run sequentially (`coder` → `test-reviewer` →
   `refactorer` → `architect`) and report changed files, exact commands with exit
   status, and next step.
 
 ## Deliberately Absent
 
-- **No git worktrees**, per-role branches, tmux dashboards, or background daemons.
+- **No ad-hoc manual worktrees** (only opt-in managed worktrees via `sf wb`),
+  per-role manual branches, tmux dashboards, or background daemons.
 - **Mutation testing** (language and Gherkin). Cost outweighed signal.
 - **Note sections (`Intent`/`Out Of Scope`) inside structural specs.**
   Behavioral intent lives in `local/boards/<goal-id>/PLAN.md`, `tasks/*.json`,

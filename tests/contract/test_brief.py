@@ -301,3 +301,126 @@ def test_brief_research_optional_zero_noise_and_propagation(
     bool_active = json.loads(capsys.readouterr().out)
     assert bool_active["research"] == "required"
     assert "- research: required (follow protocol/research.md)" in bool_active["prompt"]
+
+
+def test_brief_worktree_mode_routes_paths_and_board_verify_project_root(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _setup_pack_with_task(tmp_path)
+    cfg_path = pack / "config" / "pack.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["projects"]["demo"]["isolation_mode"] = "worktree"
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    worktree = tmp_path / "worktrees" / "gwt-T01"
+    (worktree / "app" / "core").mkdir(parents=True)
+    (worktree / "app" / "core" / "rules.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
+    meta_path = pack / "tmp" / "wb" / "gwt-T01" / "meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "wb_id": "gwt-T01",
+                "isolation_mode": "worktree",
+                "worktree_path": str(worktree),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    board = _board_module()
+    brief = _brief_module()
+    monkeypatch.setattr(board, "PACK", pack)
+    monkeypatch.setattr(brief, "PACK", pack)
+    monkeypatch.setattr(brief, "board_tool", board)
+    board.init_board(pack, "gwt", project="demo")
+    board.add_task(
+        pack,
+        "gwt",
+        "T01",
+        title="Worktree routed task",
+        project="demo",
+        write_scope=["app/core/rules.py"],
+        test_scope=["tests/unit/test_rules.py"],
+        gates=["unit"],
+    )
+
+    coder = brief.build_brief(pack, "coder", board_id="gwt", task_id="T01")
+    assert coder["paths"]["project_root"] == str(worktree.resolve())
+    assert coder["paths"]["project_root"] != str(proj.resolve())
+    assert coder["paths"]["source_roots"] == [str((worktree / "app").resolve())]
+    assert coder["paths"]["specs_dir"] == str((worktree / "docs" / "specs").resolve())
+    assert coder["paths"]["features_dir"] == str(
+        (worktree / "tests" / "features").resolve()
+    )
+    assert coder["paths"]["artifacts_dir"] == str(
+        (pack / "tmp" / "wb" / "gwt-T01" / "artifacts").resolve()
+    )
+
+    architect = brief.build_brief(pack, "architect", board_id="gwt", task_id="T01")
+    verify_cmd = next(
+        cmd for cmd in architect["commands"] if "board verify gwt T01" in cmd
+    )
+    assert verify_cmd == (
+        f"python3 tools/sf.py board verify gwt T01 --project-root {worktree.resolve()}"
+    )
+    assert (
+        f"- project_root: `{worktree.resolve()}`" in architect["prompt"]
+    )
+
+    # Shared (non-worktree) mode keeps the project root and omits the override
+    cfg["projects"]["demo"]["isolation_mode"] = "shared"
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    meta_path.unlink()
+    shared = brief.build_brief(pack, "architect", board_id="gwt", task_id="T01")
+    assert shared["paths"]["project_root"] == str(proj.resolve())
+    assert "--project-root" not in "\n".join(shared["commands"])
+
+
+def test_brief_error_guards_are_exact_and_non_mutating(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _setup_pack_with_task(tmp_path)
+    brief = _brief_module()
+    monkeypatch.setattr(brief, "PACK", pack)
+
+    # --task without --board names the missing flag
+    assert brief.main(["coder", "--task", "T01"]) == 1
+    err = capsys.readouterr().err
+    assert err.strip() == "brief: --task requires --board <goal-id>"
+    with pytest.raises(brief.BriefError, match=r"--task requires --board <goal-id>"):
+        brief.build_brief(pack, "coder", task_id="T01")
+
+    # unknown role lists every supported role and fails via the API and CLI parser
+    with pytest.raises(brief.BriefError, match="unknown role 'wizard'"):
+        brief.build_brief(pack, "wizard")
+    with pytest.raises(SystemExit) as excinfo:
+        brief.main(["wizard"])
+    assert excinfo.value.code == 2
+    cli_err = capsys.readouterr().err
+    for role in (
+        "planner-lead",
+        "consultant",
+        "coder",
+        "test-reviewer",
+        "refactorer",
+        "architect",
+    ):
+        assert role in cli_err
+
+    # unknown project names the offending project plus the configured set
+    assert brief.main(["coder", "--project", "ghost"]) == 1
+    project_err = capsys.readouterr().err
+    assert project_err.strip() == (
+        "brief: unknown project 'ghost'; known: demo"
+    )
+    with pytest.raises(brief.BriefError, match="unknown project 'ghost'"):
+        brief.build_brief(pack, "coder", project="ghost")
+
+    # unknown board is reported, not silently downgraded
+    assert brief.main(["coder", "--board", "missing-board"]) == 1
+    assert "missing board.json" in capsys.readouterr().err
+    with pytest.raises(brief.BriefError, match="missing board.json"):
+        brief.build_brief(pack, "coder", board_id="missing-board")

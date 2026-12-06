@@ -27,16 +27,16 @@ Never assume or search for any external project name outside this workspace. Ins
    - On greenfield, initialize `.venv` (and git repo if requested) before installing approved Python dev packages; on existing repos, install only approved packages into the chosen environment.
    - Re-run `python3 tools/sf.py install inspect --root <target-path>` (and `sf native check` if native) to confirm zero unintended missing requirements.
 
-4. **Dry-Run & Apply Untracked Local Wiring (and Optional Starter Scaffold).** Write confirmed answers to gitignored `tmp/install-answers.json` (include `toolchains` / `remotes` when configured; pass `--scaffold` or `"scaffold": true` only for greenfield setups — it never overwrites existing files), preview, and apply:
+4. **Dry-Run & Apply Untracked Local Wiring (and Optional Starter Scaffold / Project Docs).** Write confirmed answers to gitignored `tmp/install-answers.json` (include `toolchains` / `remotes` when configured; pass `--scaffold` or `"scaffold": true` only for greenfield setups — it never overwrites existing files, and pass `--init-docs` to bootstrap tracked per-repo workflow docs), preview, and apply:
 
    ```sh
-   python3 tools/sf.py install apply --answers tmp/install-answers.json [--scaffold] --dry-run
-   python3 tools/sf.py install apply --answers tmp/install-answers.json [--scaffold]
+   python3 tools/sf.py install apply --answers tmp/install-answers.json [--scaffold] [--init-docs] --dry-run
+   python3 tools/sf.py install apply --answers tmp/install-answers.json [--scaffold] [--init-docs]
    ```
 
-   `apply` creates/updates untracked `config/pack.local.json`, renders missing `design/{runtime,overlay,policy}.json` files, creates `tmp/<name>`, renders `PROJECT.md` from `PROJECT.md.example` (if missing), verifies `.gitignore`, and (with `--scaffold`) creates starter source, smoke test, and structural spec files.
+   `apply` creates/updates untracked `config/pack.local.json`, renders missing `design/{runtime,overlay,policy}.json` files, creates `tmp/<name>`, renders `PROJECT.md` from `PROJECT.md.example` (if missing), verifies `.gitignore`, and (with `--scaffold` or `--init-docs`) creates tracked per-repo `AGENTS.md`, `PROJECT.md`, `CHARTER.md`, `MILESTONES.md`, `WISHLIST.md`, and `TASKBOARD.md` inside the project repo.
 
-5. **Populate `PROJECT.md` & Optional Workspace Pointer.** Fill any remaining environment facts in untracked `PROJECT.md` (host OS/arch, virtualenvs, source/doc/test trees, constraints, remotes) so zero template placeholders remain. If the workspace root has an agent instruction file without a Cold Start pointer yet, offer to add a short pointer referencing `<pack>/README.md` → `constitution.md` → `PROJECT.md` → `config/pack.local.json`.
+5. **Populate Tracked Project Docs (`AGENTS.md`, `PROJECT.md`).** Fill any remaining environment facts in `<PROJECT>/PROJECT.md` (or untracked `<PACK>/PROJECT.md` if read-only) so zero template placeholders remain — keeping `AGENTS.md` and `PROJECT.md` inside each repository rather than in an untracked workspace root. For existing `main`-branch installs upgrading to opt-in managed worktrees and per-repo docs, see [MIGRATIONS.md](MIGRATIONS.md).
 
 6. **Prove Health & Hand Over.** Run and verify all pass cleanly:
 
@@ -54,7 +54,7 @@ Never assume or search for any external project name outside this workspace. Ins
    - Planner-Lead: `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
    - Optional Consultant: `"Hello consultant, read <pack>/protocol/consultant.md to warm up your context and tell me when you are ready."`
 
-Never guess paths, never edit tracked legacy `config/pack.json`, never overwrite existing `design/` or `PROJECT.md` files, and never use git worktrees.
+Never guess paths, never edit tracked legacy `config/pack.json`, never overwrite existing `design/` or `PROJECT.md` files, and never run ad-hoc manual worktrees (use default `shared` or opt-in managed `isolation_mode: "worktree"` via `sf wb`).
 
 ---
 
@@ -74,7 +74,7 @@ python3 tools/sf.py install apply --answers tmp/install-answers.json [--scaffold
 python3 tools/sf.py doctor --project <name>
 ```
 
-Fill in untracked `PROJECT.md` with your host, toolchain, and constraint notes. If `sf doctor` reports a `fail` row, fix the named key in `config/pack.local.json` and re-run — it is safe to repeat.
+Then run `python3 tools/sf.py init-docs --project <name>` to bootstrap tracked per-repo `AGENTS.md`, `PROJECT.md`, `CHARTER.md`, `MILESTONES.md`, `WISHLIST.md`, and `TASKBOARD.md` (or fill in untracked `<PACK>/PROJECT.md` for read-only targets). If `sf doctor` reports a `fail` row, fix the named key in `config/pack.local.json` and re-run — it is safe to repeat.
 
 ---
 

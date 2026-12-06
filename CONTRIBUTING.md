@@ -18,7 +18,7 @@ point, not an obstacle.
 |---|---|---|
 | I1 | **Tier boundary.** Authored knowledge → project repo; workspace wiring → pack, untracked; generated output → pack scratch. | `tests/contract/test_tier_boundary.py` |
 | I2 | **No project, host, or tool leaks** in the general tier (`README.md`, `constitution/`, `protocol/`, `INSTALL.md`, `CONTRIBUTING.md`, `tools/README.md`, `tools/design/README.md`). | `tests/contract/test_instruction_hygiene.py` |
-| I3 | **Host neutrality & stdlib core.** No host API, no daemon, no per-host adapter, no git worktrees; tools use Python stdlib only. Entry point is `protocol/planner-lead.md` (with optional `protocol/consultant.md`). | `tests/contract/test_portability.py` |
+| I3 | **Host neutrality & stdlib core.** No host API, no daemon, no per-host adapter; default worktree-free (with opt-in managed worktrees via `sf wb`); tools use Python stdlib only. Entry point is `protocol/planner-lead.md` (with optional `protocol/consultant.md`). | `tests/contract/test_portability.py` |
 | I4 | **Compatibility.** A migration only adds or copies. A tracked state path is never deleted or renamed; deprecate for one release. | review + `test_update.py` |
 | I5 | **Config hygiene.** `<PACK>` instead of a folder name, no absolute paths, schema-validated (`config/pack.local.json` + `.swarmforge.json`). | `pack.schema.json`, `test_config.py`, `test_schema.py` |
 | I6 | **A contract test per behavior.** Every rule has a test that fails without the behavior. | review |

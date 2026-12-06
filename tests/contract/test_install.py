@@ -95,6 +95,83 @@ def test_apply_writes_config_design_and_project_record(tmp_path):
     assert "config/pack.local.json" in (pack / ".gitignore").read_text()
 
 
+def test_apply_init_docs_flag_bootstraps_tracked_docs_without_config_leak(tmp_path):
+    install = _install()
+    pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
+    root = _tree(tmp_path)
+    answers = {"name": "demo", "root": str(root), "source_roots": ["app"]}
+    answers_file = tmp_path / "answers.json"
+    answers_file.write_text(json.dumps(answers), encoding="utf-8")
+
+    original_pack = install.PACK
+    install.PACK = pack
+    try:
+        assert install.main(["apply", "--answers", str(answers_file), "--init-docs"]) == 0
+    finally:
+        install.PACK = original_pack
+
+    expected = (
+        "AGENTS.md",
+        "PROJECT.md",
+        "CHARTER.md",
+        "MILESTONES.md",
+        "WISHLIST.md",
+        "TASKBOARD.md",
+    )
+    for doc in expected:
+        assert (root / doc).is_file(), f"missing {doc}"
+    config = json.loads((pack / "config" / "pack.local.json").read_text())
+    assert "init_docs" not in config
+    assert "init_docs" not in config["projects"]["demo"]
+
+
+def test_apply_honors_init_docs_true_in_answers_json(tmp_path):
+    install = _install()
+    pack = _pack(tmp_path)
+    _write(
+        pack / "config" / "pack.schema.json",
+        (PACK / "config" / "pack.schema.json").read_text(encoding="utf-8"),
+    )
+    root = _tree(tmp_path)
+    answers = {
+        "name": "demo",
+        "root": str(root),
+        "source_roots": ["app"],
+        "init_docs": True,
+    }
+
+    install.apply_answers(pack, answers)
+
+    docs = sorted(
+        path.name
+        for path in root.glob("*.md")
+        if path.name
+        in {
+            "AGENTS.md",
+            "PROJECT.md",
+            "CHARTER.md",
+            "MILESTONES.md",
+            "WISHLIST.md",
+            "TASKBOARD.md",
+        }
+    )
+    assert docs == [
+        "AGENTS.md",
+        "CHARTER.md",
+        "MILESTONES.md",
+        "PROJECT.md",
+        "TASKBOARD.md",
+        "WISHLIST.md",
+    ]
+    config = json.loads((pack / "config" / "pack.local.json").read_text())
+    assert "init_docs" not in config["projects"]["demo"]
+    assert "init_docs" not in config
+
+
 def test_apply_is_idempotent(tmp_path):
     install = _install()
     pack = _pack(tmp_path)

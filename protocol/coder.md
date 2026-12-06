@@ -12,9 +12,13 @@ python3 tools/sf.py brief coder --board <goal-id> --task <task-id>
 ```
 
 When dispatched standalone without a board, read `../constitution.md` (and its
-articles), `../PROJECT.md`, this file, and `../config/pack.local.json`
-(never edit tracked `config/pack.json`). Use the assigned `$SWARM_WB` workbench
-(`<PACK>/tmp/wb/<wb-id>/`, or `<goal-id>-<task-id>` on a board); there are **no git worktrees**.
+articles), repo-level `PROJECT.md` (or `../PROJECT.md` fallback), this file,
+and `../config/pack.local.json` (never edit tracked `config/pack.json`). Use
+the assigned `$SWARM_WB` workbench (`<PACK>/tmp/wb/<wb-id>/`, or
+`<goal-id>-<task-id>` on a board; `isolation_mode: "shared"` by default, or
+opt-in managed worktree via `sf wb` — never run ad-hoc manual worktree
+commands). Always invoke gates via `sf gate` (resource-gated by the host slot
+pool).
 
 ## Tools
 

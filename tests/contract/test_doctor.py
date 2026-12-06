@@ -63,6 +63,49 @@ def test_a_well_formed_install_has_no_failures(tmp_path):
     assert [text for status, text in rows if status == "fail"] == []
 
 
+def test_repo_level_project_md_satisfies_doctor_without_pack_project_md(tmp_path):
+    pack, config = _fixture(tmp_path)
+    (pack / "PROJECT.md").unlink()
+    _write(tmp_path / "proj" / "PROJECT.md", "# Project\n\n## Environment\n\nx\n")
+
+    rows = _doctor().run(pack, config, "demo")
+
+    project_md = (tmp_path / "proj" / "PROJECT.md").resolve()
+    assert ("ok", f"PROJECT.md: {project_md}") in rows
+    assert [text for status, text in rows if status == "fail"] == []
+
+
+def test_repo_level_agents_md_is_ok_and_missing_warns_with_hint(tmp_path):
+    pack, config = _fixture(tmp_path)
+
+    rows = _doctor().run(pack, config, "demo")
+    assert any(
+        status == "warn" and "AGENTS.md: missing" in text and "init-docs" in text
+        for status, text in rows
+    )
+
+    _write(tmp_path / "proj" / "AGENTS.md", "# Agents\n")
+    rows = _doctor().run(pack, config, "demo")
+    agents = (tmp_path / "proj" / "AGENTS.md").resolve()
+    assert ("ok", f"AGENTS.md: {agents}") in rows
+    assert not any("AGENTS.md: missing" in text for _, text in rows)
+
+
+def test_gate_pool_row_reflects_explicit_concurrency_overrides(tmp_path):
+    pack, config = _fixture(tmp_path)
+    config["concurrency"] = {
+        "max_concurrent_heavy_gates": 3,
+        "max_concurrent_light_gates": 7,
+        "threads_per_gate": 2,
+    }
+
+    rows = _doctor().run(pack, config, "demo")
+
+    pool = [text for status, text in rows if status == "ok" and text.startswith("gate pool:")]
+    assert len(pool) == 1
+    assert "3 heavy / 7 light slot(s), 2 thread(s)/gate" in pool[0]
+
+
 def test_a_missing_spec_is_a_failure(tmp_path):
     pack, config = _fixture(tmp_path)
     (tmp_path / "proj" / "docs" / "specs" / "01-demo.md").unlink()

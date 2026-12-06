@@ -36,8 +36,10 @@ If you are an agent opening this pack for the first time:
    `constitution/articles/`: [engineering.md](constitution/articles/engineering.md),
    [workflow.md](constitution/articles/workflow.md), and
    [communication.md](constitution/articles/communication.md).
-3. Read `PROJECT.md`: the environment record (created from
-   [PROJECT.md.example](PROJECT.md.example), gitignored).
+3. Read repo-level `AGENTS.md` and `PROJECT.md` (tracked in the project repo via
+   `sf init-docs`, or fall back to pack `PROJECT.md` created from
+   [PROJECT.md.example](PROJECT.md.example)). Also read `CHARTER.md`,
+   `MILESTONES.md`, `TASKBOARD.md` if present in the project repo.
 4. Read [protocol/README.md](protocol/README.md) for the 5-role pipeline, order
    rules, and gates.
 5. Read [protocol/planner-lead.md](protocol/planner-lead.md) to coordinate,
@@ -84,6 +86,10 @@ python3 tools/sf.py update upstream               # audit local changes ready to
 python3 tools/sf.py update rollback               # restore prior commit and harness state
 ```
 
+See [MIGRATIONS.md](MIGRATIONS.md) (`@MIGRATIONS.md`) for an autonomous guide to
+upgrading an existing `main`-branch install to opt-in managed worktrees,
+resource-gated gate execution, and tracked per-repo project docs.
+
 ## The Boundary
 
 A pack holds separate layers of state and never mixes them:
@@ -91,9 +97,9 @@ A pack holds separate layers of state and never mixes them:
 | Kind | Home | Versioned | Lost if pack wiped |
 |---|---|---|---|
 | harness: constitution, protocol, tools, guides | the pack | yes | re-clone |
-| workspace wiring: `config/pack.local.json`, `PROJECT.md` | the pack | no (gitignored) | cheap to recreate |
+| workspace wiring: `config/pack.local.json`, optional `PROJECT.md` | the pack | no (gitignored) | cheap to recreate |
 | Swarm Boards: `local/boards/<goal-id>/` | the pack | no (gitignored) | ephemeral hot plans (cleaned on sign-off) |
-| project knowledge: `NN-*.md`, `.feature`, `design/` | the project repo | yes, by project | no |
+| project knowledge: `AGENTS.md`, `PROJECT.md`, `CHARTER.md`, `MILESTONES.md`, `WISHLIST.md`, `TASKBOARD.md`, `NN-*.md`, `.feature`, `design/` | the project repo | yes, by project | no |
 | workbench & scratch: `tmp/wb/<wb-id>/`, `tmp/<project>/` | pack scratch | no (gitignored) | re-run gates |
 
 Authored design data (`design/runtime.json`, `design/overlay.json`,
@@ -153,13 +159,17 @@ protocol/planner-lead.md     merged orchestrator + designer + specifier
 protocol/consultant.md       optional Frontier Consultant planning card
 protocol/native-plugin.md    optional C/C++/GPU plugin & soak playbook
 protocol/research.md         optional research-first playbook (epistemic grounding & primary verification)
-protocol/<role>.md           coder, test-reviewer, refactorer, architect (+ deprecated redirects)
+protocol/<role>.md           coder, test-reviewer, refactorer, architect
+templates/project/           tracked per-repo doc templates (AGENTS, PROJECT, CHARTER, MILESTONES, WISHLIST, TASKBOARD)
+MIGRATIONS.md                autonomous upgrade guide from main-branch installs
 config/pack.example.json     config template (live wiring: config/pack.local.json)
 config/pack.schema.json      config schema
 INSTALL.md                   agent and human install paths
 CONTRIBUTING.md              invariants and release process
 examples/design/             skeletons for a project's design folder
-tools/sf.py                  unified CLI (doctor, gate, spec, arch, uml, board, wb, brief, native, remote, clean, install, update, selftest)
+tools/sf.py                  unified CLI (doctor, gate, spec, arch, uml, board, wb, brief, native, remote, clean, install, init-docs, update, selftest)
+tools/init_docs.py           bootstrap tracked per-repo project docs
+tools/shared/gatepool.py     host-tuned heavy/light gate slot pool and thread/heap caps
 tools/README.md              exact CLI commands and threshold contracts
 tools/design/README.md       spec shape and design surface
 tools/native/                optional C/C++/GPU static audit, parsers, ABI, soak

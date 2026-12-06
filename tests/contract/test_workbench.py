@@ -23,6 +23,48 @@ def _workbench_module():
     return module
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _git_out(root: Path, *args: str) -> str:
+    proc = _git(root, *args)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def _tree_snapshot(root: Path) -> dict[str, bytes]:
+    """Return every non-``.git`` file under *root* as relative path -> bytes."""
+    snapshot: dict[str, bytes] = {}
+    for item in sorted(root.rglob("*")):
+        if not item.is_file() or item.is_symlink():
+            continue
+        rel = item.relative_to(root)
+        if rel.parts and rel.parts[0] == ".git":
+            continue
+        snapshot[rel.as_posix()] = item.read_bytes()
+    return snapshot
+
+
+def _worktree_paths(root: Path) -> set[Path]:
+    """Return the absolute paths listed by ``git worktree list`` for *root*."""
+    paths: set[Path] = set()
+    for line in _git_out(root, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            paths.add(Path(line.removeprefix("worktree ")).resolve())
+    return paths
+
+
+def _branches(root: Path) -> set[str]:
+    output = _git_out(root, "branch", "--format=%(refname:short)")
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
 def _find_ruff() -> str:
     found = shutil.which("ruff")
     if found:
@@ -89,6 +131,7 @@ def test_help_exits_zero(run_tool):
     result = run_tool("tools/workbench.py", "--help")
     assert result.returncode == 0, result.stderr
     assert "create" in result.stdout
+    assert "land" in result.stdout
     assert "clean" in result.stdout
 
 
@@ -381,21 +424,126 @@ def _init_git_repo(proj: Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=proj, check=True)
 
 
-def test_worktree_symlinks_land_conflict_check_and_cleanup(tmp_path, monkeypatch, capsys):
+def _enable_worktree_mode(pack: Path, **entry_overrides) -> None:
+    cfg_path = pack / "config" / "pack.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    entry = cfg["projects"]["demo"]
+    entry["isolation_mode"] = "worktree"
+    entry.update(entry_overrides)
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def _make_worktree_pack(
+    tmp_path: Path, *, concurrency: dict | None = None, **entry_overrides
+) -> tuple[Path, Path]:
+    pack, proj = _make_pack(tmp_path, concurrency=concurrency)
+    _enable_worktree_mode(pack, **entry_overrides)
+    _init_git_repo(proj)
+    return pack, proj
+
+
+def test_link_worktree_deps_skips_escape_and_never_clobbers_real_dir(tmp_path):
+    wb = _workbench_module()
+    base = tmp_path / "proj"
+    repo = tmp_path / "wb" / "repo"
+    repo.mkdir(parents=True)
+    (base / "node_modules" / "pkg").mkdir(parents=True)
+    (base / "node_modules" / "pkg" / "index.js").write_text("base\n", encoding="utf-8")
+    (base / "real").mkdir()
+    (base / "real" / "base.txt").write_text("base\n", encoding="utf-8")
+    (base / "venv").mkdir()
+    (base / "venv" / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
+    (tmp_path / "outside_dep").mkdir()
+    (tmp_path / "outside_dep" / "secret.txt").write_text("secret\n", encoding="utf-8")
+    # Real directories already inside the worktree must never be replaced.
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "worktree.txt").write_text("worktree\n", encoding="utf-8")
+    (repo / "real").mkdir()
+    (repo / "real" / "worktree.txt").write_text("worktree\n", encoding="utf-8")
+
+    wb._link_worktree_deps(
+        base,
+        repo,
+        {
+            "worktree_symlinks": [
+                "../outside_dep",
+                "nested/../../outside_dep",
+                "node_modules",
+                "real",
+                "venv",
+            ]
+        },
+    )
+
+    # No symlink escaped the worktree to the sibling dependency.
+    escaped = tmp_path / "wb" / "outside_dep"
+    assert not escaped.exists()
+    assert not escaped.is_symlink()
+    # Existing real directories are untouched, not converted to symlinks.
+    assert not (repo / "node_modules").is_symlink()
+    assert (repo / "node_modules" / "worktree.txt").read_text(encoding="utf-8") == (
+        "worktree\n"
+    )
+    assert not (repo / "real").is_symlink()
+    assert (repo / "real" / "worktree.txt").read_text(encoding="utf-8") == "worktree\n"
+    # A normal dependency is still linked to the base copy.
+    assert (repo / "venv").is_symlink()
+    assert (repo / "venv").resolve() == (base / "venv").resolve()
+
+
+def test_worktree_create_fails_cleanly_when_root_missing_or_not_git(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_pack(tmp_path)
+    _enable_worktree_mode(pack)
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    # project_root does not exist at all
+    cfg_path = pack / "config" / "pack.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["projects"]["demo"]["project_root"] = str(tmp_path / "missing-proj")
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    assert wb.main(["create", "wt-missing"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("workbench: project_root not found for worktree:")
+    wdir = pack / "tmp" / "wb" / "wt-missing"
+    assert not (wdir / "repo").exists()
+    assert not (wdir / "meta.json").exists()
+    assert not (wdir / "env.sh").exists()
+
+    # project_root exists but is not a git repository
+    cfg["projects"]["demo"]["project_root"] = str(proj)
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    assert wb.main(["create", "wt-nongit"]) == 1
+    err = capsys.readouterr().err
+    assert "workbench: failed to create git worktree at" in err
+    assert "not a git repository" in err
+    wdir = pack / "tmp" / "wb" / "wt-nongit"
+    assert not (wdir / "repo").exists()
+    assert not (wdir / "meta.json").exists()
+    assert not (wdir / "env.sh").exists()
+
+
+def test_worktree_symlinks_untracked_land_and_clean_prunes(
+    tmp_path, monkeypatch, capsys
+):
     pack, proj = _make_pack(tmp_path, concurrency={"max_agents": 4})
     # Add ignored dependency folders that should be symlinked, not copied
-    (proj / ".gitignore").write_text("node_modules/\nweb/node_modules/\n", encoding="utf-8")
+    (proj / ".gitignore").write_text(
+        "node_modules/\nweb/node_modules/\n", encoding="utf-8"
+    )
     (proj / "node_modules" / "pkg").mkdir(parents=True)
-    (proj / "node_modules" / "pkg" / "index.js").write_text("module.exports=1;\n", encoding="utf-8")
+    (proj / "node_modules" / "pkg" / "index.js").write_text(
+        "module.exports=1;\n", encoding="utf-8"
+    )
     (proj / "web" / "node_modules" / "react").mkdir(parents=True)
-    (proj / "web" / "node_modules" / "react" / "index.js").write_text("export default {};\n", encoding="utf-8")
+    (proj / "web" / "node_modules" / "react" / "index.js").write_text(
+        "export default {};\n", encoding="utf-8"
+    )
     (proj / "web" / "package.json").write_text("{}\n", encoding="utf-8")
     _init_git_repo(proj)
-
-    cfg = json.loads((pack / "config" / "pack.json").read_text(encoding="utf-8"))
-    cfg["projects"]["demo"]["isolation_mode"] = "worktree"
-    cfg["projects"]["demo"]["gates_cwd"] = "web"
-    (pack / "config" / "pack.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    _enable_worktree_mode(pack, gates_cwd="web")
 
     wb = _workbench_module()
     monkeypatch.setattr(wb, "PACK", pack)
@@ -406,6 +554,10 @@ def test_worktree_symlinks_land_conflict_check_and_cleanup(tmp_path, monkeypatch
     wt_repo = pack / "tmp" / "wb" / "wt-1" / "repo"
     assert (wt_repo / "node_modules").is_symlink()
     assert (wt_repo / "web" / "node_modules").is_symlink()
+    assert (wt_repo / "node_modules").resolve() == (proj / "node_modules").resolve()
+    assert (wt_repo / "web" / "node_modules").resolve() == (
+        proj / "web" / "node_modules"
+    ).resolve()
 
     # Make tracked edit and untracked file inside worktree
     (wt_repo / "app" / "calc.py").write_text(
@@ -419,28 +571,183 @@ def test_worktree_symlinks_land_conflict_check_and_cleanup(tmp_path, monkeypatch
     dry_res = json.loads(capsys.readouterr().out)
     assert dry_res["dry_run"] is True
     assert dry_res["applied"] is False
-    assert "app/extra.py" in dry_res["untracked_files"]
+    assert dry_res["untracked_files"] == ["app/extra.py"]
+    assert dry_res["tracked_patch_bytes"] > 0
     assert not (proj / "app" / "extra.py").exists()
+    assert (proj / "app" / "calc.py").read_text(encoding="utf-8") == (
+        "def add(left: int, right: int) -> int:\n    return left + right\n"
+    )
 
     # Real land applies tracked diff + untracked file without committing
     assert wb.main(["land", "wt-1", "--json"]) == 0
     landed = json.loads(capsys.readouterr().out)
     assert landed["applied"] is True
-    assert "return left + right + 1" in (proj / "app" / "calc.py").read_text(encoding="utf-8")
+    assert landed["untracked_files"] == ["app/extra.py"]
+    assert (proj / "app" / "calc.py").read_text(encoding="utf-8") == (
+        "def add(left: int, right: int) -> int:\n    return left + right + 1\n"
+    )
     assert (proj / "app" / "extra.py").read_text(encoding="utf-8") == "VAL = 42\n"
-
-    # Re-landing same untracked file fails cleanly with conflict
-    assert wb.main(["land", "wt-1"]) == 1
-    assert "conflict" in capsys.readouterr().err
+    status = _git(proj, "status", "--porcelain")
+    assert status.returncode == 0, status.stderr
+    assert status.stdout == " M app/calc.py\n?? app/extra.py\n"
 
     # Clean removes worktree and prunes git worktree list
     assert wb.main(["clean", "wt-1"]) == 0
     capsys.readouterr()
-    assert not (pack / "tmp" / "wb" / "wt-1").exists()
-    wt_list = subprocess.run(
-        ["git", "-C", str(proj), "worktree", "list"],
-        capture_output=True,
-        text=True,
-        check=True,
+    wdir = pack / "tmp" / "wb" / "wt-1"
+    assert not wdir.exists()
+    assert (wt_repo.resolve()) not in _worktree_paths(proj)
+
+
+def test_land_commits_ahead_diffs_from_base_head_without_base_commit(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_worktree_pack(tmp_path)
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    created = wb.create_workbench(pack, "wt-commits", project="demo")
+    base_head = created["base_head"]
+    assert base_head == _git_out(proj, "rev-parse", "HEAD")
+    wt_repo = Path(created["worktree_path"])
+
+    (wt_repo / "app" / "calc.py").write_text(
+        "def add(left: int, right: int) -> int:\n    return left + right + 7\n",
+        encoding="utf-8",
     )
-    assert "wt-1" not in wt_list.stdout
+    _git(wt_repo, "add", "app/calc.py")
+    commit = _git(wt_repo, "commit", "-q", "-m", "committed change")
+    assert commit.returncode == 0, commit.stderr
+    assert _git_out(wt_repo, "rev-list", "--count", f"{base_head}..HEAD") == "1"
+
+    assert wb.main(["land", "wt-commits", "--json"]) == 0
+    landed = json.loads(capsys.readouterr().out)
+    assert landed["applied"] is True
+    assert landed["tracked_patch_bytes"] > 0
+    assert landed["untracked_files"] == []
+
+    # The committed change is applied to the base working tree, not committed.
+    assert (proj / "app" / "calc.py").read_text(encoding="utf-8") == (
+        "def add(left: int, right: int) -> int:\n    return left + right + 7\n"
+    )
+    assert _git_out(proj, "rev-parse", "HEAD") == base_head
+    assert _git_out(proj, "status", "--porcelain") == "M app/calc.py"
+    # The worktree branch still owns its commit.
+    assert _git_out(proj, "rev-list", "--count", f"{base_head}..swarm/wt-commits") == (
+        "1"
+    )
+
+
+def test_land_rejects_shared_mode_cleanly(tmp_path, monkeypatch, capsys):
+    pack, _ = _make_pack(tmp_path)
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    assert wb.main(["create", "wb-shared", "--project", "demo"]) == 0
+    capsys.readouterr()
+    assert wb.main(["land", "wb-shared"]) == 1
+    err = capsys.readouterr().err
+    assert err == (
+        "workbench: workbench 'wb-shared' uses isolation_mode='shared'; "
+        "land requires 'worktree'\n"
+    )
+
+
+def test_land_zero_change_reports_no_patch_and_leaves_base_untouched(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_worktree_pack(tmp_path)
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    assert wb.main(["create", "wt-zero", "--project", "demo"]) == 0
+    capsys.readouterr()
+    base_head = _git_out(proj, "rev-parse", "HEAD")
+    before = _tree_snapshot(proj)
+
+    assert wb.main(["land", "wt-zero", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "wb_id": "wt-zero",
+        "applied": False,
+        "tracked_patch_bytes": 0,
+        "untracked_files": [],
+        "dry_run": False,
+    }
+    assert _tree_snapshot(proj) == before
+    assert _git_out(proj, "rev-parse", "HEAD") == base_head
+    assert _git_out(proj, "status", "--porcelain") == ""
+
+
+def test_land_tracked_conflict_fails_loudly_and_preserves_base(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_worktree_pack(tmp_path)
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    assert wb.main(["create", "wt-conflict", "--project", "demo"]) == 0
+    capsys.readouterr()
+    wt_repo = pack / "tmp" / "wb" / "wt-conflict" / "repo"
+    (wt_repo / "app" / "calc.py").write_text(
+        "def add(left: int, right: int) -> int:\n    return left + right + 1\n",
+        encoding="utf-8",
+    )
+    # A dirty base with a conflicting edit makes `git apply --check` fail.
+    (proj / "app" / "calc.py").write_text(
+        "def add(left: int, right: int) -> int:\n    return left + right + 2\n",
+        encoding="utf-8",
+    )
+    base_head = _git_out(proj, "rev-parse", "HEAD")
+    before = _tree_snapshot(proj)
+
+    assert wb.main(["land", "wt-conflict"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("workbench: conflict landing wt-conflict onto ")
+    assert "patch failed" in err or "does not apply" in err
+    assert _tree_snapshot(proj) == before
+    assert _git_out(proj, "rev-parse", "HEAD") == base_head
+
+
+def test_cleanup_worktree_deletes_merged_branch_preserves_unmerged(
+    tmp_path, monkeypatch
+):
+    pack, proj = _make_worktree_pack(tmp_path)
+    wb = _workbench_module()
+    monkeypatch.setattr(wb, "PACK", pack)
+
+    base_head = _git_out(proj, "rev-parse", "HEAD")
+    merged = wb.create_workbench(pack, "wt-merged", project="demo")
+    unmerged = wb.create_workbench(pack, "wt-unmerged", project="demo")
+
+    merged_repo = Path(merged["worktree_path"])
+    (merged_repo / "app" / "merged.py").write_text("MERGED = 1\n", encoding="utf-8")
+    _git(merged_repo, "add", "app/merged.py")
+    assert _git(merged_repo, "commit", "-q", "-m", "merged").returncode == 0
+    merge = _git(proj, "merge", "--ff-only", "swarm/wt-merged")
+    assert merge.returncode == 0, merge.stderr
+    assert "swarm/wt-merged" in _branches(proj)
+
+    unmerged_repo = Path(unmerged["worktree_path"])
+    (unmerged_repo / "app" / "pending.py").write_text("PENDING = 1\n", encoding="utf-8")
+    _git(unmerged_repo, "add", "app/pending.py")
+    assert _git(unmerged_repo, "commit", "-q", "-m", "pending").returncode == 0
+    assert _git_out(proj, "rev-list", "--count", f"{base_head}..swarm/wt-unmerged") == (
+        "1"
+    )
+
+    wb._cleanup_worktree(pack / "tmp" / "wb" / "wt-merged")
+    wb._cleanup_worktree(pack / "tmp" / "wb" / "wt-unmerged")
+
+    live = _worktree_paths(proj)
+    assert merged_repo.resolve() not in live
+    assert unmerged_repo.resolve() not in live
+    assert not merged_repo.exists()
+    assert not unmerged_repo.exists()
+    branches = _branches(proj)
+    assert "swarm/wt-merged" not in branches
+    assert "swarm/wt-unmerged" in branches
+    assert _git_out(proj, "branch", "--contains", "swarm/wt-unmerged") != ""
+    assert _git_out(proj, "rev-list", "--count", f"{base_head}..swarm/wt-unmerged") == (
+        "1"
+    )

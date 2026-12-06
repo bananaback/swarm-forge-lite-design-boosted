@@ -13,9 +13,12 @@ python3 tools/sf.py brief architect --board <goal-id> --task <task-id>
 ```
 
 When dispatched standalone without a board, read `../constitution.md` (and its
-articles), `../PROJECT.md`, this file, and `../config/pack.local.json` (never edit tracked `config/pack.json`).
-All work runs on a single checkout with **zero git worktrees**; run gates inside
-`$SWARM_WB` (`<PACK>/tmp/wb/<wb-id>/`, or `<goal-id>-<task-id>` on a board).
+articles), repo-level `PROJECT.md` (or `../PROJECT.md` fallback), this file,
+and `../config/pack.local.json` (never edit tracked `config/pack.json`). Run
+gates via `sf gate` inside `$SWARM_WB` (`<PACK>/tmp/wb/<wb-id>/`, or
+`<goal-id>-<task-id>` on a board; `isolation_mode: "shared"` by default, or
+opt-in managed worktree via `sf wb` — never run ad-hoc manual worktree
+commands).
 
 ## Review Lenses & Uncle Bob Architecture
 

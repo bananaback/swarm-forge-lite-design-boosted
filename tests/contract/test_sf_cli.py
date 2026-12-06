@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -97,32 +98,24 @@ def test_sf_project_flag_forms_and_delegation(tmp_path, monkeypatch):
     assert Path(seen[-1][0][1]).name == "gate.py"
     assert seen[-1][0][2:] == ["lint", "--", "-q"]
 
-    for cmd in (
-        "arch",
-        "uml",
-        "board",
-        "wb",
-        "brief",
-        "native",
-        "remote",
-        "install",
-        "update",
-        "selftest",
-    ):
+    expected_targets = {
+        "arch": "arch.py",
+        "uml": "umlview",
+        "board": "board.py",
+        "wb": "workbench.py",
+        "brief": "brief.py",
+        "native": "native",
+        "remote": "remote.py",
+        "install": "install.py",
+        "init-docs": "init_docs.py",
+        "update": "update.py",
+        "selftest": "selftest.py",
+    }
+    for cmd, target_name in expected_targets.items():
         assert sf.main([cmd, "--help"]) == 0
-        target_name = Path(seen[-1][0][1]).name
-        assert target_name in {
-            "arch.py",
-            "umlview",
-            "board.py",
-            "workbench.py",
-            "brief.py",
-            "native",
-            "remote.py",
-            "install.py",
-            "update.py",
-            "selftest.py",
-        }
+        assert Path(seen[-1][0][1]) == sf.DELEGATED[cmd][0]
+        assert Path(seen[-1][0][1]).name == target_name
+        assert seen[-1][0][2:] == ["--help"]
 
 
 def test_sf_delegate_missing_target_help_and_error(tmp_path, monkeypatch, capsys):
@@ -166,15 +159,31 @@ def test_sf_spec_check_runs_docs_and_aps(tmp_path, monkeypatch, capsys):
     assert sf.main(["spec", "check", "--project", "demo"]) == 0
     out = capsys.readouterr().out
     assert "1 feature file(s) parsed and IR-DRY checked" in out
-    assert (
-        calls[0][-2:]
-        == [
-            "validate",
-        ]
-        or "arch.py" in calls[0][1]
-    )
-    assert "parse" in calls[1]
-    assert "dry" in calls[2]
+    assert calls[0] == [
+        sys.executable,
+        str(pack / "tools" / "design" / "arch.py"),
+        "docs",
+        "validate",
+    ]
+    feature = project / "features" / "sub" / "sample.feature"
+    ir_path = pack / "tmp" / "demo" / "aps" / "sub_sample.ir.json"
+    dry_path = pack / "tmp" / "demo" / "aps" / "sub_sample.dry.json"
+    assert calls[1] == [
+        sys.executable,
+        "-m",
+        "aps",
+        "parse",
+        str(feature),
+        str(ir_path),
+    ]
+    assert calls[2] == [
+        sys.executable,
+        "-m",
+        "aps",
+        "dry",
+        str(ir_path),
+        str(dry_path),
+    ]
 
 
 def test_sf_spec_check_handles_config_and_step_failures(tmp_path, monkeypatch, capsys):
@@ -346,3 +355,98 @@ def test_sf_trailing_project_flag_forwarded_via_env_before_double_dash(
 
     assert sf.main(["uml", "validate", "--project"]) == 2
     assert "--project requires a value" in capsys.readouterr().err
+
+
+def _init_git_repo(project: Path) -> None:
+    for args in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "t@e.com"],
+        ["git", "config", "user.name", "Test"],
+        ["git", "add", "."],
+        ["git", "commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(args, cwd=project, check=True)
+
+
+def _git_out(project: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(project), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def _load_workbench():
+    spec = importlib.util.spec_from_file_location(
+        "workbench", PACK / "tools" / "workbench.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_sf_init_docs_help_delegates_to_init_docs(run_tool):
+    result = run_tool("tools/sf.py", "init-docs", "--help")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout.startswith("usage: init_docs.py")
+    assert "Bootstrap tracked per-repo project docs" in result.stdout
+
+
+def test_sf_clean_all_removes_and_prunes_active_worktree(
+    tmp_path, monkeypatch, capsys
+):
+    sf = _load_sf()
+    pack, project = _make_pack(tmp_path)
+    _write(project / "app" / "calc.py", "VALUE = 1\n")
+    _init_git_repo(project)
+    cfg_path = pack / "config" / "pack.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["projects"]["demo"]["isolation_mode"] = "worktree"
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    monkeypatch.setattr(sf, "PACK", pack)
+
+    wb = _load_workbench()
+    created = wb.create_workbench(pack, "wt-sf", project="demo")
+    assert created["isolation_mode"] == "worktree"
+    wt_repo = Path(created["worktree_path"]).resolve()
+    assert wt_repo.is_dir()
+    branch = created["worktree_branch"]
+    assert branch == "swarm/wt-sf"
+
+    # Commit in the worktree and fast-forward the base branch, making the
+    # swarm branch merged; the worktree is still registered and active.
+    (wt_repo / "app" / "merged.py").write_text("MERGED = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_repo), "add", "app/merged.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(wt_repo), "commit", "-q", "-m", "merged"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(project), "merge", "--ff-only", branch], check=True
+    )
+    assert wt_repo in {
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in _git_out(project, "worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ")
+    }
+    assert branch in _git_out(project, "branch", "--format=%(refname:short)").split("\n")
+    capsys.readouterr()
+
+    assert sf.main(["clean", "--all"]) == 0
+    out = capsys.readouterr().out
+    assert f"removed: {pack / 'tmp' / 'wb'}" in out
+    assert not (pack / "tmp" / "wb").exists()
+    assert not wt_repo.exists()
+    listed = {
+        Path(line.removeprefix("worktree ")).resolve()
+        for line in _git_out(project, "worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ")
+    }
+    assert wt_repo not in listed
+    assert listed == {project.resolve()}
+    branches = _git_out(project, "branch", "--format=%(refname:short)").splitlines()
+    assert branch not in branches

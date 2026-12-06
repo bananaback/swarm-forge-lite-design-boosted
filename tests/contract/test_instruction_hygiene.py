@@ -20,7 +20,11 @@ TIER = [
     PACK / "tools" / "README.md",
     PACK / "tools" / "design" / "README.md",
 ]
-TIER += [p for p in (PACK / "INSTALL.md", PACK / "CONTRIBUTING.md") if p.is_file()]
+TIER += [
+    p
+    for p in (PACK / "INSTALL.md", PACK / "CONTRIBUTING.md", PACK / "MIGRATIONS.md")
+    if p.is_file()
+]
 
 FORBIDDEN = {
     "project name": r"\b(deepstream|control-server|ds91|whalm)\b",

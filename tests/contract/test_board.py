@@ -8,6 +8,8 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 PACK = Path(__file__).resolve().parents[2]
 
 
@@ -319,6 +321,64 @@ def test_atomic_concurrent_claim_allows_only_one_overlapping_owner(
 
     assert outcomes.count(True) == 1
     assert outcomes.count(False) == 1
+    status = board.board_status(pack, "g-race")
+    by_status = {task["id"]: task["status"] for task in status["tasks"]}
+    assert sorted(by_status.values()) == ["in_progress", "queued"]
+    winner = next(t for t in status["tasks"] if t["status"] == "in_progress")
+    loser = next(t for t in status["tasks"] if t["status"] == "queued")
+    assert winner["owner"] == f"agent-{winner['id']}"
+    assert winner["claimed_at"]
+    assert loser["owner"] == ""
+    assert "claimed_at" not in loser
+
+
+def test_cross_board_concurrent_claim_race_admits_exactly_one_owner(
+    tmp_path, monkeypatch
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    for goal in ("g-race-alpha", "g-race-beta"):
+        board.init_board(pack, goal, project="demo")
+        board.add_task(
+            pack,
+            goal,
+            "T01",
+            title=f"Shared scope on {goal}",
+            project="demo",
+            write_scope=["app/shared"],
+        )
+
+    def try_claim(goal: str) -> tuple[bool, str]:
+        try:
+            board.claim_task(pack, goal, "T01", owner=f"agent-{goal}")
+            return True, ""
+        except board.BoardError as error:
+            return False, str(error)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(
+            pool.map(try_claim, ("g-race-alpha", "g-race-beta"))
+        )
+
+    goals = ("g-race-alpha", "g-race-beta")
+    successes = [goal for goal, (ok, _msg) in zip(goals, outcomes) if ok]
+    failures = [msg for ok, msg in outcomes if not ok]
+    assert len(successes) == 1, outcomes
+    assert len(failures) == 1, outcomes
+    assert "other board" in failures[0]
+
+    states = {goal: board.board_status(pack, goal)["tasks"][0] for goal in goals}
+    winner_goal = successes[0]
+    loser_goal = next(g for g in states if g != winner_goal)
+    assert states[winner_goal]["status"] == "in_progress"
+    assert states[winner_goal]["owner"] == f"agent-{winner_goal}"
+    assert states[loser_goal]["status"] == "queued"
+    assert states[loser_goal]["owner"] == ""
+    assert "claimed_at" not in states[loser_goal]
+    assert board.board_status(pack, winner_goal)["board"]["status"] == "in_progress"
+    assert board.board_status(pack, loser_goal)["board"]["status"] == "draft"
 
 
 def test_verify_catches_out_of_scope_failing_receipts_and_rejects(
@@ -1018,3 +1078,332 @@ def test_cross_board_scope_locking_release_and_taskboard_sync(
     sync_out = json.loads(capsys.readouterr().out)
     assert Path(sync_out["synced"]) == tb_path.resolve()
     assert "frontier-2" in tb_path.read_text(encoding="utf-8")
+
+
+def test_release_task_rejects_queued_and_done_and_releases_blocked(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    board.init_board(pack, "g-rel", project="demo")
+    board.add_task(
+        pack,
+        "g-rel",
+        "T01",
+        title="Releasable",
+        project="demo",
+        write_scope=["app/a.py"],
+        notes="pre-existing context",
+    )
+
+    # queued task cannot be released (API raises, CLI reports and exits 1)
+    with pytest.raises(board.BoardError, match="expected 'in_progress' or 'blocked'"):
+        board.release_task(pack, "g-rel", "T01")
+    assert board.main(["release", "g-rel", "T01"]) == 1
+    assert "expected 'in_progress' or 'blocked'" in capsys.readouterr().err
+    on_disk = json.loads(
+        (pack / "local" / "boards" / "g-rel" / "tasks" / "T01.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert on_disk["status"] == "queued"
+    assert on_disk["owner"] == ""
+    assert on_disk["notes"] == "pre-existing context"
+
+    # claimed task carries owner/claimed_at, then blocks and releases with a note
+    claimed = board.claim_task(pack, "g-rel", "T01", owner="coder-1")
+    assert claimed["owner"] == "coder-1"
+    assert claimed["claimed_at"]
+    board.block_task(pack, "g-rel", "T01", reason="waiting on upstream API")
+    blocked_on_disk = json.loads(
+        (pack / "local" / "boards" / "g-rel" / "tasks" / "T01.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert blocked_on_disk["status"] == "blocked"
+    assert blocked_on_disk["notes"] == "waiting on upstream API"
+    assert blocked_on_disk["owner"] == "coder-1"
+
+    assert (
+        board.main(
+            ["release", "g-rel", "T01", "--reason", "upstream fixed", "--json"]
+        )
+        == 0
+    )
+    released = json.loads(capsys.readouterr().out)
+    assert released["status"] == "queued"
+    assert released["owner"] == ""
+    assert "claimed_at" not in released
+    assert released["notes"].splitlines() == [
+        "waiting on upstream API",
+        "released: upstream fixed",
+    ]
+
+    # released task is claimable again by a different owner
+    reclaimed = board.claim_task(pack, "g-rel", "T01", owner="coder-2")
+    assert reclaimed["status"] == "in_progress"
+    assert reclaimed["owner"] == "coder-2"
+
+    # done task cannot be released and stays done
+    board.complete_task(pack, "g-rel", "T01")
+    with pytest.raises(board.BoardError, match="expected 'in_progress' or 'blocked'"):
+        board.release_task(pack, "g-rel", "T01", reason="nope")
+    assert board.main(["release", "g-rel", "T01", "--reason", "nope"]) == 1
+    assert "is 'done'" in capsys.readouterr().err
+    done_on_disk = json.loads(
+        (pack / "local" / "boards" / "g-rel" / "tasks" / "T01.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert done_on_disk["status"] == "done"
+
+
+def test_release_in_progress_without_reason_preserves_existing_notes(
+    tmp_path, monkeypatch
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    board.init_board(pack, "g-rel2", project="demo")
+    board.add_task(
+        pack,
+        "g-rel2",
+        "T01",
+        title="No note release",
+        project="demo",
+        write_scope=["app/a.py"],
+        notes="keep me",
+    )
+    board.claim_task(pack, "g-rel2", "T01", owner="coder-1")
+
+    released = board.release_task(pack, "g-rel2", "T01")
+    assert released["status"] == "queued"
+    assert released["owner"] == ""
+    assert "claimed_at" not in released
+    assert released["notes"] == "keep me"
+
+    board.claim_task(pack, "g-rel2", "T01", owner="coder-2")
+    released_again = board.release_task(pack, "g-rel2", "T01", reason="  ")
+    assert released_again["notes"] == "keep me"
+
+
+def test_sync_taskboard_out_creates_new_file_and_appends_without_markers(
+    tmp_path, monkeypatch, capsys
+):
+    pack, proj = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    board.init_board(pack, "g-sync", project="demo")
+    board.add_task(
+        pack,
+        "g-sync",
+        "T01",
+        title="Synced task",
+        project="demo",
+        write_scope=["app/a.py"],
+    )
+    board.claim_task(pack, "g-sync", "T01", owner="agent-sync")
+
+    # explicit --out creates a brand-new TASKBOARD.md with markers
+    new_out = proj / "docs" / "TASKBOARD.md"
+    assert new_out.exists() is False
+    assert board.main(["sync", "--out", str(new_out), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert Path(payload["synced"]) == new_out.resolve()
+    created = new_out.read_text(encoding="utf-8")
+    assert created.startswith("# Taskboard\n\n")
+    assert created.count("<!-- SWARMFORGE:TASKBOARD:START -->") == 1
+    assert created.count("<!-- SWARMFORGE:TASKBOARD:END -->") == 1
+    assert "agent-sync" in created
+    assert created.index("<!-- SWARMFORGE:TASKBOARD:START -->") < created.index(
+        "<!-- SWARMFORGE:TASKBOARD:END -->"
+    )
+
+    # existing file without markers is appended to, preserving manual content
+    manual = proj / "MANUAL.md"
+    manual.write_text(
+        "# Hand-maintained board\n\nOperator notes stay put.\n", encoding="utf-8"
+    )
+    assert board.main(["sync", "--out", str(manual)]) == 0
+    assert "synced taskboard:" in capsys.readouterr().out
+    appended = manual.read_text(encoding="utf-8")
+    assert appended.startswith(
+        "# Hand-maintained board\n\nOperator notes stay put.\n"
+    )
+    assert "<!-- SWARMFORGE:TASKBOARD:START -->" in appended
+    assert "agent-sync" in appended
+
+    # re-sync replaces only the marker block and adds no second block
+    board.complete_task(pack, "g-sync", "T01")
+    assert board.main(["sync", "--out", str(manual)]) == 0
+    capsys.readouterr()
+    resynced = manual.read_text(encoding="utf-8")
+    assert resynced.startswith(
+        "# Hand-maintained board\n\nOperator notes stay put.\n"
+    )
+    assert resynced.count("<!-- SWARMFORGE:TASKBOARD:START -->") == 1
+    assert resynced.count("<!-- SWARMFORGE:TASKBOARD:END -->") == 1
+    assert "agent-sync" not in resynced
+
+
+def test_sync_taskboard_without_out_or_project_config_fails_loudly(
+    tmp_path, monkeypatch, capsys
+):
+    pack = tmp_path / "bare-pack"
+    pack.mkdir()
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    with pytest.raises(
+        board.BoardError, match="cannot resolve TASKBOARD.md path"
+    ):
+        board.sync_taskboard(pack)
+    with pytest.raises(
+        board.BoardError, match="cannot resolve TASKBOARD.md path"
+    ):
+        board.sync_taskboard(pack, project="ghost")
+    assert board.main(["sync"]) == 1
+    assert "cannot resolve TASKBOARD.md path" in capsys.readouterr().err
+    assert board.main(["sync", "--project", "ghost", "--json"]) == 1
+    assert "cannot resolve TASKBOARD.md path" in capsys.readouterr().err
+    assert not list(pack.rglob("TASKBOARD.md"))
+
+
+def test_board_clean_autosyncs_existing_taskboard(tmp_path, monkeypatch, capsys):
+    pack, proj = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    tb_path = proj / "TASKBOARD.md"
+    tb_path.write_text(
+        "# Taskboard\n\n<!-- SWARMFORGE:TASKBOARD:START -->\nstale\n"
+        "<!-- SWARMFORGE:TASKBOARD:END -->\n\n<!-- keep -->\n",
+        encoding="utf-8",
+    )
+
+    board.init_board(pack, "g-clean-sync", project="demo")
+    board.add_task(
+        pack,
+        "g-clean-sync",
+        "T01",
+        title="Board to clean",
+        project="demo",
+        write_scope=["app/a.py"],
+    )
+    board.claim_task(pack, "g-clean-sync", "T01", owner="agent-clean")
+    assert "g-clean-sync" in tb_path.read_text(encoding="utf-8")
+
+    assert board.main(["complete", "g-clean-sync", "T01"]) == 0
+    assert "g-clean-sync" in tb_path.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    assert board.main(["clean", "g-clean-sync"]) == 0
+    assert "removed board(s): g-clean-sync" in capsys.readouterr().out
+    assert not (pack / "local" / "boards" / "g-clean-sync").exists()
+
+    synced = tb_path.read_text(encoding="utf-8")
+    assert "g-clean-sync" not in synced
+    assert "<!-- keep -->" in synced
+    assert "_No active boards._" in synced
+    assert "_None currently active._" in synced
+
+
+def test_verify_and_update_task_missing_path_and_research_normalization(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _make_pack(tmp_path)
+    board = _board_module()
+    monkeypatch.setattr(board, "PACK", pack)
+
+    # verify resolves a missing board/task path into a loud diagnostic
+    with pytest.raises(board.BoardError, match="missing board.json"):
+        board.verify_task(pack, "no-such-goal", "T01", changed_files=["app/a.py"])
+    assert board.main(["verify", "no-such-goal", "T01", "--changed-file", "app/a.py"]) == 1
+    assert "missing board.json" in capsys.readouterr().err
+
+    assert board.main(["init", "g-edge", "--project", "demo"]) == 0
+    assert (
+        board.main(
+            [
+                "add-task",
+                "g-edge",
+                "T01",
+                "--title",
+                "Edge task",
+                "--project",
+                "demo",
+                "--write-scope",
+                "app/a.py",
+                "--gates",
+                "unit",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    with pytest.raises(board.BoardError, match="missing task T99"):
+        board.verify_task(pack, "g-edge", "T99", changed_files=["app/a.py"])
+    assert board.main(["verify", "g-edge", "T99", "--changed-file", "app/a.py"]) == 1
+    assert "missing task T99" in capsys.readouterr().err
+    assert board.main(["verify", "g-edge", "T01", "--changed-file", "app/a.py"]) == 1
+    assert "missing workbench receipts directory" in capsys.readouterr().err
+
+    # verify with an out-of-scope-only list reports the exact scope diagnostic
+    scoped = board.verify_task(pack, "g-edge", "T01", changed_files=["app/a.py"])
+    assert scoped["ok"] is False
+    assert scoped["changed_files"] == ["app/a.py"]
+    assert scoped["out_of_scope"] == []
+    assert scoped["errors"] == [
+        "missing workbench receipts directory for gate 'unit'"
+    ]
+
+    # research normalization: booleans, "none"/blank, whitespace, and rejection
+    assert board._normalize_research_focus(True) == "required"
+    assert board._normalize_research_focus(False) == ""
+    assert board._normalize_research_focus("  None ") == ""
+    assert board._normalize_research_focus("  ") == ""
+    assert board._normalize_research_focus("  deep dive  ") == "deep dive"
+    with pytest.raises(board.BoardError, match="non-empty string or boolean"):
+        board._normalize_research_focus(42)  # type: ignore[arg-type]
+
+    added_bool = board.add_task(
+        pack,
+        "g-edge",
+        "T02",
+        title="Required research",
+        project="demo",
+        write_scope=["app/b.py"],
+        research=True,
+    )
+    assert added_bool["research"] == "required"
+    added_none = board.add_task(
+        pack,
+        "g-edge",
+        "T03",
+        title="No research",
+        project="demo",
+        write_scope=["app/b.py"],
+        research="none",
+    )
+    assert "research" not in added_none
+
+    # update-task normalizes "false" to removal and rejects non-string/bool input
+    board.update_task(pack, "g-edge", "T02", research="  focus area  ")
+    assert board.board_status(pack, "g-edge")["tasks"][1]["research"] == "focus area"
+    board.update_task(pack, "g-edge", "T02", research=False)
+    assert "research" not in board.board_status(pack, "g-edge")["tasks"][1]
+    with pytest.raises(board.BoardError, match="non-empty string or boolean"):
+        board.update_task(pack, "g-edge", "T02", research=123)  # type: ignore[arg-type]
+
+    # update-task on a missing task path is loud and does not create a file
+    missing_path = pack / "local" / "boards" / "g-edge" / "tasks" / "T99.json"
+    with pytest.raises(board.BoardError, match="missing task T99"):
+        board.update_task(pack, "g-edge", "T99", title="ghost")
+    assert not missing_path.exists()
+    with pytest.raises(board.BoardError, match="missing board.json"):
+        board.update_task(pack, "g-missing", "T01", title="ghost")

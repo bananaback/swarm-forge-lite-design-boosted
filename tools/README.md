@@ -234,7 +234,7 @@ all native gates. Remotes marked `protected: true` block `sf remote exec` unless
 
 ## Not Here
 
-- **No git worktrees**, background daemons, or per-host adapters.
+- **No ad-hoc manual worktrees** (only opt-in managed worktrees via `sf wb`), no background daemons, or per-host adapters.
 - **Mutation testing** (language and Gherkin) and external parser binaries.
 - **Note sections inside structural specs** (`Intent`/`Out Of Scope` belong on
   the Swarm Board and in `.feature` files).
