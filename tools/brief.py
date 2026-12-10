@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Generate compact (~1.5k-2k token) self-contained role briefs.
 
-    python3 tools/brief.py <role> [--board <goal>] [--task <id>] [--project <p>] [--wb <id>]
-    python3 tools/brief.py coder --board g1 --task T01 --wb g1-T01
+    python3 tools/brief.py <role> [--project <p>] [--wb <id>]
+    python3 tools/brief.py coder --wb wb-01
     python3 tools/brief.py --help
 
-Roles: planner-lead, consultant, coder, test-reviewer, refactorer, architect.
+Roles: planner-lead, builder, verifier, coder, test-reviewer,
+refactorer, architect.
 """
 
 from __future__ import annotations
@@ -22,14 +23,14 @@ if str(PACK / "tools" / "shared") not in sys.path:
 if str(PACK / "tools") not in sys.path:
     sys.path.insert(0, str(PACK / "tools"))
 
-import board as board_tool
 import gate as gate_tool
 import native as native_tool
 import packconfig
 
 ROLES = (
     "planner-lead",
-    "consultant",
+    "builder",
+    "verifier",
     "coder",
     "test-reviewer",
     "refactorer",
@@ -39,31 +40,42 @@ ROLES = (
 ROLE_RULES: dict[str, dict[str, list[str]]] = {
     "planner-lead": {
         "boundaries": [
-            "Own PLAN.md, specs, design, and board tasks; edit zero project source or tests.",
-            "Keep parallel tasks strictly disjoint on write_scope; never use git worktrees.",
+            "Own the specs, the design policy, and the plan; edit zero project source or tests.",
+            "Keep parallel tasks strictly disjoint on write_scope; one worktree per task.",
             "Never run git commit or git push.",
         ],
         "done_when": [
-            "`board validate` exits 0 with acyclic tasks and bounded scopes.",
-            "`sf.py spec check` exits 0 and PLAN.md covers scope, risks, verification.",
+            "`spec check` exits 0 and the plan covers scope, risks, and verification.",
+            "`sf.py spec check` exits 0 and the dispatch names scope, risks, and verification.",
         ],
     },
-    "consultant": {
+    "builder": {
         "boundaries": [
-            "Advisory review only: edit zero project source, tests, or board files.",
-            "Cite concrete file paths, line numbers, and `arch`/`metrics` outputs.",
-            "No git commits, pushes, or worktrees.",
+            "Own the whole inner loop: red test first, minimal green, then sculpt.",
+            "Edit ONLY write_scope + test_scope; one statement per line; no comments.",
+            "Sculpt in place (worst CRAP <= 10.0, DRY < 0.82); never commit or push.",
         ],
         "done_when": [
-            "Risks, seam boundaries, and missing edge cases are returned concisely.",
-            "Task decomposition keeps write_scope disjoint across parallel agents.",
+            "`gate fast` exits 0 under 3s on the narrowed unit subset.",
+            "Worst changed CRAP <= 10.0, changed DRY < 0.82, properties you claim exist.",
+        ],
+    },
+    "verifier": {
+        "boundaries": [
+            "Read-only fresh-context audit: never edit source, tests, or feature files.",
+            "Map every changed test to a scenario; name the wrong code each one rejects.",
+            "No behavior changes, no refactors, no commits -- findings and one receipt.",
+        ],
+        "done_when": [
+            "`gate full` and `arch check` exit 0 (add `native arch` for C/C++).",
+            "Record the verdict with the reviewer receipt: accept or reject.",
         ],
     },
     "coder": {
         "boundaries": [
             "Tests first (red -> green); edit ONLY files in write_scope + test_scope.",
             "Do not run CRAP/DRY quality refactors or redesign architecture.",
-            "One statement per line; no comments/docstrings except pragmas; no worktrees/commits.",
+            "One statement per line; no comments/docstrings except pragmas; no commits.",
         ],
         "done_when": [
             "All listed scenarios pass in test_scope.",
@@ -84,7 +96,7 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
     "refactorer": {
         "boundaries": [
             "Improve structure WITHOUT changing behavior; edit only write_scope + test_scope.",
-            "Do not edit feature files, add behavior, or run git commit/push/worktrees.",
+            "Do not edit feature files, add behavior, or run git commit/push.",
             "Reduce worst CRAP <= threshold and remove unbaselined DRY clones.",
         ],
         "done_when": [
@@ -94,11 +106,11 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
     "architect": {
         "boundaries": [
             "Final structural gate; edit only write_scope files touched by this task.",
-            "Do not add behavior, edit feature files, or run git commit/push/worktrees.",
+            "Do not add behavior, edit feature files, or run git commit/push.",
             "Enforce Dependency Rule (inward), acyclic packages, and clean module seams.",
         ],
         "done_when": [
-            "`uml validate`, `arch classes validate`, and `board verify` exit 0.",
+            "`arch check` and `arch classes validate` exit 0.",
             "All required gates exit 0 inside SWARM_WB.",
         ],
     },
@@ -106,37 +118,15 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
 
 
 class BriefError(RuntimeError):
-    """Raised when a brief cannot be resolved from pack or board config."""
+    """Raised when a brief cannot be resolved from the pack config."""
 
 
 def _resolve_context(
     pack: Path,
     *,
-    board_id: str = "",
-    task_id: str = "",
     project: str = "",
     wb_id: str = "",
 ) -> dict:
-    if task_id and not board_id:
-        raise BriefError("--task requires --board <goal-id>")
-
-    board_data: dict = {}
-    task_data: dict = {}
-    research_brief = ""
-    if board_id:
-        try:
-            bdir = board_tool.board_dir(pack, board_id)
-            board_data = board_tool._read_json(bdir / "board.json", "board.json")
-            research_file = (bdir / "RESEARCH.md").resolve()
-            if research_file.is_file():
-                research_brief = str(research_file)
-            if task_id:
-                clean_task = board_tool._validate_id(task_id, "task_id")
-                task_data = board_tool._read_json(
-                    bdir / "tasks" / f"{clean_task}.json", f"task {clean_task}"
-                )
-        except board_tool.BoardError as error:
-            raise BriefError(str(error)) from error
 
     try:
         config = packconfig.load(pack)
@@ -146,8 +136,6 @@ def _resolve_context(
     projects = config.get("projects") or {}
     chosen_project = (
         project.strip()
-        or str(task_data.get("project") or "").strip()
-        or str(board_data.get("project") or "").strip()
     )
     if chosen_project:
         if chosen_project not in projects:
@@ -174,13 +162,7 @@ def _resolve_context(
     features_rel = entry.get("features") or "tests/features"
     features_dir = (project_root / str(features_rel)).resolve()
 
-    resolved_wb = (
-        wb_id.strip()
-        or str(task_data.get("wb") or "").strip()
-        or os.environ.get("SWARM_WB", "").strip()
-    )
-    if not resolved_wb and board_id and task_id:
-        resolved_wb = f"{board_id}-{task_id}"
+    resolved_wb = wb_id.strip() or os.environ.get("SWARM_WB", "").strip()
     if resolved_wb:
         artifacts_dir = (pack / "tmp" / "wb" / resolved_wb / "artifacts").resolve()
         wb_exists = (pack / "tmp" / "wb" / resolved_wb / "meta.json").is_file()
@@ -189,34 +171,28 @@ def _resolve_context(
         resolved_wb = "<wb-id>"
         wb_exists = False
 
+    # `resolve` returns single-command leaves; the composites (`fast`, `full`)
+    # are expansions over those leaves and are equally runnable, so briefs must
+    # advertise them too or every role invents its own step list.
     available_gates = sorted(
-        gate_tool.resolve(project_root, entry, config=config, artifacts=artifacts_dir)
+        gate_tool.gate_names(
+            gate_tool.resolve(
+                project_root, entry, config=config, artifacts=artifacts_dir
+            )
+        )
     )
-    scoped_files = list(task_data.get("write_scope") or []) + list(
-        task_data.get("test_scope") or []
+    native_mode = native_tool.has_native_paths(
+        list(entry.get("source_roots") or [])
     )
-    native_mode = native_tool.has_native_paths(scoped_files)
     remote_name = str(entry.get("remote") or "").strip()
-    raw_research = task_data.get("research")
-    if raw_research is True:
-        research = "required"
-    elif isinstance(raw_research, str):
-        research = raw_research.strip()
-    else:
-        research = ""
 
     return {
         "project": project_name,
-        "board_id": board_id,
-        "task_id": task_id,
         "wb": resolved_wb,
         "wb_exists": wb_exists,
         "available_gates": available_gates,
         "native_mode": native_mode,
         "remote": remote_name,
-        "research": research,
-        "research_brief": research_brief,
-        "task": task_data,
         "paths": {
             "project_root": str(project_root),
             "source_roots": source_roots,
@@ -240,28 +216,37 @@ def _native_scope_args(ctx: dict) -> str:
 
 def _role_commands(role: str, ctx: dict) -> list[str]:
     wb = ctx["wb"]
-    board_id = ctx["board_id"] or "<goal-id>"
-    task_id = ctx["task_id"] or "<task-id>"
     project = ctx["project"]
     available = set(ctx.get("available_gates") or [])
     native_mode = bool(ctx.get("native_mode"))
     remote_name = str(ctx.get("remote") or "")
-    task_gates = [g for g in (ctx["task"].get("gates") or []) if g]
+    task_gates: list[str] = []
     gate_prefix = f"SWARM_WB={wb} PACK_PROJECT={project} python3 tools/sf.py gate"
 
     if role == "planner-lead":
         return [
             f"PACK_PROJECT={project} python3 tools/sf.py doctor",
             f"PACK_PROJECT={project} python3 tools/sf.py spec check",
-            f"python3 tools/sf.py board validate {board_id}",
-            f"python3 tools/sf.py board next {board_id}",
         ]
-    if role == "consultant":
-        return [
+    if role == "builder":
+        cmds = [
+            f"{gate_prefix} fast",
+            f"PACK_PROJECT={project} python3 tools/sf.py arch check",
+        ]
+        if native_mode:
+            cmds.append(f"python3 tools/sf.py native arch {_native_scope_args(ctx)}")
+        return cmds
+    if role == "verifier":
+        cmds = [
+            f"{gate_prefix} full",
+            f"PACK_PROJECT={project} python3 tools/sf.py arch check",
             f"PACK_PROJECT={project} python3 tools/sf.py arch classes validate",
-            f"PACK_PROJECT={project} python3 tools/sf.py arch runtime validate",
-            f"{gate_prefix} dry --dry-run",
         ]
+        if native_mode:
+            cmds.append(
+                f"python3 tools/sf.py native arch {_native_scope_args(ctx)} --strict"
+            )
+        return cmds
     if role == "coder":
         gates = " ".join(task_gates) if task_gates else "lint format_check unit"
         cmds = [
@@ -277,10 +262,7 @@ def _role_commands(role: str, ctx: dict) -> list[str]:
         test_gates = [
             g for g in ("unit", "property", "acceptance") if g in available
         ] or ["unit"]
-        return [
-            f"{gate_prefix} {' '.join(test_gates)}",
-            f"python3 tools/sf.py board receipt {board_id} {task_id} test-reviewer --verdict accept",
-        ]
+        return [f"{gate_prefix} {' '.join(test_gates)}"]
     if role == "refactorer":
         return [
             f"{gate_prefix} coverage lcov crap dry",
@@ -293,7 +275,7 @@ def _role_commands(role: str, ctx: dict) -> list[str]:
     ] or ["lint", "format_check", "dry", "unit"]
     gates = " ".join(task_gates) if task_gates else " ".join(default_arch_gates)
     cmds = [
-        f"PACK_PROJECT={project} python3 tools/sf.py uml validate",
+        f"PACK_PROJECT={project} python3 tools/sf.py arch check",
         f"PACK_PROJECT={project} python3 tools/sf.py arch classes validate",
         f"{gate_prefix} {gates}",
     ]
@@ -301,7 +283,6 @@ def _role_commands(role: str, ctx: dict) -> list[str]:
         cmds.append(
             f"python3 tools/sf.py native audit {_native_scope_args(ctx)} --strict"
         )
-    cmds.append(f"python3 tools/sf.py board verify {board_id} {task_id}")
     return cmds
 
 
@@ -309,8 +290,6 @@ def build_brief(
     pack: Path,
     role: str,
     *,
-    board_id: str = "",
-    task_id: str = "",
     project: str = "",
     wb_id: str = "",
 ) -> dict:
@@ -319,29 +298,14 @@ def build_brief(
         raise BriefError(f"unknown role {role!r}; expected one of {', '.join(ROLES)}")
     ctx = _resolve_context(
         pack,
-        board_id=board_id,
-        task_id=task_id,
         project=project,
         wb_id=wb_id,
     )
     rules = ROLE_RULES[role]
     paths = ctx["paths"]
-    task = ctx["task"]
     commands = _role_commands(role, ctx)
 
-    contract = {
-        "title": str(task.get("title") or "(no task selected)"),
-        "write_scope": list(task.get("write_scope") or []),
-        "test_scope": list(task.get("test_scope") or []),
-        "scenarios": list(task.get("scenarios") or []),
-        "toolchain": str(task.get("toolchain") or "python"),
-    }
-
     header_bits = [f"project={ctx['project']}", f"wb={ctx['wb']}"]
-    if ctx["board_id"]:
-        header_bits.append(f"board={ctx['board_id']}")
-    if ctx["task_id"]:
-        header_bits.append(f"task={ctx['task_id']}")
 
     wb_status = (
         "ready"
@@ -366,28 +330,13 @@ def build_brief(
         f"- specs_dir: `{paths['specs_dir']}`",
         f"- features_dir: `{paths['features_dir']}`",
         f"- artifacts_dir: `{paths['artifacts_dir']}`",
-        *(
-            [f"- research_brief: `{ctx['research_brief']}` (read before coding)"]
-            if ctx["research_brief"]
-            else []
-        ),
         f"- wb_status: {wb_status}",
         "",
-        "## Task Contract",
-        f"- title: {contract['title']}",
-        f"- write_scope: {', '.join(contract['write_scope']) or '-'}",
-        f"- test_scope: {', '.join(contract['test_scope']) or '-'}",
-        f"- scenarios: {', '.join(contract['scenarios']) or '-'}",
-        f"- toolchain: {contract['toolchain']}",
+        "## Gates",
         f"- available_gates: {', '.join(ctx['available_gates']) or '-'}",
         *(
             ["- native_mode: enabled (follow protocol/native-plugin.md)"]
             if ctx["native_mode"]
-            else []
-        ),
-        *(
-            [f"- research: {ctx['research']} (follow protocol/research.md)"]
-            if ctx["research"]
             else []
         ),
         "",
@@ -400,17 +349,12 @@ def build_brief(
     return {
         "role": role,
         "project": ctx["project"],
-        "board": ctx["board_id"],
-        "task": ctx["task_id"],
         "wb": ctx["wb"],
         "wb_exists": ctx["wb_exists"],
         "available_gates": ctx["available_gates"],
         "native_mode": ctx["native_mode"],
         "remote": ctx["remote"],
-        "research": ctx["research"],
-        "research_brief": ctx["research_brief"],
         "paths": paths,
-        "contract": contract,
         "commands": commands,
         "char_count": len(prompt),
         "word_count": len(prompt.split()),
@@ -424,8 +368,6 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Generate compact (~1.5k-2k token) role packets.",
     )
     parser.add_argument("role", choices=ROLES, help="target SwarmForge role")
-    parser.add_argument("--board", default="", help="board goal-id")
-    parser.add_argument("--task", default="", help="task-id inside the board")
     parser.add_argument("--project", default="", help="project name override")
     parser.add_argument("--wb", default="", help="workbench id override")
     parser.add_argument("--json", action="store_true", help="output JSON")
@@ -439,8 +381,6 @@ def main(argv: list[str] | None = None) -> int:
         result = build_brief(
             PACK,
             args.role,
-            board_id=args.board,
-            task_id=args.task,
             project=args.project,
             wb_id=args.wb,
         )

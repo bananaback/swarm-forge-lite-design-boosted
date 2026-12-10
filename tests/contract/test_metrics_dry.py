@@ -11,7 +11,7 @@ PACK = Path(__file__).resolve().parents[2]
 if str(PACK) not in sys.path:
     sys.path.insert(0, str(PACK))
 
-edn_loads = importlib.import_module("tools.umlview.edn").loads
+edn_loads = importlib.import_module("tools.metrics.baseline").loads_edn
 dry = importlib.import_module("tools.metrics.dry")
 
 

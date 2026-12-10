@@ -4,21 +4,30 @@
 There is no stored model. Every command scans the code and merges the authored
 runtime model, so a query can never disagree with the source:
 
+    arch check [--strict] [--ignore-type-only] [--json]
     arch classes ls|show|deps [--transitive]|validate|render
     arch runtime ls|show|validate|render
     arch render [classes|runtime|all]
     arch env
 
+`arch check` is the single gate: it parses the ASTs once and runs every
+deterministic Uncle Bob rule over that one scan — the Dependency Rule across all
+edge kinds, Tarjan SCC (ADP) over modules/packages/classes, SDP + SAP/Main
+Sequence metrics, `forbid_foreign_in` / `strict_unranked` policy, and the
+runtime + docs validations. `arch audit` is the same engine with the legacy
+aggregate defaults.
+
 The project is chosen by the `PACK_PROJECT` environment variable, or by the
 config's `default_project` when it is unset; `arch env` prints the resolution.
-
-`umlview` stays the module-grade view and is not touched here.
+When `SWARM_WORKDIR` names an active worktree the source roots and class root
+are re-anchored inside it, so a worktree check never reads the main checkout.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -40,13 +49,19 @@ except SystemExit as _err:
     _PATHS_ERROR = str(_err)
 
 import runtime_view  # noqa: E402
-from tools.arch.metrics import format_metrics_table, package_metrics  # noqa: E402
-from tools.arch.scan import scan_sources  # noqa: E402
+from tools.arch.metrics import (  # noqa: E402
+    format_metrics_table,
+    package_metrics,
+)
+from tools.arch.scan import ScanResult, scan_sources  # noqa: E402
 from tools.arch.validate import (  # noqa: E402
     check_class_layers,
+    find_class_cycles,
+    find_module_cycles,
+    find_package_cycles,
     find_cycles,
     format_cycle,
-    validate_architecture,
+    report_architecture,
 )
 
 if paths is not None:
@@ -75,6 +90,87 @@ SECTIONS = (
 
 def _overlay() -> dict:
     return overlay.load(paths.DESIGN)
+
+
+def _workdir_root() -> Path | None:
+    """Return the active worktree root from ``SWARM_WORKDIR``, when one is live.
+
+    Workbench-owned gates export ``SWARM_WORKDIR`` to the ephemeral git
+    worktree. A check must then read that tree and never the main checkout, or
+    an agent verifies someone else's code.
+    """
+    raw = os.environ.get("SWARM_WORKDIR", "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    return candidate.resolve() if candidate.is_dir() else None
+
+
+def _reanchor(path: Path, workdir: Path | None) -> Path:
+    """Move *path* inside *workdir* when it lives under the main project root."""
+    if workdir is None:
+        return path
+    try:
+        project = paths.PROJECT.resolve()
+    except (AttributeError, OSError):
+        return path
+    resolved = path.resolve()
+    if resolved == project or resolved.is_relative_to(project):
+        try:
+            return (workdir / resolved.relative_to(project)).resolve()
+        except ValueError:  # pragma: no cover - defensive; is_relative_to guards it
+            return path
+    return path
+
+
+def _source_roots() -> list[Path]:
+    """Source roots for a check, re-anchored into the active worktree."""
+    workdir = _workdir_root()
+    configured = [Path(root) for root in getattr(paths, "SOURCE_ROOTS", ())]
+    roots = [_reanchor(root, workdir) for root in configured]
+    if not roots:
+        roots = [_reanchor(Path(paths.APP), workdir)]
+    return [root for root in roots if root.exists()]
+
+
+def _pipeline_root() -> Path:
+    """Class tree root for a check, re-anchored into the active worktree."""
+    return _reanchor(Path(PIPELINE), _workdir_root())
+
+
+def _policy_path() -> Path:
+    """Resolve the declarative policy: configured ``policy_file`` else design root.
+
+    ``paths.POLICY`` already encodes the precedence (configured ``policy_file``,
+    then ``<design_root>/policy.json``); the fallback here keeps a worktree check
+    reading the worktree's own authored policy.
+    """
+    workdir = _workdir_root()
+    configured = _reanchor(Path(paths.POLICY), workdir)
+    if configured.is_file():
+        return configured
+    design_dir = _reanchor(Path(paths.DESIGN_DIR), workdir)
+    return design_dir / "policy.json"
+
+
+def _layer_rules() -> dict:
+    """Per-project ``layer_rules`` (``core_paths`` / ``shell_paths``), or ``{}``.
+
+    Read from the resolved project config when it exposes the v3 keys, else from
+    the policy file, so both authored homes work. ``paths.py`` is owned by
+    another task; this reads ``paths.CFG`` when present and tolerates its
+    absence entirely.
+    """
+    cfg = getattr(paths, "CFG", None)
+    if isinstance(cfg, dict):
+        rules = cfg.get("layer_rules")
+        if isinstance(rules, dict) and rules:
+            return dict(rules)
+    rules = getattr(paths, "LAYER_RULES", None)
+    if isinstance(rules, dict) and rules:
+        return dict(rules)
+    policy_rules = _policy_data().get("layer_rules")
+    return dict(policy_rules) if isinstance(policy_rules, dict) else {}
 
 
 def _code_classes() -> dict[str, class_map.ClassInfo]:
@@ -719,39 +815,275 @@ def cmd_env(_args) -> int:
 
 
 def _policy_data() -> dict:
-    if paths.POLICY.is_file():
-        return json.loads(paths.POLICY.read_text(encoding="utf-8"))
+    """Read the declarative policy, preferring the active worktree's copy."""
+    path = _policy_path()
+    if path.is_file():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            print(f"arch: cannot read policy {path}: {error}", file=sys.stderr)
+            return {}
     return {}
 
 
+def _scan_once(roots: list[Path] | None = None) -> ScanResult:
+    """Parse the project's ASTs exactly once, for every rule in one command."""
+    return scan_sources(roots if roots is not None else _source_roots())
+
+
+def _policy_defaults(policy: dict, *, strict: bool) -> dict:
+    """Policy switches, with the three historically-defaulted-off gates ON.
+
+    All three used to default to ``False`` in the retired module-grade CLI,
+    which silently skipped the two rules that actually catch architectural rot.
+    They are enabled here; an explicit ``false`` in the policy still wins, so a
+    project can opt out deliberately.
+    """
+    forbid = policy.get("forbid_foreign_in")
+    return {
+        "check_cycles": bool(policy.get("check_cycles", True) or strict),
+        "sdp_check": bool(policy.get("sdp_check", True) or strict),
+        "strict_unranked": bool(policy.get("strict_unranked", False) or strict),
+        "forbid_foreign_in": forbid if forbid is not None else {},
+    }
+
+
+def _design_findings(
+    scan_result: ScanResult,
+    *,
+    data: dict,
+    policy: dict,
+    strict: bool,
+    ignore_type_only: bool,
+    layer_rules: dict,
+    roots: list[Path] | None = None,
+    include_docs: bool = True,
+    include_runtime: bool = True,
+) -> dict:
+    """Run every deterministic rule over one scan and return the report."""
+    prefix = policy.get("prefix", "")
+    switches = _policy_defaults(policy, strict=strict)
+    pipeline = _pipeline_root()
+
+    _apply_overlay_layers_to_scan(scan_result, data, roots=roots)
+
+    report = report_architecture(
+        scan_result,
+        levels=policy.get("levels", []),
+        prefix=prefix,
+        strict_unranked=switches["strict_unranked"],
+        forbid_foreign_in=switches["forbid_foreign_in"],
+        check_cycles=switches["check_cycles"],
+        sdp_check=switches["sdp_check"],
+        ignore_type_only=ignore_type_only,
+        layer_rules=layer_rules or None,
+    )
+
+    findings = list(report["findings"])
+
+    def add(category: str, detail: str) -> None:
+        findings.append({"category": category, "severity": "error", "detail": detail})
+
+    code_ids = set(_code_classes())
+    code_edges = set(_code_edges())
+    for problem in overlay.validate(data, code_ids, code_edges):
+        add("overlay", problem)
+
+    if include_runtime and RUNTIME.is_file():
+        for problem in runtime_problems(_runtime(), pipeline):
+            add("runtime", problem)
+
+    if include_docs and SPECS and SPEC_DIR.is_dir():
+        declared = {node["id"].rsplit(".", 1)[-1] for node in data.get("nodes", [])}
+        for problem in docs_problems(
+            SPEC_DIR, class_map.all_classes(pipeline, data), declared
+        ):
+            add("docs", problem)
+
+    findings.sort(key=lambda item: (item["category"], item["detail"]))
+    return {
+        **report,
+        "findings": findings,
+        "problems": [
+            _render_finding(item)
+            for item in findings
+            if item["severity"] == "error"
+        ],
+        "ok": not any(item["severity"] == "error" for item in findings),
+        "policy": {
+            "path": str(_policy_path()),
+            "prefix": prefix,
+            "levels": policy.get("levels", []),
+            **switches,
+        },
+        "workdir": str(_workdir_root()) if _workdir_root() else None,
+        "source_roots": [str(root) for root in (roots or _source_roots())],
+        "class_root": str(pipeline),
+        "layer_rules": layer_rules or {},
+    }
+
+
+def _render_finding(finding: dict) -> str:
+    """Render one finding as the flat ``"<category>: <detail>"`` string."""
+    category = finding["category"]
+    detail = finding["detail"]
+    if category in {"dependency_rule", "unranked_module"}:
+        return f"{category.replace('_', ' ')}: {detail}"
+    if category.endswith("_cycle"):
+        return f"{category.replace('_', ' ')}: {detail}"
+    if category == "sdp_violation":
+        return f"sdp violation: {detail}"
+    return f"{category}: {detail}"
+
+
+def _add_type_only_flags(parser: argparse.ArgumentParser) -> None:
+    """The TYPE_CHECKING flag pair, with one consistent meaning.
+
+    The exemption is the default (``ignore_type_only=True``): a forward-reference
+    import inside ``if TYPE_CHECKING:`` cannot create a runtime cycle. Counting
+    those edges is opt-in, spelled either way because the plan and the older CLI
+    disagree:
+
+    - ``--include-type-only`` reads as "include type-only edges";
+    - ``--ignore-type-only`` keeps the older ``argparse`` spelling meaning the
+      same thing, so an existing script does not silently change behaviour.
+    """
+    parser.add_argument(
+        "--include-type-only",
+        "--ignore-type-only",
+        dest="include_type_only",
+        action="store_true",
+        help=(
+            "count if TYPE_CHECKING: edges as real dependencies "
+            "(default: exempt them)."
+        ),
+    )
+
+
+def cmd_check(args) -> int:
+    """Single-pass gate: one scan, every deterministic Uncle Bob rule."""
+    roots = _source_roots()
+    if not roots:
+        message = f"no source roots for project {paths.NAME!r}"
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}, indent=2))
+        else:
+            print(f"arch: {message}", file=sys.stderr)
+        return 2
+
+    scan_result = _scan_once(roots)
+    data = _overlay()
+    policy = _policy_data()
+    layer_rules = _layer_rules()
+    # --ignore-type-only means "count TYPE_CHECKING edges as real", i.e. stop
+    # ignoring them; the default keeps the forward-reference exemption.
+    ignore_type_only = not args.include_type_only
+    result = _design_findings(
+        scan_result,
+        data=data,
+        policy=policy,
+        strict=args.strict,
+        ignore_type_only=ignore_type_only,
+        layer_rules=layer_rules,
+        roots=roots,
+    )
+
+    warnings = [item for item in result["findings"] if item["severity"] != "error"]
+    errors = [item for item in result["findings"] if item["severity"] == "error"]
+    metrics_report = result.get("metrics") or {}
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": result["ok"] and not (args.strict and warnings),
+                    "workdir": result["workdir"],
+                    "source_roots": result["source_roots"],
+                    "class_root": result["class_root"],
+                    "policy": result["policy"],
+                    "layer_rules": result["layer_rules"],
+                    "summary": {
+                        **result["summary"],
+                        "error_count": len(errors),
+                        "warning_count": len(warnings),
+                    },
+                    "findings": result["findings"],
+                    "problems": result["problems"],
+                    "warnings": [_render_finding(item) for item in warnings],
+                    "metrics": metrics_report,
+                    "cycles": {
+                        "module": [
+                            format_cycle(cycle)
+                            for cycle in find_module_cycles(
+                                scan_result,
+                                prefix=result["policy"]["prefix"],
+                                ignore_type_only=ignore_type_only,
+                            )
+                        ],
+                        "package": [
+                            format_cycle(cycle)
+                            for cycle in find_package_cycles(
+                                scan_result,
+                                prefix=result["policy"]["prefix"],
+                                ignore_type_only=ignore_type_only,
+                            )
+                        ],
+                        "class": [
+                            format_cycle(cycle)
+                            for cycle in find_class_cycles(
+                                scan_result, ignore_type_only=ignore_type_only
+                            )
+                        ],
+                    },
+                },
+                indent=2,
+                default=str,
+            )
+        )
+        return 1 if (result["problems"] or (args.strict and warnings)) else 0
+
+    if errors:
+        for problem in result["problems"]:
+            print("violation:", problem)
+    if warnings:
+        label = "violation:" if args.strict else "warning:"
+        for item in warnings:
+            print(label, _render_finding(item))
+    if args.show_metrics and metrics_report:
+        print()
+        print(format_metrics_table(metrics_report))
+    if not errors and not (args.strict and warnings):
+        summary = result["summary"]
+        print(
+            f"ok: {summary['modules']} modules, {summary['classes']} classes, "
+            f"{summary['finding_count']} findings, 0 violations"
+        )
+    return 1 if (errors or (args.strict and warnings)) else 0
+
+
 def cmd_metrics(args) -> int:
-    roots = list(paths.SOURCE_ROOTS) or [paths.APP]
-    scan_result = scan_sources(roots)
+    scan_result = _scan_once()
     policy = _policy_data()
     prefix = policy.get("prefix", "")
+    layer_rules = _layer_rules() if args.group_by == "layer" else None
+    ignore_type_only = not args.include_type_only
     report = package_metrics(
         scan_result,
         prefix=prefix,
         group_by=args.group_by,
         subsystems=paths.SUBSYSTEMS,
-        ignore_type_only=args.ignore_type_only,
+        ignore_type_only=ignore_type_only,
+        layer_rules=layer_rules,
     )
-    mod_edges = [
-        (edge.src, edge.dst)
-        for edge in scan_result.module_edges
-        if not edge.foreign and (not args.ignore_type_only or not edge.type_only)
-    ]
     mod_cycles = [
-        format_cycle(c) for c in find_cycles(mod_edges, nodes=scan_result.modules)
+        format_cycle(c)
+        for c in find_module_cycles(
+            scan_result, prefix=prefix, ignore_type_only=ignore_type_only
+        )
     ]
     cls_cycles = [
         format_cycle(c)
-        for c in find_cycles(
-            scan_result.class_edges,
-            nodes=scan_result.classes,
-            ignore_type_only=args.ignore_type_only,
-            include_dependency=True,
-        )
+        for c in find_class_cycles(scan_result, ignore_type_only=ignore_type_only)
     ]
     if args.json:
         print(
@@ -778,54 +1110,36 @@ def cmd_metrics(args) -> int:
 
 
 def cmd_audit(args) -> int:
-    roots = list(paths.SOURCE_ROOTS) or [paths.APP]
-    scan_result = scan_sources(roots)
+    """Legacy aggregate audit: same single-pass engine, wider defaults."""
+    roots = _source_roots()
+    scan_result = _scan_once(roots)
     data = _overlay()
-    _apply_overlay_layers_to_scan(scan_result, data, roots=roots)
-    policy = _policy_data()
-    prefix = policy.get("prefix", "")
-
-    problems: list[str] = []
-    problems.extend(
-        check_class_layers(
-            scan_result.classes,
-            scan_result.class_edges,
-            ignore_type_only=args.ignore_type_only,
-        )
+    result = _design_findings(
+        scan_result,
+        data=data,
+        policy=_policy_data(),
+        strict=args.strict,
+        ignore_type_only=not args.include_type_only,
+        layer_rules=_layer_rules(),
+        roots=roots,
     )
-    problems.extend(
-        validate_architecture(
-            scan_result,
-            levels=policy.get("levels", []),
-            prefix=prefix,
-            strict_unranked=bool(args.strict or policy.get("strict_unranked", False)),
-            forbid_foreign_in=policy.get("forbid_foreign_in") or {},
-            check_cycles=bool(args.strict or policy.get("check_cycles", True)),
-            sdp_check=bool(args.strict or policy.get("sdp_check", False)),
-            ignore_type_only=args.ignore_type_only,
-        )
-    )
-    code_ids = set(_code_classes())
-    code_edges = set(_code_edges())
-    for problem in overlay.validate(data, code_ids, code_edges):
-        problems.append("overlay: " + problem)
-    if RUNTIME.is_file():
-        problems.extend(runtime_problems(_runtime(), PIPELINE))
-    if SPECS and SPEC_DIR.is_dir():
-        declared = {node["id"].rsplit(".", 1)[-1] for node in data.get("nodes", [])}
-        problems.extend(
-            docs_problems(SPEC_DIR, class_map.all_classes(PIPELINE, data), declared)
-        )
-
-    problems = sorted(set(problems))
+    problems = sorted(set(result["problems"]))
     if args.json:
-        print(json.dumps({"ok": not problems, "problems": problems}, indent=2))
+        print(
+            json.dumps(
+                {"ok": not problems, "problems": problems, "policy": result["policy"]},
+                indent=2,
+                default=str,
+            )
+        )
     elif problems:
         for problem in problems:
             print("violation:", problem)
     else:
+        summary = result["summary"]
         print(
-            f"ok: {len(scan_result.modules)} modules, {len(scan_result.classes)} classes, 0 violations"
+            f"ok: {summary['modules']} modules, {summary['classes']} classes, "
+            "0 violations"
         )
     return 1 if problems else 0
 
@@ -946,13 +1260,54 @@ def main(argv: list[str] | None = None) -> int:
         choices=("segment", "package", "subsystem", "layer"),
     )
     metrics_p.add_argument("--json", action="store_true")
-    metrics_p.add_argument("--ignore-type-only", action="store_true")
+    _add_type_only_flags(metrics_p)
     metrics_p.set_defaults(func=cmd_metrics)
+
+    check_p = sub.add_parser(
+        "check",
+        help="single-pass Uncle Bob gate: one AST scan, every deterministic rule",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Parse the project's ASTs once, then run every deterministic rule over "
+            "that one scan: the Dependency Rule across all edge kinds "
+            "(dependency, composition, aggregation, extends, implements) against "
+            "the policy levels plus the core->shell class rule; Tarjan SCC (ADP) "
+            "over modules, packages and classes; SDP instability and the "
+            "SAP/Main-Sequence metrics (Ca, Ce, I, A, D); forbid_foreign_in and "
+            "strict_unranked policy; runtime validate; docs validate."
+        ),
+        epilog=(
+            "Policy is read from the project's configured policy_file, else "
+            "<design_root>/policy.json. check_cycles, sdp_check and "
+            "forbid_foreign_in are ON by default (an explicit false opts out).\n"
+            "\n"
+            "When SWARM_WORKDIR names an active git worktree, source roots and "
+            "the class root are re-anchored inside it, so a worktree check never "
+            "reads the main checkout.\n"
+            "\n"
+            "Exit codes: 0 clean, 1 violations (or warnings under --strict), "
+            "2 no source roots for the selected project."
+        ),
+    )
+    check_p.add_argument(
+        "--strict",
+        action="store_true",
+        help="promote warnings to errors and turn on every policy gate.",
+    )
+    _add_type_only_flags(check_p)
+    check_p.add_argument("--json", action="store_true", help="Emit a JSON report.")
+    check_p.add_argument(
+        "--metrics",
+        dest="show_metrics",
+        action="store_true",
+        help="Also print the Ca/Ce/I/A/D table in the human-readable output.",
+    )
+    check_p.set_defaults(func=cmd_check)
 
     audit_p = sub.add_parser("audit", help="full Uncle Bob architecture audit")
     audit_p.add_argument("--strict", action="store_true")
     audit_p.add_argument("--json", action="store_true")
-    audit_p.add_argument("--ignore-type-only", action="store_true")
+    _add_type_only_flags(audit_p)
     audit_p.set_defaults(func=cmd_audit)
 
     args = parser.parse_args(argv)

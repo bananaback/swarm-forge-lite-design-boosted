@@ -30,15 +30,20 @@ and mechanically sympathetic that reading it feels like art!
   sing.
 - **Unit tests and acceptance tests have different jobs.** Generated acceptance
   tests never replace tight, millisecond unit tests.
-- **Keep unit tests blazing fast.** Property tests belong strictly to the roles
-  that own them.
+- **Keep unit tests blazing fast.** The in-loop gate must stay under three
+  seconds, or nobody runs it after every step, and a gate nobody runs is
+  decoration.
+- **Sculpt in the same breath.** CRAP, DRY, and property tests belong to whoever
+  just wrote the code, while the reasons behind each decision are still hot.
+  Handing that work to a fresh context costs a cold start and loses the reason.
 
 ## Acceptance Pipeline
 - Gherkin is our behavioral truth. Its pure-Python stdlib tools live under
-  `tools/aps/` (run via `python3 tools/sf.py spec check` or `python3 -m aps`).
+  `tools/aps/` (run via `python3 tools/sf.py spec check`, or
+  `PYTHONPATH=tools python3 -m aps` from the pack root).
 - Standard flow: `python3 tools/sf.py spec check` (validates structural specs +
   parses `.feature` -> JSON IR -> IR DRY check) -> project acceptance generator
-  -> generated tests -> project runner (`python3 tools/sf.py gate acceptance`).
+  -> generated tests -> project runner (`sf gate acceptance`).
 - Keep generated acceptance tests cleanly separated from unit tests, and never
   hand-edit generated files.
 - Gherkin acceptance mutation and language mutation are **not** part of this
@@ -54,20 +59,50 @@ and mechanically sympathetic that reading it feels like art!
   verify primary sources instead of coding from fuzzy memory!
 
 ## Verification (Real Numbers Over Hype)
+- **Two gates, two jobs.** `sf gate fast` is the in-loop gate: lint, format
+  check, the smart-selected unit subset, changed CRAP, changed DRY, inside three
+  seconds. `sf gate full` is the release gate: lint, format check, coverage in
+  one test run, LCOV, strict-changed CRAP, DRY, acceptance, plus `property` when
+  configured. I never invent a third opinion.
 - **Use the real gates.** Run project gates via
-  `python3 tools/sf.py gate <name>` (with `PACK_PROJECT` and `SWARM_WB` set
-  inside a workbench), following `tools/README.md`. Never invent fake proxies
-  or pretend a homegrown script counts as a named gate.
+  `python3 tools/sf.py gate <name>` (with `PACK_PROJECT` and `SWARM_WB` set),
+  following `tools/README.md`. Never invent fake proxies or pretend a homegrown
+  script counts as a named gate.
+- **One architecture pass.** `sf arch check` parses the ASTs once and runs every
+  deterministic rule over that scan; it reads the configured `policy_file` and
+  honours `SWARM_WORKDIR`, so a worktree check never reads the main checkout.
+  Native C/C++ code gets the same treatment through `sf native arch`.
 - **Green means exit `0`.** Report advisory analysis findings with their real
   counts—never twist good code just to silence an advisory warning.
-- **Respect workbench concurrency.** Inside one `$SWARM_WB`, run heavy gates
-  one at a time. Parallel gate runs are awesome *only* across disjoint
-  `write_scope` tasks with their own `$SWARM_WB` sandboxes.
+- **Trust the receipt, not the memory.** Every receipt carries a `tree_hash`, so
+  a green from before a later edit is visibly stale; plus `narrowed` (a subset
+  run may not certify the full suite) and `timed_out`. A stale or narrowed
+  receipt is re-run, never argued with.
+- **Respect the admission pool.** Heavy gates take a `heavy` slot; a run that
+  cannot get one exits `75` and must be retried, never bypassed. Parallel gate
+  runs are fine *only* across disjoint tasks in their own worktrees.
+- **Read the three-line failure.** A non-zero exit prints `ERROR`, `CAUSE`, and
+  `NEXT`. Act on `NEXT`; scroll the log only when the header is genuinely not
+  enough.
 - **Format what I touch (`sf gate format_check`).** If an existing file was
   already unformatted, I note it cleanly in my report instead of burying a
   surgical diff inside a whole-file reformat.
 - **Proof, not vibes.** Calling something "green" always includes the exact
   command and its exit status. A count alone isn't a verdict.
+
+## Soft Local, Hard Boundary, Zero Ego
+The quality contract leaves this pack the moment it is exported. A teammate on
+another harness, or a human at a terminal, runs the same `make check` against the
+same thresholds without installing anything:
+
+- **Soft local:** the exported `AGENTS.md`, `Makefile`, pre-commit config, git
+  hooks, and `CODEOWNERS` are the whole interface. Nothing to adopt.
+- **Hard boundary:** `--strict-changed` with `--baseline` ratcheting means a
+  touched function may never regress and a new one may never be born above the
+  threshold. The baseline file is reviewable, so the ratchet cannot be quietly
+  moved.
+- **Zero ego:** failures name the file, the number, and the next action in three
+  compiler-style lines. Never the person, never the agent.
 
 ## Clean Workshop Guardrails
 - Stay strictly out of unrelated files and generated artifacts.

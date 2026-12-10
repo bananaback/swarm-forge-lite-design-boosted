@@ -183,7 +183,30 @@ def test_paths_fall_back_to_the_legacy_design_files(tmp_path, monkeypatch):
 
     assert paths.LEGACY_DESIGN is True
     assert paths.DESIGN.name == "design.json"
+    # A project that never adopted `design_root` keeps the policy file it has
+    # always read; this is the last-resort fallback, not a second config key.
     assert paths.POLICY.name == "umlview.json"
+
+
+def test_paths_read_the_configured_policy_file(tmp_path, monkeypatch):
+    """`policy_file` is the one pointer now; the design folder is only the default."""
+    config = _write_config(
+        tmp_path / "config" / "pack.json",
+        demo=_project(
+            tmp_path,
+            design_root="design",
+            policy_file="design/rules/custom-policy.json",
+        ),
+    )
+    monkeypatch.setenv("SWARM_CONFIG", str(config))
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    paths = _reload_paths()
+
+    assert paths.LEGACY_DESIGN is False
+    assert paths.POLICY == (
+        (tmp_path / "demo" / "design" / "rules" / "custom-policy.json").resolve()
+    )
 
 
 def test_project_swarmforge_json_layers_under_local_config(tmp_path):

@@ -17,11 +17,18 @@ from pathlib import Path
 PACK = Path(__file__).resolve().parents[2]
 
 if __package__:
-    from . import LOCAL_NATIVE_TOOLS, NativeError, audit, parsers, soak
+    from . import LOCAL_NATIVE_TOOLS, NativeError, arch_cpp, audit, parsers, soak
 else:
     if str(PACK) not in sys.path:
         sys.path.insert(0, str(PACK))
-    from tools.native import LOCAL_NATIVE_TOOLS, NativeError, audit, parsers, soak
+    from tools.native import (
+        LOCAL_NATIVE_TOOLS,
+        NativeError,
+        arch_cpp,
+        audit,
+        parsers,
+        soak,
+    )
 
 RUN_PARSERS = ("ptxas", "sanitizer", "gst-leaks", "nsys", "ncu", "tegrastats")
 ALL_PARSERS = ("ptxas", "sanitizer", "gst-leaks", "abi", "nsys", "ncu", "tegrastats")
@@ -516,6 +523,18 @@ def _cmd_run(args: argparse.Namespace, cmd_args: list[str]) -> int:
     return 0 if overall_ok else 2
 
 
+def _cmd_arch(argv: list[str]) -> int:
+    """Delegate to the C/C++ Uncle Bob gate, which owns its own options.
+
+    ``native arch`` has a richer option set than the rest of this CLI (repeatable
+    ``--cpp-root``, ``--policy``, ``--lcov``, ``--threshold``, ``--strict``), and
+    ``tools/native/arch_cpp.py`` already parses and documents it. Forwarding the
+    whole tail keeps one definition of the contract instead of a second parser
+    that can drift, and lets ``native arch --help`` print that module's help.
+    """
+    return arch_cpp.main(argv)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for ``tools.native``."""
     parser = argparse.ArgumentParser(
@@ -641,12 +660,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # `arch` owns its option set (`--cpp-root`, `--policy`, `--lcov`, ...) and
+    # its own `--help` text, both defined in tools/native/arch_cpp.py. The
+    # declaration below is discovery only: `main` routes an `arch` invocation
+    # before argparse runs, because argparse drops the value of an option it
+    # does not know (`--cpp-root <dir>` would arrive as a bare flag).
+    sub.add_parser(
+        "arch",
+        help="Uncle Bob C/C++ gate: #include ADP, Dependency Rule, CRAP.",
+        add_help=False,
+    )
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``python3 -m tools.native`` and ``python3 tools/native``."""
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["arch"]:
+        return _cmd_arch(raw[1:])
     if "--" in raw:
         sep = raw.index("--")
         cli_args, passthrough = raw[:sep], raw[sep + 1 :]

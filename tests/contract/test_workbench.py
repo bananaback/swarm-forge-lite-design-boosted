@@ -167,7 +167,7 @@ def test_toolchain_injection_and_invalid_wb_id(tmp_path, monkeypatch, capsys):
     assert env_json["PATH"].startswith(f"/opt/cuda/bin{os.pathsep}")
 
 
-def test_concurrency_cap_enforced_and_clean_all_skips_active(
+def test_concurrency_cap_enforced_and_clean_all_removes_every_workbench(
     tmp_path, monkeypatch, capsys
 ):
     pack, _ = _make_pack(
@@ -184,17 +184,11 @@ def test_concurrency_cap_enforced_and_clean_all_skips_active(
     assert wb.main(["create", "wb-3"]) == 1
     assert "concurrency cap reached" in capsys.readouterr().err
 
-    active_task = pack / "local" / "boards" / "g1" / "tasks" / "T01.json"
-    active_task.parent.mkdir(parents=True, exist_ok=True)
-    active_task.write_text(
-        json.dumps({"id": "T01", "status": "in_progress", "wb": "wb-1"}),
-        encoding="utf-8",
-    )
-
+    # workbenches are plain sandboxes now: nothing outside them marks one busy
     assert wb.main(["clean", "--all", "--json"]) == 0
     cleaned = json.loads(capsys.readouterr().out)["removed"]
-    assert cleaned == ["wb-2"]
-    assert (pack / "tmp" / "wb" / "wb-1").is_dir()
+    assert cleaned == ["wb-1", "wb-2"]
+    assert not (pack / "tmp" / "wb" / "wb-1").is_dir()
     assert wb.main(["create", "wb-3"]) == 0
 
 
@@ -292,26 +286,19 @@ def test_workbench_text_output_errors_and_force_clean(tmp_path, monkeypatch, cap
     scratch_big = pack / "tmp" / "wb" / "wb-text" / "scratch" / "big.bin"
     scratch_big.write_bytes(b"x" * 2048)
 
-    # Malformed active board task JSON is ignored safely; valid active task blocks clean without --force
-    tasks_dir = pack / "local" / "boards" / "g1" / "tasks"
-    tasks_dir.mkdir(parents=True)
-    (tasks_dir / "bad.json").write_text("{broken", encoding="utf-8")
-    (tasks_dir / "T01.json").write_text(
-        json.dumps({"id": "T01", "status": "in_progress", "wb": "wb-text"}),
-        encoding="utf-8",
-    )
 
     assert wb.main(["status"]) == 0
     table = capsys.readouterr().out
     assert "| wb-text |" in table
     assert "KB" in table
-    assert "| yes |" in table
+    assert "Active" not in table
 
-    assert wb.main(["clean", "wb-text"]) == 1
-    assert "active on a board task" in capsys.readouterr().err
-
-    assert wb.main(["clean", "wb-text", "--force"]) == 0
+    assert wb.main(["clean", "wb-text"]) == 0
     assert "removed: wb-text" in capsys.readouterr().out
+
+    # already removed above: cleaning it again is a clear error, not a crash
+    assert wb.main(["clean", "wb-text", "--force"]) == 1
+    assert "not found" in capsys.readouterr().err
 
     # Error cases: unknown project, unknown toolchain, missing workbench
     assert wb.main(["create", "wb-err", "--project", "nope"]) == 1
@@ -331,9 +318,7 @@ def test_workbench_text_output_errors_and_force_clean(tmp_path, monkeypatch, cap
     assert "invalid metadata" in capsys.readouterr().err
 
 
-def test_evict_inactive_frees_oldest_inactive_workbench_only(
-    tmp_path, monkeypatch, capsys
-):
+def test_evict_inactive_frees_the_oldest_workbench(tmp_path, monkeypatch, capsys):
     pack, _ = _make_pack(
         tmp_path,
         concurrency={"max_agents": 2, "pytest_workers_per_agent": 2},
@@ -341,33 +326,21 @@ def test_evict_inactive_frees_oldest_inactive_workbench_only(
     wb = _workbench_module()
     monkeypatch.setattr(wb, "PACK", pack)
 
-    # Create two workbenches: oldest is active, second is inactive
-    assert wb.main(["create", "wb-active"]) == 0
-    assert wb.main(["create", "wb-stale"]) == 0
-    tasks_dir = pack / "local" / "boards" / "g1" / "tasks"
-    tasks_dir.mkdir(parents=True)
-    (tasks_dir / "T01.json").write_text(
-        json.dumps({"id": "T01", "status": "in_progress", "wb": "wb-active"}),
-        encoding="utf-8",
-    )
+    assert wb.main(["create", "wb-old"]) == 0
+    assert wb.main(["create", "wb-new"]) == 0
     capsys.readouterr()
 
-    # Without --evict-inactive, fails with active/inactive hint
-    assert wb.main(["create", "wb-new"]) == 1
+    # Cap reached without --evict-inactive
+    assert wb.main(["create", "wb-third"]) == 1
     assert "--evict-inactive" in capsys.readouterr().err
 
-    # --evict-inactive evicts wb-stale while preserving wb-active
-    assert wb.main(["create", "wb-new", "--evict-inactive", "--json"]) == 0
+    # --evict-inactive reclaims the oldest sandbox, keeping the newer one
+    assert wb.main(["create", "wb-third", "--evict-inactive", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["evicted"] == ["wb-stale"]
+    assert payload["evicted"] == ["wb-old"]
     assert payload["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
-    assert not (pack / "tmp" / "wb" / "wb-stale").exists()
-    assert (pack / "tmp" / "wb" / "wb-active").is_dir()
+    assert not (pack / "tmp" / "wb" / "wb-old").exists()
+    assert (pack / "tmp" / "wb" / "wb-new").is_dir()
 
-    # If wb-new is also active, all 2/2 are active -> evict refuses safely
-    (tasks_dir / "T02.json").write_text(
-        json.dumps({"id": "T02", "status": "in_progress", "wb": "wb-new"}),
-        encoding="utf-8",
-    )
-    assert wb.main(["create", "wb-third", "--evict-inactive"]) == 1
-    assert "all 2 workbenches are active" in capsys.readouterr().err
+    # Forcing past the cap still works when nothing may be evicted
+    assert wb.main(["create", "wb-fourth", "--force"]) == 0

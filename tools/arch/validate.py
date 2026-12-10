@@ -1,4 +1,15 @@
-"""Uncle Bob architectural validators: Dependency Rule, ADP (Tarjan SCC), SDP, and policy rules."""
+"""Uncle Bob architectural validators: Dependency Rule, ADP (Tarjan SCC), SDP, and policy rules.
+
+One single-pass engine produces a structured report
+(:func:`report_architecture`); :func:`validate_architecture` renders the same
+findings as the flat ``"<category>: <detail>"`` strings the older CLIs print, so
+both views can never disagree.
+
+``TYPE_CHECKING`` handling is one decision, not three: module, package and class
+cycles all honor the same ``ignore_type_only`` flag (``True`` — the default —
+skips ``if TYPE_CHECKING:`` edges, because a forward-reference import cannot
+create a runtime dependency cycle).
+"""
 
 from __future__ import annotations
 
@@ -6,8 +17,32 @@ from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from .metrics import package_metrics, strip_prefix
+from .metrics import layer_of_path, package_metrics, strip_prefix
 from .scan import ClassEdge, ClassSymbol, ModuleEdge, ScanResult
+
+ERROR = "error"
+WARNING = "warning"
+
+#: Canonical category -> the legacy flat label older CLIs printed. A category
+#: with an empty label contributes its detail verbatim (the detail already
+#: spells the rule). Keeping both makes the structured report and the legacy
+#: ``validate_architecture`` strings two views of one pass.
+LEGACY_LABELS: Mapping[str, str] = {
+    "dependency_rule": "dependency rule",
+    "unranked_module": "unranked module",
+    "forbidden_foreign": "",
+    "core_to_shell": "",
+    "module_cycle": "module cycle",
+    "package_cycle": "package cycle",
+    "class_cycle": "class cycle",
+    "sdp_violation": "sdp violation",
+}
+
+
+def _render(category: str, detail: str) -> str:
+    """Render one finding the way the legacy flat problem strings read."""
+    label = LEGACY_LABELS.get(category, category)
+    return f"{label}: {detail}" if label else detail
 
 
 def ranks(levels: Sequence[Sequence[str]]) -> dict[str, int]:
@@ -282,8 +317,21 @@ def check_class_layers(
     edges: Sequence[ClassEdge | tuple[str, str, str]],
     *,
     ignore_type_only: bool = False,
+    layer_rules: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Check core -> shell Dependency Rule across ALL class edge kinds."""
+    """Check core -> shell Dependency Rule across ALL class edge kinds.
+
+    ``layer_rules`` re-derives every class layer from its module path with the
+    same rules ``metrics.layer_of_path`` uses; without it the scanner's own
+    ``ClassSymbol.layer`` (``"shell"`` path segment, else core, plus any overlay
+    override) decides.
+    """
+
+    def _layer(sym: ClassSymbol) -> str:
+        if layer_rules:
+            return layer_of_path(sym.module_path, layer_rules, fallback=sym.layer)
+        return sym.layer
+
     problems: list[str] = []
     for edge in edges:
         if isinstance(edge, ClassEdge):
@@ -296,9 +344,192 @@ def check_class_layers(
         dst_cls = classes.get(dst)
         if src_cls is None or dst_cls is None:
             continue
-        if src_cls.layer == "core" and dst_cls.layer == "shell":
+        if _layer(src_cls) == "core" and _layer(dst_cls) == "shell":
             problems.append(f"core depends on shell: {src} -> {dst} ({kind})")
     return sorted(set(problems))
+
+
+def find_package_cycles(
+    scan_result: ScanResult,
+    *,
+    prefix: str = "",
+    ignore_type_only: bool = True,
+) -> list[list[str]]:
+    """Tarjan SCC over top-level packages of the scanned modules."""
+    mod_edges = [
+        (strip_prefix(edge.src, prefix), strip_prefix(edge.dst, prefix))
+        for edge in scan_result.module_edges
+        if not edge.foreign
+        and edge.src in scan_result.modules
+        and edge.dst in scan_result.modules
+        and (not ignore_type_only or not edge.type_only)
+    ]
+    pkg_edges = {
+        (src.split(".", 1)[0], dst.split(".", 1)[0])
+        for src, dst in mod_edges
+        if src.split(".", 1)[0] != dst.split(".", 1)[0]
+    }
+    pkg_nodes = {m.split(".", 1)[0] for m in scan_result.modules}
+    return find_cycles(sorted(pkg_edges), nodes=pkg_nodes)
+
+
+def find_module_cycles(
+    scan_result: ScanResult,
+    *,
+    prefix: str = "",
+    ignore_type_only: bool = True,
+) -> list[list[str]]:
+    """Tarjan SCC over scanned modules (internal edges only)."""
+    mod_edges = [
+        (strip_prefix(edge.src, prefix), strip_prefix(edge.dst, prefix))
+        for edge in scan_result.module_edges
+        if not edge.foreign
+        and edge.src in scan_result.modules
+        and edge.dst in scan_result.modules
+        and (not ignore_type_only or not edge.type_only)
+    ]
+    mod_nodes = [strip_prefix(m, prefix) for m in scan_result.modules]
+    return find_cycles(mod_edges, nodes=mod_nodes)
+
+
+def find_class_cycles(
+    scan_result: ScanResult,
+    *,
+    ignore_type_only: bool = True,
+) -> list[list[str]]:
+    """Tarjan SCC over scanned classes, ``dependency`` edges included."""
+    return find_cycles(
+        scan_result.class_edges,
+        nodes=scan_result.classes,
+        ignore_type_only=ignore_type_only,
+        include_dependency=True,
+    )
+
+
+def report_architecture(
+    scan_result: ScanResult,
+    *,
+    levels: Sequence[Sequence[str]] = (),
+    prefix: str = "",
+    strict_unranked: bool = False,
+    forbid_foreign_in: Mapping[str, Sequence[str]] | None = None,
+    check_cycles: bool = True,
+    sdp_check: bool = True,
+    ignore_type_only: bool = True,
+    layer_rules: Mapping[str, Any] | None = None,
+    class_edges: Sequence[Any] | None = None,
+    classes: Mapping[str, ClassSymbol] | None = None,
+) -> dict[str, Any]:
+    """Run every deterministic Uncle Bob rule once and return one report.
+
+    This is the single pass behind ``sf arch check``: one ``ScanResult`` in, one
+    structured report out. Callers that already hold a scan must never re-scan
+    for a second rule.
+
+    Categories are stable strings a consumer may key on:
+    ``dependency_rule``, ``unranked_module``, ``forbidden_foreign``,
+    ``module_cycle``, ``package_cycle``, ``class_cycle``, ``core_to_shell``,
+    ``sdp_violation``.
+    """
+    findings: list[dict[str, str]] = []
+
+    def add(category: str, detail: str, *, severity: str = ERROR) -> None:
+        findings.append(
+            {"category": category, "severity": severity, "detail": detail}
+        )
+
+    if levels:
+        for src, dst, kind in check_dependency_rule(
+            scan_result.module_edges,
+            levels,
+            prefix=prefix,
+            ignore_type_only=ignore_type_only,
+        ):
+            add("dependency_rule", f"{src} -> {dst} ({kind})")
+
+    if strict_unranked and levels:
+        for mod_id in check_unranked(scan_result.modules, levels, prefix=prefix):
+            add("unranked_module", mod_id)
+
+    if forbid_foreign_in:
+        for problem in check_forbid_foreign(
+            scan_result,
+            forbid_foreign_in,
+            prefix=prefix,
+            ignore_type_only=ignore_type_only,
+        ):
+            add("forbidden_foreign", problem)
+
+    if class_edges is None:
+        class_edges = scan_result.class_edges
+    if classes is None:
+        classes = scan_result.classes
+    for problem in check_class_layers(
+        classes,
+        class_edges,
+        ignore_type_only=ignore_type_only,
+        layer_rules=layer_rules,
+    ):
+        add("core_to_shell", problem)
+
+    if check_cycles:
+        for cycle in find_module_cycles(
+            scan_result, prefix=prefix, ignore_type_only=ignore_type_only
+        ):
+            add("module_cycle", format_cycle(cycle))
+        for cycle in find_package_cycles(
+            scan_result, prefix=prefix, ignore_type_only=ignore_type_only
+        ):
+            add("package_cycle", format_cycle(cycle))
+        for cycle in find_class_cycles(
+            scan_result, ignore_type_only=ignore_type_only
+        ):
+            add("class_cycle", format_cycle(cycle))
+
+    metrics_report: dict[str, Any] | None = None
+    if sdp_check:
+        metrics_report = package_metrics(
+            scan_result,
+            prefix=prefix,
+            ignore_type_only=ignore_type_only,
+            layer_rules=layer_rules,
+        )
+        for viol in metrics_report["sdp_violations"]:
+            add(
+                "sdp_violation",
+                f"{viol['from']} (I={viol['from_i']:.2f}) -> "
+                f"{viol['to']} (I={viol['to_i']:.2f})",
+            )
+
+    findings.sort(key=lambda item: (item["category"], item["detail"]))
+    return {
+        "ok": not any(item["severity"] == ERROR for item in findings),
+        "findings": findings,
+        "problems": [
+            _render(item["category"], item["detail"])
+            for item in findings
+            if item["severity"] == ERROR
+        ],
+        "warnings": [
+            _render(item["category"], item["detail"])
+            for item in findings
+            if item["severity"] != ERROR
+        ],
+        "metrics": metrics_report,
+        "summary": {
+            "modules": len(scan_result.modules),
+            "classes": len(scan_result.classes),
+            "module_edges": len(scan_result.module_edges),
+            "class_edges": len(scan_result.class_edges),
+            "finding_count": len(findings),
+            "error_count": sum(
+                1 for item in findings if item["severity"] == ERROR
+            ),
+            "warning_count": sum(
+                1 for item in findings if item["severity"] != ERROR
+            ),
+        },
+    }
 
 
 def validate_architecture(
@@ -311,74 +542,23 @@ def validate_architecture(
     check_cycles: bool = False,
     sdp_check: bool = False,
     ignore_type_only: bool = False,
+    layer_rules: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Run all requested Uncle Bob validations and return sorted problem strings."""
-    problems: list[str] = []
+    """Run all requested Uncle Bob validations and return sorted problem strings.
 
-    if levels:
-        for src, dst, kind in check_dependency_rule(
-            scan_result.module_edges,
-            levels,
-            prefix=prefix,
-            ignore_type_only=ignore_type_only,
-        ):
-            problems.append(f"dependency rule: {src} -> {dst} ({kind})")
-
-    if strict_unranked and levels:
-        for mod_id in check_unranked(scan_result.modules, levels, prefix=prefix):
-            problems.append(f"unranked module: {mod_id}")
-
-    if forbid_foreign_in:
-        problems.extend(
-            check_forbid_foreign(
-                scan_result,
-                forbid_foreign_in,
-                prefix=prefix,
-                ignore_type_only=ignore_type_only,
-            )
-        )
-
-    if check_cycles:
-        mod_edges = [
-            (
-                strip_prefix(edge.src, prefix),
-                strip_prefix(edge.dst, prefix),
-            )
-            for edge in scan_result.module_edges
-            if not edge.foreign
-            and edge.src in scan_result.modules
-            and edge.dst in scan_result.modules
-            and (not ignore_type_only or not edge.type_only)
-        ]
-        mod_nodes = [strip_prefix(m, prefix) for m in scan_result.modules]
-        for cycle in find_cycles(mod_edges, nodes=mod_nodes):
-            problems.append(f"module cycle: {format_cycle(cycle)}")
-
-        pkg_edges = {
-            (src.split(".", 1)[0], dst.split(".", 1)[0])
-            for src, dst in mod_edges
-            if src.split(".", 1)[0] != dst.split(".", 1)[0]
-        }
-        pkg_nodes = {m.split(".", 1)[0] for m in mod_nodes}
-        for cycle in find_cycles(sorted(pkg_edges), nodes=pkg_nodes):
-            problems.append(f"package cycle: {format_cycle(cycle)}")
-
-        for cycle in find_cycles(
-            scan_result.class_edges,
-            nodes=scan_result.classes,
-            ignore_type_only=ignore_type_only,
-            include_dependency=True,
-        ):
-            problems.append(f"class cycle: {format_cycle(cycle)}")
-
-    if sdp_check:
-        report = package_metrics(
-            scan_result, prefix=prefix, ignore_type_only=ignore_type_only
-        )
-        for viol in report["sdp_violations"]:
-            problems.append(
-                f"sdp violation: {viol['from']} (I={viol['from_i']:.2f}) -> "
-                f"{viol['to']} (I={viol['to_i']:.2f})"
-            )
-
-    return sorted(set(problems))
+    ``ignore_type_only`` defaults to ``False`` here for backwards compatibility
+    with existing callers; the consolidated :func:`report_architecture` (and
+    therefore ``sf arch check``) defaults to ``True``.
+    """
+    report = report_architecture(
+        scan_result,
+        levels=levels,
+        prefix=prefix,
+        strict_unranked=strict_unranked,
+        forbid_foreign_in=forbid_foreign_in,
+        check_cycles=check_cycles,
+        sdp_check=sdp_check,
+        ignore_type_only=ignore_type_only,
+        layer_rules=layer_rules,
+    )
+    return sorted(set(report["problems"]))

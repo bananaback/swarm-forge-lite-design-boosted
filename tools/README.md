@@ -1,12 +1,13 @@
 # Tools
 
 Pure Python 3.11+ stdlib tooling exposed through the unified `sf` CLI
-(`python3 tools/sf.py`). Every gate runs in the selected project's root (or
-active `$SWARM_WB` sandbox) and returns the underlying exit code unchanged.
+(`python3 tools/sf.py`). Every gate runs in the selected project's root (or the
+active worktree) and returns the underlying exit code unchanged.
 
 `$PACK` is the pack root (the directory holding `config/` and `constitution.md`).
 `$PROJECT` is the resolved `project_root` of the selected project. Scratch and
-workbench state live under `<PACK>/tmp/`, keeping the project checkout clean.
+workbench state live under `<PACK>/tmp/`, and ephemeral worktrees live beside the
+pack at `<PACK PARENT>/.wt-<wb-id>`, keeping the project checkout clean.
 
 ## Unified CLI (`tools/sf.py`)
 
@@ -15,17 +16,22 @@ python3 tools/sf.py doctor [--project <p>] [--json]
 python3 tools/sf.py gate <name>... [-- <extra args>]
 python3 tools/sf.py spec check [--project <p>]
 python3 tools/sf.py arch <command...>
-python3 tools/sf.py uml <command...>
-python3 tools/sf.py board <command...>
+python3 tools/sf.py preflight [--project <p>] [--worktrees N] [--allow-fuse] [--no-fetch] [--json]
+python3 tools/sf.py init-docs [--project <p>] [--target <dir>] [--only AGENTS.md|PROJECT.md] [--force] [--dry-run] [--json]
 python3 tools/sf.py wb <command...>
-python3 tools/sf.py brief <role> --board <goal-id> --task <task-id>
-python3 tools/sf.py native <check|audit|parse|abi|soak|run> ...
+python3 tools/sf.py brief <role> [--project <p>] [--wb <wb-id>] [--json]
+python3 tools/sf.py native <check|audit|parse|abi|soak|run|arch> ...
 python3 tools/sf.py remote <list|probe|exec> ...
-python3 tools/sf.py clean [--project <p>] [--boards] [--all] [--force] [--dry-run]
+python3 tools/sf.py export-contract [--project <p>] [--target <dir>] [--dry-run] [--include-standalone-gate] [--owner <handle>] [--json]
+python3 tools/sf.py clean [--project <p>] [--all] [--force] [--dry-run]
 python3 tools/sf.py install <inspect|apply> ...
-python3 tools/sf.py update <check|diff|trial|pick|apply|upstream|rollback>
 python3 tools/sf.py selftest [--gates] [--coverage]
 ```
+
+`sf brief` takes exactly one role from `planner-lead`, `builder`, `verifier`,
+`coder`, `test-reviewer`, `refactorer`, `architect`, and renders role rules plus
+the resolved project paths, the available gates, and the commands to run. It
+resolves no task: the planner passes the task in its dispatch message.
 
 ## Config & Project Selection
 
@@ -46,74 +52,155 @@ Project selection order: `PACK_PROJECT` env var → `cwd` auto-detection →
 PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch env
 ```
 
+Keys that the parallel-work design added, all validated by
+`config/pack.schema.json`:
+
+| Key | Level | Meaning |
+|---|---|---|
+| `admission` | top | `max_fast_gates` (default `6`), `max_heavy_gates` (default `2`), `slot_wait_seconds` (default `300`) |
+| `gate_timeouts` | top | per-subprocess budget: `fast` (default `120`), `heavy` (default `600`) |
+| `policy_file` | project | declarative dependency/layer policy JSON; defaults to `<design_root>/policy.json` |
+| `worktree_mode` | project | `true` gives each workbench an ephemeral worktree under `<PACK PARENT>/.wt-<wb-id>` |
+| `shared_venv` | project | read-only virtualenv shared by every worktree (supports `<PACK>`/`<PROJECT>`) |
+| `layer_rules` | project | `core_paths` / `shell_paths` replacing any hardcoded layer guess |
+| `protected_paths` | project | paths a worker never edits (`design/`, `docs/specs/`, `tests/features/`, `CODEOWNERS`, `AGENTS.md`, `Makefile`, `.pre-commit-config.yaml` by default); the planner hands out scopes that exclude them and the verifier reports any edit as a finding |
+| `cpp_roots` | project | C/C++ source and include roots for the native architecture gate |
+
 `toolchains` and `thresholds` (`crap`, `dry`, `min_lines`, `min_nodes`) plus
-`concurrency` (`max_agents`, `pytest_workers_per_agent`) live in
+`concurrency` (`max_agents`, `pytest_workers_per_agent`) also live in
 `config/pack.schema.json`.
 
-## Workbenches (`wb`), Swarm Board (`board`), & Briefs (`brief`)
+## Worktrees, Admission Slots & Briefs
 
-Git worktrees are **intentionally absent**. Concurrent tasks in a wave share
-one checkout with strictly disjoint `write_scope` locks and isolated
-workbenches under `<PACK>/tmp/wb/<wb-id>/` (where `<wb-id>` defaults to
-`<goal-id>-<task-id>` on a board and is created automatically by `sf board claim --wb`):
+Two mechanisms carry parallel work; the operator carries the integration.
+
+**Ephemeral worktrees isolate writes.**
 
 ```sh
-python3 $PACK/tools/sf.py board init <goal-id> [--mode frontier-consultant]
-python3 $PACK/tools/sf.py board add-task <goal-id> <task-id> --title <t> [--research "<focus>"] ...
-python3 $PACK/tools/sf.py board update-task <goal-id> <task-id> [options]
-python3 $PACK/tools/sf.py board validate <goal-id>
-python3 $PACK/tools/sf.py board next <goal-id>
-python3 $PACK/tools/sf.py board claim <goal-id> <task-id> --owner <agent> --wb
-python3 $PACK/tools/sf.py board receipt <goal-id> <task-id> <role> --verdict accept|reject [--notes ...]
-python3 $PACK/tools/sf.py board verify <goal-id> <task-id> [--require-reviewer]
-python3 $PACK/tools/sf.py board complete|block|approve|status ...
-python3 $PACK/tools/sf.py board clean [<goal-id> | --all] [--force] [--dry-run]
-python3 $PACK/tools/sf.py wb create <wb-id> [--project <p>] [--toolchain <t>] [--evict-inactive]
+python3 $PACK/tools/sf.py wb create <wb-id> [--project <p>] [--worktree] [--base-ref <ref>] [--evict-inactive]
 python3 $PACK/tools/sf.py wb env <wb-id> [--json | --shell]
 python3 $PACK/tools/sf.py wb status|clean [<wb-id> | --all]
-python3 $PACK/tools/sf.py brief <role> --board <goal-id> --task <task-id>
 ```
 
-Boards (`local/boards/`) and workbenches (`tmp/wb/`) are ephemeral hot working
-state. When `SWARM_WB=<wb-id>` (or `SWARM_ARTIFACTS_DIR`) is set, `sf gate`
-isolates artifacts, coverage `.coverage` / `lcov.info`, test caches, and JSON
-receipts (`artifacts/receipts/<gate>.json`) inside
+`--worktree` creates `<PACK PARENT>/.wt-<wb-id>` with a detached checkout of
+`--base-ref` (default `HEAD`) and records `worktree_path` + `base_head` in the
+workbench `meta.json`. `wb env` exports `SWARM_WORKTREE`, `SWARM_WORKDIR`
+(worktree when active, else `project_root`), `VIRTUAL_ENV`,
+`UV_PROJECT_ENVIRONMENT`, `UV_CACHE_DIR`, and `CCACHE_DIR`
+(`<PACK>/tmp/ccache`), so twenty trees share one environment and one build
+cache. Mutating git calls are serialized by an `fcntl` lock under
+`tmp/.wtlock/`. `wb clean` runs `git worktree remove --force` plus
+`git worktree prune` before deleting the workbench folder, and tolerates a
+worktree that is already gone. A workbench is a plain sandbox: nothing marks it
+"active", so `wb clean` removes the one you name and `wb status` just lists what
+exists. `--force` is accepted as an override and changes nothing today.
+
+**Admission slots cap expensive work.** `tools/slots.py` holds `fcntl` locks at
+`tmp/.slots/<tier>-<idx>.lock`. Gates take `fast` (lint, format check, unit,
+crap, dry) or `heavy` (coverage, lcov, acceptance, full, property, native); the
+limits come from `config["admission"]`. A gate that cannot get a slot waits
+`slot_wait_seconds` and then exits `75` with the active holders named (`pid`,
+workbench, gate, `started_at`). `slot_status` inspects the pool.
+
+**Integration is the operator's step.** The pack does not merge. A worktree is a
+detached checkout, so the accepted tree still has to be committed and merged by
+the operator with ordinary git — a branch, a patch, a cherry-pick, or a
+fast-forward. The review that authorizes it is the verifier's report plus the
+gate receipts: each accepted task reports the worktree path, the files reviewed,
+and every command with its exit status.
+
+Workbenches (`tmp/wb/`) and worktrees (`<PACK PARENT>/.wt-<wb-id>`) are
+ephemeral hot working state. When `SWARM_WB=<wb-id>` (or `SWARM_ARTIFACTS_DIR`)
+is set, `sf gate` isolates artifacts, coverage `.coverage` / `lcov.info`, test
+caches, and JSON receipts (`artifacts/receipts/<gate>.json`) inside
 `<PACK>/tmp/wb/<wb-id>/artifacts/` automatically. `sf brief` reports
-`wb_status` (`ready` vs `NOT CREATED`), `available_gates`, optional
-`native_mode`, and optional `research`/`research_brief`. On task sign-off, run
-`sf board clean <goal-id>` and `sf clean --all` so subsequent tasks start clean.
+`wb_status` (`ready` vs `NOT CREATED`), `available_gates`, and optional
+`native_mode`. After sign-off, run `sf wb clean <wb-id>` (or `sf clean --all`)
+so subsequent tasks start clean.
+
+## Preflight (`preflight`)
+
+```sh
+python3 $PACK/tools/sf.py preflight [--project <p>] [--worktrees N] \
+  [--allow-fuse] [--no-fetch] [--arch-timeout S] [--fetch-timeout S] [--json]
+```
+
+Sub-second pre-dispatch checks, one row each:
+
+- **upstream** — drift against the remote; loud when `design/`, `docs/specs/`,
+  or `tests/features/` moved upstream. `--no-fetch` compares local refs only.
+- **base** — Dependency Rule violations and Tarjan cycles on the base tree.
+- **storage** — FUSE/SSHFS on the project root when `worktree_mode` is on, free
+  disk for `--worktrees N`, and the configured `shared_venv` exists.
+
+Exit codes: `0` pass or warnings only, `1` a check failed, `2` usage error.
+`--allow-fuse` downgrades the FUSE complaint to a loud warning.
 
 ## Quality Gates (`gate`)
 
 ```sh
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate fast
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate full
 PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate lint format_check
 PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate unit
 PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate acceptance
-PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate coverage lcov crap dry
 python3 $PACK/tools/sf.py gate unit -- -k test_example
 python3 $PACK/tools/sf.py gate --list
 ```
 
+Two composite gates exist so no agent has to guess the order:
+
+- **`fast`** — lint → format check → smart-selected unit → `crap --changed` →
+  `dry --changed`, under three seconds. The unit step maps git-changed paths to
+  the tests that plausibly cover them and falls back to the full unit gate when
+  nothing matches.
+- **`full`** — lint → format check → coverage (one test run) → LCOV →
+  `crap --strict-changed` → `dry` → acceptance (→ `property` when configured).
+  When the coverage run is not narrowed it also writes the `unit` receipt, so a
+  downstream reviewer sees `unit` satisfied from that same single pass.
+
 Gate contracts:
+
 - `lint` / `format_check`: configured project linter and formatter checks.
-- `unit` / `acceptance`: project unit and generated acceptance runners. A
-  `test-reviewer` verdict requires two agreeing runs of each.
-- `coverage` + `lcov`: runs coverage with `--branch` and exports LCOV (`DA` +
+- `unit` / `acceptance`: project unit and generated acceptance runners.
+- `coverage` + `lcov`: coverage with `--branch`, exported as LCOV (`DA` +
   `BRDA`) into the active artifacts directory.
-- `crap`: pure-Python AST analyzer (`tools/metrics/crap.py`, invoked via `sf
-  gate crap` or `python3 -m metrics.crap`). Scores **function bodies only**
-  (excluding `def` header, docstrings, and stubs) using `DA`+`BRDA` branch
-  coverage. Passes at `<= 10.0` (zero headroom); exits `1` when
-  `--use-existing-coverage` finds no LCOV file on disk (run `coverage lcov`
-  first) and exits `2` when an unbaselined function exceeds the threshold.
-  Supports `--baseline` ratcheting.
-- `dry`: pure-Python AST similarity analyzer (`tools/metrics/dry.py`, invoked
-  via `sf gate dry` or `python3 -m metrics.dry`). Preserves Python operators
-  (`is`, `is not`, `in`, `not in`, `//`, `@`, `**=`), strips docstrings, and
-  gates at `--threshold 0.82 --min-lines 4 --min-nodes 20`. Exits `2` when a
-  non-baselined pair meets or exceeds the threshold.
+- `crap`: pure-Python AST analyzer (`tools/metrics/crap.py`) scoring **function
+  bodies only** (excluding the `def` header, docstrings, and stubs) against
+  `DA`+`BRDA` branch coverage. Passes at `<= 10.0` with zero headroom; exits `1`
+  when `--use-existing-coverage` finds no LCOV file on disk (run `coverage lcov`
+  first) and `2` when an unbaselined function exceeds the threshold. Supports
+  `--baseline` ratcheting.
+- `dry`: pure-Python AST similarity analyzer (`tools/metrics/dry.py`) that
+  preserves Python operators (`is`, `is not`, `in`, `not in`, `//`, `@`, `**=`),
+  strips docstrings, and gates at `--threshold 0.82 --min-lines 4 --min-nodes
+  20`. Exits `2` when a non-baselined pair meets the threshold.
 - Pass absolute paths when calling `--source-root` directly: a relative root
   matches nothing and exits `0`.
+
+Safety rails on every gate:
+
+- **Worktree cwd.** When `SWARM_WB` names a workbench whose `meta.json` records
+  a `worktree_path`, the gate runs inside that worktree (plus `gates_cwd`),
+  never in the main checkout.
+- **Admission.** Every subprocess takes a pool slot; `--dry-run` prints the plan
+  and acquires nothing.
+- **Parallel safety.** A parallel-worker flag is injected only when the project
+  asks for workers *and* the parallel plugin is importable; a parallel run under
+  coverage adds `--parallel-mode` and an automatic merge step before LCOV, so a
+  large suite never corrupts the data file.
+- **Timeouts.** `gate_timeouts.fast` / `gate_timeouts.heavy` bound every
+  subprocess.
+- **Content-addressed receipts.** Each receipt records `tree_hash`, `narrowed`,
+  `timed_out`, and `workdir` next to the exit code and timestamps, so a receipt
+  from before a later edit is detectable and a narrowed run cannot pretend to
+  certify the full suite. The verifier and the operator are the ones who check
+  them.
+- **Three exit codes are the runner's own:** `124` subprocess timeout (receipt
+  carries `timed_out: true`), `75` admission-slot timeout (no receipt, nothing
+  ran), `1` usage/config error.
+- **Three-line failure header.** A non-zero exit prints `ERROR`, `CAUSE`, `NEXT`
+  to stderr instead of leaving the agent to scroll a log.
 
 ## Specs & Acceptance Pipeline (`spec check`)
 
@@ -141,89 +228,108 @@ Never open with a broad recursive sweep; widen only on a miss.
 
 ```sh
 PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch env
+python3 $PACK/tools/sf.py arch check [--strict] [--include-type-only] [--json] [--metrics]
 python3 $PACK/tools/sf.py arch classes ls|show|deps|validate|render
 python3 $PACK/tools/sf.py arch classes add|remove|annotate|diff
 python3 $PACK/tools/sf.py arch runtime ls|show|validate|render
 python3 $PACK/tools/sf.py arch docs validate
 python3 $PACK/tools/sf.py arch render [classes|runtime|all]
 python3 $PACK/tools/sf.py arch metrics [--group-by segment|package|subsystem|layer] [--json]
-python3 $PACK/tools/sf.py arch audit [--strict] [--ignore-type-only] [--json]
 ```
 
+- `arch check` is the terminal gate: it parses the ASTs **once** and runs every
+  deterministic Uncle Bob rule over that scan — the Dependency Rule across all
+  edge kinds (`dependency`, `composition`, `aggregation`, `extends`,
+  `implements`), Tarjan SCC cycles (ADP) over modules, packages, and classes,
+  SDP and Main Sequence metrics, `forbid_foreign_in` / `strict_unranked` policy,
+  plus runtime and docs validation. `check_cycles`, `sdp_check`, and
+  `forbid_foreign_in` are on by default; `TYPE_CHECKING` forward references are
+  exempt by default, and `--include-type-only` counts them as real dependencies
+  (`--ignore-type-only` is accepted as the alias for the default). Exit `0`
+  clean, `1` violations (or warnings under `--strict`), `2` no source roots.
+- Policy comes from `<design_root>/policy.json` or the configured `policy_file`;
+  when `SWARM_WORKDIR` names an active worktree, the source roots and class root
+  are re-anchored inside it.
 - `classes` scans ASTs live (including `__init__.py` re-exports, `async def`,
   qualified calls, generic type args, and `TYPE_CHECKING` separation).
-- `classes validate` enforces the Dependency Rule (`core` never depends on
-  `shell`) across **all edge kinds** (`dependency`, `composition`,
-  `aggregation`, `extends`, `implements`).
+  `classes validate` is the class-level slice of the same rules.
 - `runtime validate` ensures every subsystem under `class_root` has a box in
   `<PROJECT>/<design_root>/runtime.json` and every edge resolves.
 - `docs validate` checks structural `NN-*.md` specs (six sections present, every
   class described, no test/acceptance IDs, every named module exists).
-- `metrics` and `audit` compute Uncle Bob package metrics (`Ca`, `Ce`, `I`,
-  `Na`, `Nc`, `A`, `D`), Tarjan SCC cycle detection (**ADP** across modules,
-  packages, and classes), **SDP** (`I`) checks, `strict_unranked`, and
-  `forbid_foreign_in`.
-
-## Module-Grade UML Viewer (`uml`)
-
-```sh
-python3 $PACK/tools/sf.py uml init          # derive initial policy.json from source
-python3 $PACK/tools/sf.py uml scan          # source + policy -> model.json
-python3 $PACK/tools/sf.py uml validate [--strict] [--policy-cycles] [--strict-unranked] [--proposal NAME]
-python3 $PACK/tools/sf.py uml metrics [--group-by segment|package|layer] [--json]
-python3 $PACK/tools/sf.py uml render        # self-contained viewer.html (Sugiyama + Main Sequence)
-python3 $PACK/tools/sf.py uml ls [--at PATH] [--violations] [--proposal NAME]
-python3 $PACK/tools/sf.py uml show ID
-python3 $PACK/tools/sf.py uml policy show|order|level|foreign|omit|edge-kind|propose ...
-```
-
-- **Agents never read `model.json` or `viewer.html` directly.** Use `uml ls`,
-  `uml show`, `uml metrics`, and `uml policy`.
-- `uml validate` enforces the Dependency Rule across all edge kinds (source
-  rank strictly smaller than target rank violates). `--strict` enables
-  `strict_unranked`, Tarjan SCC cycle detection, and SDP checks.
-- Proposals test what-if groupings without touching source:
-  ```sh
-  python3 $PACK/tools/sf.py uml policy propose flow "ingest,parse" "core,rules" "emit,sink"
-  python3 $PACK/tools/sf.py uml validate --proposal flow
-  ```
+- `metrics` computes Robert C. Martin package metrics (`Ca`, `Ce`, `I`, `Na`,
+  `Nc`, `A`, `D`). An isolated module has `I = None` and is skipped by SDP
+  instead of scoring a phantom `0.0`.
 
 ## Optional Native C/C++/GPU & Remote Target (`native`, `remote`)
 
 ```sh
 python3 $PACK/tools/sf.py native check [--remote <name>]
 python3 $PACK/tools/sf.py native audit <paths...> [--embedded] [--strict]
+python3 $PACK/tools/sf.py native arch [--strict] [--json] [path ...]
 python3 $PACK/tools/sf.py native abi <lib.so> [--remote <name>] [--require-symbol <sym>]
 python3 $PACK/tools/sf.py native run <ptxas|sanitizer|gst-leaks|nsys|ncu|tegrastats> [--remote <name>] -- <cmd...>
 python3 $PACK/tools/sf.py native soak [--duration 120] [--remote <name>] -- <cmd...>
 python3 $PACK/tools/sf.py remote list|probe|exec ...
 ```
 
-Only active when a task touches C/C++/GPU files (`native_mode` in `sf brief`; see
-[protocol/native-plugin.md](../protocol/native-plugin.md)). Pure Python tasks skip
-all native gates. Remotes marked `protected: true` block `sf remote exec` unless
-`--allow-protected` is passed.
+`native arch` is the C/C++ parity gate: it parses `#include "..."` edges across
+the configured `cpp_roots` (or explicit `--cpp-root` paths), reports Dependency
+Rule violations and Tarjan SCC cycles, and scores CRAP per function at the same
+`<= 10.0` threshold the Python side uses.
 
-## Install, Update, & Cleanup (`install`, `update`, `clean`)
+Only active when a task touches C/C++/GPU files (`native_mode` in `sf brief`; see
+[protocol/native-plugin.md](../protocol/native-plugin.md)). Pure Python tasks
+skip all native gates. Remotes marked `protected: true` block `sf remote exec`
+unless `--allow-protected` is passed.
+
+## Repo-Native Quality Contract (`export-contract`)
+
+```sh
+python3 $PACK/tools/sf.py export-contract [--project <p>] [--target <dir>] [--dry-run] [--include-standalone-gate] [--owner <handle>] [--json]
+```
+
+Writes the neutral contract into a project checkout: `AGENTS.md` (the
+engineering standard every harness reads, plus a one-screen pointer file for
+harnesses whose entry document has a fixed name), a `Makefile` with
+`check-fast` / `check`, `.pre-commit-config.yaml`, `.githooks/pre-push`
+(including the ratchet guard), `CODEOWNERS`, and — with
+`--include-standalone-gate` — a dependency-free `scripts/quality_gate.py`.
+
+Every generated file is branding-free and host-neutral, generated content never
+contains an absolute host path, and no CI configuration is ever emitted:
+enforcement is local, through hooks, pre-commit, `make check`, and `CODEOWNERS`
+review. `--dry-run` lists the planned paths and writes nothing.
+
+## Project Docs (`init-docs`)
+
+```sh
+python3 $PACK/tools/sf.py init-docs [--project <p>] [--target <dir>] \
+  [--only AGENTS.md|PROJECT.md] [--force] [--dry-run] [--json]
+```
+
+Writes `AGENTS.md` (cold-start read order, gate commands, protected paths,
+search rules) and `PROJECT.md` (environment and architecture record) into the
+project repository, tracked by git. Both names are ones the wider world already
+agrees on: agent harnesses read `AGENTS.md`, humans read `PROJECT.md`. Templates
+live in `templates/project/`, placeholders render from the pack config, and an
+existing file is never overwritten without `--force`.
+
+## Install & Cleanup (`install`, `clean`)
 
 - **Install:** `sf install inspect --root <path>` probes Python virtualenvs
   and native toolchains and writes `tmp/install-brief.md`; `sf install apply
-  --answers <json> [--dry-run]` writes untracked `config/pack.local.json` and
-  `PROJECT.md` cleanly without clobbering existing files (see
-  [INSTALL.md](../INSTALL.md)).
-- **Update:** `sf update check`, `diff`, `trial`, and `upstream` inspect
-  upstream vs local pack state without altering the repo (`upstream` audits
-  local pack improvements ready to push back); `sf update pick <paths...>
-  --yes` writes auto-backups under `local/backups/` and refuses dirty conflicts
-  unless `--force` is passed; `sf update apply --yes` fast-forwards cleanly, and
-  `sf update rollback` restores prior state.
-- **Cleanup:** `sf clean [--project <p>] [--boards] [--all] [--force] [--dry-run]`
-  refuses to delete unfinished boards under `local/boards/` unless `--force` is
-  passed.
+  --answers <json> [--scaffold] [--dry-run]` writes untracked
+  `config/pack.local.json` and `PROJECT.md` cleanly without clobbering existing
+  files (see [INSTALL.md](../INSTALL.md)).
+- **Cleanup:** `sf clean [--project <p>] [--all] [--force] [--dry-run]` removes
+  stale scratch under `tmp/<project>/`; `--all` also removes `tmp/wb/`
+  workbenches, `tmp/wt/` checkouts, and `tmp/.slots`.
 
 ## Not Here
 
-- **No git worktrees**, background daemons, or per-host adapters.
+- **Per-role branches, background daemons, or per-host adapters.**
 - **Mutation testing** (language and Gherkin) and external parser binaries.
-- **Note sections inside structural specs** (`Intent`/`Out Of Scope` belong on
-  the Swarm Board and in `.feature` files).
+- **CI configuration.** The exported contract runs on the developer's machine.
+- **Note sections inside structural specs** (`Intent`/`Out Of Scope` belong in
+  `.feature` files and in the task the planner hands to the worker).

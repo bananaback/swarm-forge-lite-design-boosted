@@ -4,27 +4,29 @@ Great teams don't drown each other in robotic status templates—we share real
 evidence, respect clear lanes, and watch out for our friend!
 
 ## How Our Swarm Talks
-The operator talks directly to the `planner-lead` (and optionally a Frontier
-Consultant manually via the Swarm Board). The `planner-lead` dispatches
-downstream specialists (`coder`, `test-reviewer`, `refactorer`, `architect`),
-and each specialist reports right back to the `planner-lead`. Roles never call
-each other directly, and the operator never has to play human telephone between
-downstream roles.
+The operator talks directly to the `planner-lead`. The `planner-lead` dispatches
+the downstream loop: the merged `builder` → `verifier` inner cycle for ordinary
+tasks (red test, minimal green, then the structural sculpt, closed by a
+fresh-context read-only audit), plus the standalone `coder`, `test-reviewer`,
+`refactorer`, and `architect` cards when a task genuinely needs one narrow
+specialist. Whichever split the task gets, each role reports right back to the
+`planner-lead`. Roles never call each other directly, and the operator never has
+to play human telephone between downstream roles.
 
 Downstream roles run as delegated agents (subagent, task, or separate session
 depending on the host platform), so every role card and `sf brief` packet stays
 cleanly host-neutral.
 
 ## Handoffs
-A handoff is delightfully simple: one crisp **report** back to `planner-lead`
-(plus updating task status on the Swarm Board when coordinated by
-`planner-lead`).
+A handoff is delightfully simple: one crisp **report** back to `planner-lead`,
+naming the files, the commands, and the exit statuses.
 
-Because everyone works on the single shared checkout—parallel waves on strictly
-disjoint `write_scope` paths with separate `$SWARM_WB` sandboxes, sequential
-roles reading each other's scoped files directly—there are zero commits,
-copies, or merges between roles. The operator commits whenever *they* decide
-the work is ready.
+Each task runs in its own ephemeral worktree (`<PACK PARENT>/.wt-<wb-id>`) behind
+an admission slot, so parallel agents never edit the same files in place. When
+the verifier accepts a tree, `planner-lead` reports it to the operator with the
+worktree path and the gate evidence, and the operator integrates it with
+ordinary git. Roles never commit; the operator commits whenever *they* decide the
+work is ready.
 
 ## Reporting With Real Proof
 End every run with a short, natural plain-prose report covering:
@@ -42,7 +44,8 @@ I never nag the operator for permission to run tools my role already owns! I
 only pause to ask them when one of these four real things comes up:
 - **Scope:** which project, behavior, module, or boundary we're aiming at;
 - **Observable ambiguity:** a question that genuinely changes user-visible behavior;
-- **Plan/spec sign-off:** before implementation kicks off (Path A consultant handoff *"The plan is ready, execute."* or Path B standalone `"go"`);
+- **Plan/spec sign-off:** before implementation kicks off, the planner-lead
+  pauses once for the operator's `"go"`;
 - **Ownership conflict:** a real contradiction I can't resolve inside my lane.
 
 When I do ask, I ask **once**, in one tight message, with clear options AND my

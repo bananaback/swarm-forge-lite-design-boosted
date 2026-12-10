@@ -9,12 +9,12 @@ import sys
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[2]
-for _p in (PACK, PACK / "tools" / "refactorer", PACK / "tools" / "umlview"):
+for _p in (PACK, PACK / "tools" / "refactorer"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 crapper_cli = importlib.import_module("crapper.cli")
-edn_loads = importlib.import_module("tools.umlview.edn").loads
+edn_loads = importlib.import_module("tools.metrics.baseline").loads_edn
 crap = importlib.import_module("tools.metrics.crap")
 
 

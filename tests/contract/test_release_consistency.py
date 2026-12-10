@@ -1,4 +1,9 @@
-"""Rule I7 — version, changelog and migrations move together."""
+"""Rule I7 — version and changelog move together.
+
+The former numbering test went with the directory of one-shot upgrade scripts
+and the custom updater that ran them: v3 upgrades the harness with plain git and
+the gates, so there is no second record to keep in step.
+"""
 
 from __future__ import annotations
 
@@ -19,10 +24,3 @@ def test_the_changelog_documents_the_current_version():
     changelog = (PACK / "CHANGELOG.md").read_text(encoding="utf-8")
 
     assert f"## {version}" in changelog
-
-
-def test_migrations_are_numbered_once_and_in_order():
-    files = sorted((PACK / "migrations").glob("*.py"))
-    numbers = [int(path.name.split("_", 1)[0]) for path in files]
-
-    assert numbers == list(range(1, len(numbers) + 1)), numbers

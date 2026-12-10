@@ -168,7 +168,7 @@ def _redirect_wb_artifacts(pack: Path, data: dict) -> dict:
         old_art = str((project / entry.get("artifacts_root", "tmp")).resolve())
         new_art = str(artifacts_dir(pack, entry, project))
         if old_art != new_art:
-            for key in ("gates", "gate_env", "umlview"):
+            for key in ("gates", "gate_env"):
                 if key in entry:
                     entry[key] = _replace_text(entry[key], old_art, new_art)
         entry["artifacts_root"] = new_art

@@ -20,7 +20,7 @@ COMMANDS = [
     ("tools/design/arch.py", ("runtime", "--help")),
     ("tools/design/arch.py", ("docs", "--help")),
     ("tools/design/arch.py", ("render", "--help")),
-    ("tools/umlview", ("--help",)),
+    ("tools/design/arch.py", ("check", "--help")),
 ]
 
 

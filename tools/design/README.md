@@ -2,8 +2,9 @@
 
 A spec is the structural engineering contract for one subsystem: how it is
 built, how calls or data flow through it, and how to extend it without breaking
-its boundaries. Behavioral intent is **not** here — it lives in the Swarm Board
-(`local/boards/<goal-id>/PLAN.md` + `tasks/*.json`) and `tests/features/*.feature`.
+its boundaries. Behavioral intent is **not** here — it lives in the Gherkin
+scenarios under `tests/features/*.feature` and in the dispatch message that hands
+the work to a role.
 
 ## The spec
 

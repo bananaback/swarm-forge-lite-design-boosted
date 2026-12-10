@@ -2,8 +2,16 @@
 
 The protocol and tool guides ship to every project and every host, so a project
 name, an absolute path, a host product, a language tool, or obsolete workflow
-advocacy (`rm -f`, git worktrees, editing tracked `config/pack.json`, raw host
-hacks) is a leak that makes the pack unusable elsewhere.
+advocacy (`rm -f`, editing tracked `config/pack.json`, raw host hacks) is a leak
+that makes the pack unusable elsewhere.
+
+**Git worktrees are no longer a leak.** This rule used to forbid mentioning
+them, because they were deliberately absent from the harness. v3 makes ephemeral
+local-NVMe worktrees the core parallelism mechanism (`.wt-<wb-id>`, paired
+with `fcntl` admission slots and the serial merge queue), so the general tier
+must be able to document them. The old ban was retired on 2026-12-10 rather than
+kept with double-negated prose, which would have passed the guard while
+confusing every reader. Every other rule is unchanged.
 """
 
 from __future__ import annotations
@@ -31,13 +39,8 @@ FORBIDDEN = {
     "legacy analyzer": r"\bbb\s+(--config|gherkin-)|\btree[-_]sitter",
     "raw codegraph": r"\bcodegraph\b",
     "continue dispatch hack": r'one word\s*[—-]\s*`?Continue`?|"Continue"',
-    "git worktree command": r"\bgit\s+worktree\s+(add|create|move|remove|prune|list)\b",
 }
 
-_WORKTREE_ALLOW = re.compile(
-    r"\b(no|never|zero|without|absent|ban|free|not|neither)\b|worktree-free",
-    re.IGNORECASE,
-)
 _PACK_JSON_ALLOW = re.compile(
     r"\b(legacy|never|do not|deprecated|fallback|local|only)\b",
     re.IGNORECASE,
@@ -100,10 +103,6 @@ def _hits(path: Path) -> list[str]:
                     f"{_label(path)}:{line_number}: {label} "
                     f"{match.group(0)!r} — {sentence[:80]}"
                 )
-        if re.search(r"\bworktrees?\b", sentence, re.IGNORECASE) and not _WORKTREE_ALLOW.search(sentence):
-            found.append(
-                f"{_label(path)}:{line_number}: worktree advocacy — {sentence[:80]}"
-            )
         if re.search(r"config/pack\.json", sentence, re.IGNORECASE) and not _PACK_JSON_ALLOW.search(sentence):
             found.append(
                 f"{_label(path)}:{line_number}: primary/edit pack.json instruction — {sentence[:80]}"
@@ -117,15 +116,48 @@ def test_the_general_tier_names_no_project_host_or_toolchain():
     assert not problems, "leaks in the general tier:\n" + "\n".join(problems)
 
 
+def test_worktrees_may_now_be_documented(tmp_path):
+    """The v3 reversal is deliberate: worktree guidance must not be a leak.
+
+    This test pins the retired rule so a future reader cannot silently restore
+    it. v3 makes ephemeral worktrees the parallelism mechanism, so the general
+    tier has to be able to explain them plainly.
+    """
+    doc = tmp_path / "worktrees.md"
+    doc.write_text(
+        "Create an ephemeral worktree per task with git worktree add.\n"
+        "Each agent edits its own worktree under .wt-<wb-id>.\n",
+        encoding="utf-8",
+    )
+
+    assert _hits(doc) == []
+
+
+def test_the_worktree_retirement_did_not_weaken_the_other_rules(tmp_path):
+    """Removing one rule must not have loosened the rest."""
+    leaked = tmp_path / "leaked.md"
+    leaked.write_text(
+        "Run the tests in /home/me/project for deepstream with pytest.\n",
+        encoding="utf-8",
+    )
+
+    problems = _hits(leaked)
+
+    assert len(problems) == 3, problems
+    assert any("absolute path" in p for p in problems)
+    assert any("project name" in p for p in problems)
+    assert any("language tool" in p for p in problems)
+
+
 def test_a_negation_split_by_a_line_break_still_reads_as_a_denial(tmp_path):
     """Rule 33 judges what a sentence says, not where a paragraph wraps."""
     wrapped = tmp_path / "wrapped.md"
     wrapped.write_text(
-        "Run gates on a board)—**zero git\n"
-        "worktrees**!\n"
-        "\n"
         "- Read only. Never edit tracked\n"
-        "  `config/pack.json`.\n",
+        "  `config/pack.json`.\n"
+        "\n"
+        "- Do not write the file\n"
+        "  `config/pack.json` by hand.\n",
         encoding="utf-8",
     )
 
@@ -136,18 +168,18 @@ def test_a_leak_split_by_a_line_break_is_still_caught(tmp_path):
     """Joining continuations must not let a real leak hide behind a wrap."""
     wrapped = tmp_path / "wrapped_leak.md"
     wrapped.write_text(
-        "Then run git worktree\n"
-        "add to isolate the branch.\n"
-        "\n"
         "Next, edit\n"
-        "config/pack.json to register the project.\n",
+        "config/pack.json to register the project.\n"
+        "\n"
+        "Then run\n"
+        "pytest for the project.\n",
         encoding="utf-8",
     )
 
     problems = _hits(wrapped)
 
-    assert any("worktree advocacy" in p for p in problems)
     assert any("pack.json" in p for p in problems)
+    assert any("language tool" in p for p in problems)
 
 
 def test_one_bullet_cannot_shelter_another(tmp_path):
@@ -155,14 +187,14 @@ def test_one_bullet_cannot_shelter_another(tmp_path):
     bullets = tmp_path / "bullets.md"
     bullets.write_text(
         "- Never edit tracked `config/pack.json`.\n"
-        "- Add worktrees for parallel waves.\n",
+        "- Then run pytest to verify.\n",
         encoding="utf-8",
     )
 
     problems = _hits(bullets)
 
     assert len(problems) == 1
-    assert "worktree advocacy" in problems[0]
+    assert "language tool" in problems[0]
 
 
 def test_the_guard_would_catch_a_leak(tmp_path):
@@ -177,7 +209,7 @@ def test_the_guard_would_catch_a_leak(tmp_path):
 def test_the_guard_catches_host_and_obsolete_workflow_leaks(tmp_path):
     leaked = tmp_path / "obsolete.md"
     leaked.write_text(
-        "Use gemini or codex with git worktree add and edit config/pack.json.\n"
+        "Use gemini or codex and edit config/pack.json.\n"
         "Run rm -f tmp/out.json and codegraph explore foo.\n",
         encoding="utf-8",
     )
@@ -185,7 +217,6 @@ def test_the_guard_catches_host_and_obsolete_workflow_leaks(tmp_path):
     problems = _hits(leaked)
 
     assert any("host product" in p for p in problems)
-    assert any("git worktree command" in p for p in problems)
     assert any("pack.json" in p for p in problems)
     assert any("stale rm -f" in p for p in problems)
     assert any("raw codegraph" in p for p in problems)

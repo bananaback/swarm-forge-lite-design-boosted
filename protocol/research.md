@@ -21,7 +21,7 @@ whole swarm rock-solid ground truth!!
   - Performance, resource, or hardware constraints calling for real lever
     discovery, upgrades/migrations, licensing/compatibility checks, or
     architecture trade-offs.
-  - Explicit operator request or task `research` field set (`research` in brief).
+  - Explicit operator request, or the planner asked for research before a wave.
 - **Skip cleanly when:** purely internal refactors, obvious local logic bugs,
   test hardening over known internals, pinned config edits, or standard-library code.
 
@@ -92,11 +92,15 @@ Most gnarly tasks mix **1–2** of these five gaps—match posture to the real g
   record version and date!
 
 ## 6. Compact `RESEARCH.md` Evidence Contract
-Save verified gold to `local/boards/<goal-id>/RESEARCH.md` (swept clean on
-`sf board clean`):
+Save verified gold to `RESEARCH.md` in pack scratch — `<PACK>/tmp/<project>/`
+before a wave, or the task's workbench artifacts
+(`<PACK>/tmp/wb/<wb-id>/artifacts/RESEARCH.md`) during one — and put what changed
+the plan into the report and the task dispatch. It is ephemeral working
+evidence, so anything a future reader must rely on belongs in the project's spec
+or design doc instead:
 
 ```markdown
-# Research: <goal-id>
+# Research: <task>
 
 ## Epistemic Gaps & Local Grounding
 - gaps: <verification | diagnosis | exploration | optimization | boundary>
@@ -107,10 +111,10 @@ Save verified gold to `local/boards/<goal-id>/RESEARCH.md` (swept clean on
 - dead_ends_ruled_out: <hypotheses or sources eliminated>
 
 ## Verified Contracts & Facts
-- <signature, flag, invariant, or root cause> — [Source, version/date](<url-or-local-path>) (Tier 1|2)
+- <signature, flag, invariant, or root cause> — source + version/date + link (Tier 1|2)
 
 ## Disconfirming Checks & Known Pitfalls
-- <breaking change, deprecation, concurrency/resource caveat, upstream bug> — [Source](<url>)
+- <breaking change, deprecation, concurrency/resource caveat, upstream bug> — source + link
 
 ## Decision / Trade-off Matrix (if comparing options or levers)
 - chosen: <option + objective criteria won>

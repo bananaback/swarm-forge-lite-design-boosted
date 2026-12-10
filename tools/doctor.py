@@ -25,8 +25,20 @@ PACK = Path(__file__).resolve().parents[1]
 if str(PACK / "tools" / "shared") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "shared"))
 
+if str(PACK / "tools") not in sys.path:
+    sys.path.insert(0, str(PACK / "tools"))
+
 import packconfig
 import packschema
+import slots
+
+# A project tree on a FUSE/SSHFS mount is the one layout the v3 worktree model
+# cannot use: `git worktree add` writes thousands of small files, and every gate
+# reads them back. Warn by default; fail once `worktree_mode` says the operator
+# actually intends to run worktrees there.
+NETWORK_FS_PREFIXES = ("fuse", "nfs", "cifs", "smbfs", "9p")
+
+PROC_MOUNTS = Path("/proc/mounts")
 
 
 def _row(status: str, text: str) -> tuple[str, str]:
@@ -169,6 +181,143 @@ def _toolchains(
     return rows, active_tc
 
 
+def _mount_table(mounts: Path) -> list[tuple[str, str]]:
+    """``(mountpoint, fstype)`` pairs from ``/proc/mounts``; ``[]`` when unreadable.
+
+    Octal escapes in the kernel's mount table (a space in a path becomes
+    ``\\040``) are decoded so a mountpoint still compares to a real path.
+    """
+    try:
+        text = mounts.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    table: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        mountpoint = (
+            fields[1].encode("utf-8")
+            .decode("unicode_escape")
+            .encode("latin-1", errors="replace")
+            .decode("utf-8", errors="replace")
+        )
+        table.append((mountpoint, fields[2]))
+    return table
+
+
+def _stat_fs_type(path: Path) -> str:
+    """Fallback for hosts without ``/proc/mounts`` (BSD/macOS ``stat -f %T``)."""
+    for args in (["stat", "-f", "-c", "%T", str(path)], ["stat", "-f", "%T", str(path)]):
+        try:
+            result = subprocess.run(
+                args, capture_output=True, text=True, check=False
+            )
+        except OSError:
+            continue
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    return ""
+
+
+def _fstype(path: Path) -> str:
+    """The filesystem type holding *path*, by longest matching mountpoint."""
+    resolved = path.resolve()
+    best_mount, best_type = "", ""
+    for mountpoint, fstype in _mount_table(PROC_MOUNTS):
+        try:
+            resolved.relative_to(mountpoint)
+        except ValueError:
+            continue
+        if len(mountpoint) >= len(best_mount):
+            best_mount, best_type = mountpoint, fstype
+    return best_type or _stat_fs_type(resolved)
+
+
+def _filesystem_rows(project: Path | None, entry: dict) -> list[tuple[str, str]]:
+    """Block (or warn about) a project tree living on a network/FUSE mount."""
+    if project is None:
+        return []
+    fstype = _fstype(project)
+    if not fstype:
+        return [_row("warn", f"filesystem: type unknown for {project}")]
+    label = f"filesystem: {fstype} at {project}"
+    if not fstype.lower().startswith(NETWORK_FS_PREFIXES):
+        return [_row("ok", label)]
+    if entry.get("worktree_mode"):
+        return [
+            _row(
+                "fail",
+                f"{label} — worktree_mode needs a local disk; "
+                "set worktree_mode false or point project_root at local NVMe",
+            )
+        ]
+    return [
+        _row(
+            "warn",
+            f"{label} — network filesystem: gates are slow and worktree_mode "
+            "must stay off",
+        )
+    ]
+
+
+def _expand_entry_value(value: str, pack: Path, entry: dict, project: Path | None) -> str:
+    """Expand the config tokens a project entry may carry."""
+    text = _expand_tc_value(value, pack, project)
+    if project is not None:
+        artifacts = packconfig.artifacts_dir(pack, entry, project)
+        text = text.replace("<ARTIFACTS>", str(artifacts))
+    return text
+
+
+def _shared_venv_rows(
+    pack: Path, entry: dict, project: Path | None
+) -> list[tuple[str, str]]:
+    """Verify ``shared_venv`` when configured: every worktree links to it."""
+    raw = str(entry.get("shared_venv") or "").strip()
+    if not raw:
+        return [_row("ok", "shared_venv: not configured (per-project .venv is used)")]
+    path = Path(_expand_entry_value(raw, pack, entry, project)).expanduser()
+    if not path.is_dir():
+        return [
+            _row(
+                "fail",
+                f"shared_venv: {path} is missing — create it or fix shared_venv",
+            )
+        ]
+    return [_row("ok", f"shared_venv: {path}")]
+
+
+def _admission_rows(pack: Path, config: dict) -> list[tuple[str, str]]:
+    """The admission slot directory must be writable, or every gate blocks."""
+    limits = slots.limits_from_config(config)
+    slot_dir = pack / "tmp" / ".slots"
+    probe = slot_dir
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    writable = probe.is_dir() and os.access(probe, os.W_OK)
+    detail = (
+        f"admission slots: {slot_dir} "
+        f"(fast {limits['max_fast_gates']}, heavy {limits['max_heavy_gates']})"
+    )
+    if writable:
+        return [_row("ok", detail)]
+    return [_row("fail", f"{detail} — not writable under {probe}")]
+
+
+def _parallel_rows(toolchain: dict) -> list[tuple[str, str]]:
+    """``pytest-xdist`` is an accelerator, never a requirement."""
+    python_exe = toolchain.get("python")
+    found = _python_has_module(python_exe, "xdist")
+    return [
+        _row(
+            "ok" if found else "warn",
+            "pytest-xdist: "
+            + ("available" if found else "missing (advisory: gates run serially)"),
+        )
+    ]
+
+
 def _git(pack: Path) -> list[tuple[str, str]]:
     if not (pack / ".git").exists():
         return [_row("warn", "git: this pack is not a checkout; update checks skipped")]
@@ -203,7 +352,8 @@ def _git(pack: Path) -> list[tuple[str, str]]:
             rows.append(
                 _row(
                     "warn",
-                    f"git: {behind} commit(s) behind origin; run tools/update.py check",
+                    f"git: {behind} commit(s) behind origin; "
+                    "review the upstream diff before continuing",
                 )
             )
         if int(ahead):
@@ -307,6 +457,10 @@ def run(pack: Path, config: dict, name: str) -> list[tuple[str, str]]:
                 target = f"{rcfg.get('host', '?')}{':' + str(container) if container else ''}"
                 rows.append(_row("ok", f"remote {rname}{marker}: {target}{guard}"))
     rows.extend(_project_rows(pack, entry, name))
+    rows.extend(_filesystem_rows(project, entry))
+    rows.extend(_shared_venv_rows(pack, entry, project))
+    rows.extend(_admission_rows(pack, config))
+    rows.extend(_parallel_rows(active_tc))
     rows.extend(_git(pack))
     return rows
 

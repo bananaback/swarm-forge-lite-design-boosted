@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -15,19 +13,12 @@ if str(PACK / "tools" / "design") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "design"))
 if str(PACK / "tests") not in sys.path:
     sys.path.insert(0, str(PACK / "tests"))
-if str(PACK / "tools" / "umlview") not in sys.path:
-    sys.path.insert(0, str(PACK / "tools" / "umlview"))
-
 from conftest import import_arch
 
 arch = import_arch()
 import class_model
-import metrics as uml_metrics
 import overlay
-import policy as uml_policy
 import runtime_view
-import scan as uml_scan
-from model import Edge, Model, Node, Op
 
 from tools.arch.metrics import (
     format_metrics_table,
@@ -225,10 +216,14 @@ def test_robert_c_martin_metrics_zones_and_sdp(tmp_path: Path):
     report = package_metrics(res, prefix="sys")
     pkgs = report["packages"]
 
-    # Isolated package: Ca=0, Ce=0 -> I=0.0
+    # Isolated package: Ca=0, Ce=0 -> instability is undefined, not 0.0.
+    # A group nothing depends on and that depends on nothing is not "maximally
+    # stable"; there is no ratio to compute, so the value is None (N/A) and the
+    # distance from the main sequence is undefined with it.
     assert pkgs["isolated"]["ca"] == 0
     assert pkgs["isolated"]["ce"] == 0
-    assert pkgs["isolated"]["instability"] == 0.0
+    assert pkgs["isolated"]["instability"] is None
+    assert pkgs["isolated"]["distance"] is None
 
     # domain: 2 incoming (middle, adapters), 0 outgoing -> I=0.0, Na=1, Nc=2 -> A=0.5, D=0.5
     assert pkgs["domain"]["ca"] == 2
@@ -276,18 +271,14 @@ def test_sdp_violation_and_dependency_rule_all_edge_kinds(tmp_path: Path):
 
     # Dependency rule applies to ALL edge kinds (no exemption for association/implements).
     edges = [
-        Edge(src="inner.a", dst="outer.b", kind="association"),
-        Edge(src="inner.a", dst="outer.c", kind="implements"),
+        ("inner.a", "outer.b", "association"),
+        ("inner.a", "outer.c", "implements"),
     ]
     viols = check_dependency_rule(edges, [["inner"], ["outer"]])
-    assert len(viols) == 2
-
-    # Policy.validate with all_kinds=True catches non-dependency edges; default preserves selftest.
-    nodes = [Node(id=n, ns=n, name=n) for n in ("inner.a", "outer.b", "outer.c")]
-    assert (
-        len(uml_policy.validate(nodes, edges, [["inner"], ["outer"]], all_kinds=True))
-        == 2
-    )
+    assert viols == [
+        ("inner.a", "outer.b", "association"),
+        ("inner.a", "outer.c", "implements"),
+    ]
 
 
 def test_cross_subsystem_core_to_shell_and_tarjan_adp_with_dependency(tmp_path: Path):
@@ -314,7 +305,7 @@ def test_cross_subsystem_core_to_shell_and_tarjan_adp_with_dependency(tmp_path: 
     assert [format_cycle(c) for c in cycles] == ["A -> B -> C -> A"]
 
 
-def test_policy_additive_fields_and_write_preserves_hierarchical(tmp_path: Path):
+def test_strict_unranked_forbidden_foreign_and_architecture_validation(tmp_path: Path):
     root = _write_tree(
         tmp_path / "app",
         {
@@ -338,23 +329,6 @@ def test_policy_additive_fields_and_write_preserves_hierarchical(tmp_path: Path)
     )
     assert check_unranked(res.modules, [["domain"]], prefix="app") == ["loose.extra"]
     assert check_forbid_foreign(res, {"domain": ["fastapi"]}, prefix="app")
-
-    pol_path = tmp_path / "policy.json"
-    pol = uml_policy.Policy(
-        title="demo",
-        hierarchical=True,
-        strict_unranked=True,
-        forbid_foreign_in={"domain": ["fastapi"]},
-        check_cycles=True,
-        sdp_check=True,
-    )
-    pol.write(pol_path)
-    reloaded = uml_policy.Policy.read(pol_path)
-    assert reloaded.hierarchical is True
-    assert reloaded.strict_unranked is True
-    assert reloaded.forbid_foreign_in == {"domain": ["fastapi"]}
-    assert reloaded.check_cycles is True
-    assert reloaded.sdp_check is True
 
 
 def test_design_bugfixes_remove_edge_docs_multispec_runtime_zones_and_overlay(
@@ -457,137 +431,6 @@ def test_design_bugfixes_remove_edge_docs_multispec_runtime_zones_and_overlay(
     html = rt_out.read_text(encoding="utf-8")
     assert "design/runtime.json" in html
     assert "architecture/&lt;project&gt;" not in html
-
-
-def test_umlview_bugfixes_merge_edges_orphan_foreign_and_metrics_namespaces(
-    tmp_path: Path,
-):
-    # 1. _merge_edges does not stamp violating=True unconditionally
-    merged = uml_scan._merge_edges([Edge(src="a", dst="b", kind="dependency")])
-    assert merged[0].violating is False
-
-    # 2. empty policy.foreign links foreign nodes instead of leaving orphans
-    root = _write_tree(
-        tmp_path / "app",
-        {
-            "__init__.py": "",
-            "mod.py": "import json\n\ndef f():\n    return json.dumps({})\n",
-        },
-    )
-    pol = uml_policy.Policy(title="t", root="app", foreign=[])
-    model = uml_scan.scan(root, pol)
-    assert "json" in model.foreign
-    assert any(e.src == "app.mod" and e.dst == "json" for e in model.edges)
-
-    # 3. metrics.py matches both Phase 1B relative namespaces and legacy dotted namespaces
-    crap_edn = tmp_path / "crap.edn"
-    crap_edn.write_text(
-        "{:entries ["
-        '  {:name "do_a", :namespace "app.mod.Worker", :complexity 2, :coverage 100.0, :crap 2.0}'
-        '  {:name "do_b", :namespace ".home.user.proj.app.mod.Worker", :complexity 3, :coverage 100.0, :crap 3.0}'
-        "]}\n",
-        encoding="utf-8",
-    )
-    m = Model(
-        title="t",
-        prefix="",
-        nodes=[
-            Node(
-                id="app.mod",
-                ns="app.mod",
-                name="mod",
-                ops=[Op(name="Worker.do_a"), Op(name="Worker.do_b")],
-            )
-        ],
-    )
-    matched = uml_metrics.attach(m, crap_edn, "app")
-    assert matched == 2
-    assert m.nodes[0].ops[0].crap == 2.0
-    assert m.nodes[0].ops[1].crap == 3.0
-
-
-def test_umlview_cli_live_validate_cached_and_metrics_subcommand(tmp_path: Path):
-    proj = tmp_path / "proj"
-    _write_tree(
-        proj / "app",
-        {
-            "__init__.py": "",
-            "inner/a.py": "from app.outer.b import B\nclass A:\n    pass\n",
-            "outer/b.py": "class B:\n    pass\n",
-        },
-    )
-    pol_path = proj / "policy.json"
-    pol_path.write_text(
-        json.dumps(
-            {
-                "title": "app",
-                "root": "app",
-                "prefix": "app",
-                "levels": [["inner"], ["outer"]],
-                "foreign": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    cfg_path = tmp_path / "pack.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "selector_env": "PACK_PROJECT",
-                "default_project": "demo",
-                "projects": {
-                    "demo": {
-                        "project_root": str(proj),
-                        "source_roots": ["app"],
-                        "umlview": {
-                            "policy": "policy.json",
-                            "out": str(tmp_path / "out"),
-                        },
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    env = dict(os.environ)
-    env["SWARM_CONFIG"] = str(cfg_path)
-    env.pop("PACK_PROJECT", None)
-
-    # Live validate catches inner -> outer WITHOUT running `scan` first!
-    res = subprocess.run(
-        [sys.executable, str(PACK / "tools" / "umlview"), "validate"],
-        cwd=PACK,
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert res.returncode == 1
-    assert "VIOLATION inner.a -> outer.b" in res.stdout
-
-    # umlview metrics works and prints Ca/Ce/I/A/D table
-    res_m = subprocess.run(
-        [sys.executable, str(PACK / "tools" / "umlview"), "metrics"],
-        cwd=PACK,
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert res_m.returncode == 0, res_m.stderr
-    assert "inner" in res_m.stdout and "outer" in res_m.stdout
-    assert "Ca" in res_m.stdout and "Ce" in res_m.stdout
-
-    # --cached requires model.json
-    res_cached = subprocess.run(
-        [sys.executable, str(PACK / "tools" / "umlview"), "validate", "--cached"],
-        cwd=PACK,
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-    assert res_cached.returncode != 0
 
 
 def test_class_model_scan_qualified_prevents_bare_name_collision(tmp_path: Path):
@@ -765,170 +608,6 @@ def test_arch_validate_cycles_unranked_and_forbid_foreign_variants(tmp_path: Pat
     assert any("forbidden foreign import" in p for p in problems)
     assert any("module cycle:" in p for p in problems)
     assert any("package cycle:" in p for p in problems)
-
-
-def test_umlview_model_metrics_and_scan_branches(tmp_path: Path):
-    import pytest
-    from model import (
-        Document,
-        Package,
-        Summary,
-        combined_grade,
-        crap_grade,
-        grade,
-        mutation_grade,
-        mutation_ratio,
-        validate_model,
-    )
-
-    # Empty scan dir raises FileNotFoundError
-    empty_dir = tmp_path / "empty"
-    empty_dir.mkdir()
-    with pytest.raises(FileNotFoundError):
-        uml_scan.scan(empty_dir, uml_policy.Policy(title="e", root="empty"))
-
-    # _module_name & _resolve_relative & _collapse & omit_edges
-    assert uml_scan._module_name("pkg", Path("__init__.py")) == "pkg"
-    assert uml_scan._resolve_relative("pkg.sub.mod", 2, "other") == "pkg.sub.other"
-    assert uml_scan._resolve_relative("pkg.sub.mod", 2, None) == "pkg.sub"
-    assert uml_scan._collapse({"urllib.request", "json"}, ["urllib"]) == ["urllib"]
-
-    src_root = _write_tree(
-        tmp_path / "src",
-        {
-            "__init__.py": "def init_fn():\n    return 1\n",
-            "mod.py": (
-                "import urllib.request\n"
-                "class Worker:\n"
-                "    def run(self):\n"
-                "        return 1\n"
-            ),
-        },
-    )
-    pol = uml_policy.Policy(
-        title="t",
-        root="src",
-        foreign=["urllib"],
-        omit_edges=[["src.mod", "urllib"]],
-    )
-    model = uml_scan.scan(src_root, pol)
-    assert not any(e.src == "src.mod" and e.dst == "urllib" for e in model.edges)
-
-    # uml_metrics with package="src" and attach_mutation (.json and .edn)
-    crap_edn = tmp_path / "crap.edn"
-    crap_edn.write_text(
-        "{:entries ["
-        '  {:name "init_fn", :namespace "src", :cc 1, :coverage 1.0, :crap 1.0}'
-        '  {:name "run", :namespace "mod.Worker", :complexity 2, :coverage 50.0, :crap 3.5}'
-        "]}\n",
-        encoding="utf-8",
-    )
-    m_src = Model(
-        title="t",
-        prefix="",
-        nodes=[
-            Node(id="__init__", ns="src", name="__init__", ops=[Op(name="init_fn")]),
-            Node(id="mod", ns="src.mod", name="mod", ops=[Op(name="Worker.run")]),
-            Node(id="other", ns="src.other", name="other", ops=[Op(name="f")]),
-        ],
-    )
-    assert uml_metrics.attach(m_src, crap_edn, "src") == 2
-
-    # Missing mutate dir
-    assert uml_metrics.attach_mutation(m_src, tmp_path / "no_mutate", "src") == 0
-    assert m_src.mutation_present is False
-
-    mut_dir = tmp_path / "mutate"
-    mut_dir.mkdir()
-    (mut_dir / "mod.json").write_text(
-        json.dumps(
-            {
-                "namespace": "mod",
-                "forms": [
-                    {
-                        "id": "mod/Worker.run",
-                        "killed": 3,
-                        "survived": 1,
-                        "uncovered": 0,
-                        "sites": 4,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (mut_dir / "bad.edn").write_text("{corrupt", encoding="utf-8")
-    assert uml_metrics.attach_mutation(m_src, mut_dir, "src") == 1
-    assert m_src.mutation_present is True
-    assert m_src.nodes[1].killed == 3
-    assert m_src.nodes[2].mut_gap == 1
-
-    # model.py serialization, validation errors, and grading math
-    bad_model = Model(
-        title="bad",
-        prefix="",
-        mode="packages",
-        packages=[
-            Package(
-                id="p1",
-                label="",
-                classes=[
-                    Node(
-                        id="c1",
-                        ns="c1",
-                        name="C1",
-                        coverage=1.5,
-                        cc=-1,
-                        ops=[Op(name="op", coverage=-0.1)],
-                    ),
-                    Node(id="c1", ns="c1", name="C1"),
-                ],
-            )
-        ],
-        edges=[Edge(src="missing_src", dst="missing_dst", type_only=True, lazy=True)],
-        arch_metrics={"summary": {}},
-    )
-    errs = validate_model(bad_model)
-    assert any("duplicate class id" in e for e in errs)
-    assert any("coverage out of range on c1:" in e for e in errs)
-    assert any("negative cc" in e for e in errs)
-    assert any("package needs a label" in e for e in errs)
-    assert any("edge from unknown class" in e for e in errs)
-
-    doc_path = tmp_path / "out" / "doc.json"
-    doc = Document(title="Doc", diagrams=[bad_model])
-    doc.to_path(doc_path)
-    reloaded = Document.read(doc_path)
-    assert reloaded.diagrams[0].edges[0].type_only is True
-    assert reloaded.diagrams[0].edges[0].lazy is True
-
-    m_path = tmp_path / "out" / "single.json"
-    bad_model.to_path(m_path)
-    assert Model.read(m_path).arch_metrics == {"summary": {}}
-    assert Document.read(m_path).diagrams[0].title == "bad"
-
-    assert uml_metrics.summarize([]) is None
-    from model import combine
-
-    assert combine([]) is None
-    pooled = combine(
-        [
-            Summary(n=2, mu=2.0, sigma=0.0, max=2.0),
-            Summary(n=2, mu=4.0, sigma=0.0, max=4.0),
-        ]
-    )
-    assert pooled is not None and pooled.n == 4 and pooled.mu == 3.0
-    assert crap_grade(None) == 1.0
-    assert crap_grade(1.0) == 10.0
-    assert crap_grade(10.0) > 1.0
-    assert grade(100.0) == 1.0
-    assert mutation_ratio(m_src.nodes[1]) == 3 / 4
-    assert mutation_grade(None) == 1.0
-    assert mutation_grade(0.7) == 1.0
-    assert mutation_grade(0.95) > 1.0
-    assert combined_grade(8.0, 6.0) == 7.0
-
-
 def test_design_arch_cli_metrics_audit_render_and_remove_edge(
     tmp_path: Path, monkeypatch, capsys
 ):

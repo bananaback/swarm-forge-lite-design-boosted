@@ -305,10 +305,7 @@ def _recommended_scaffold(name: str, top: Path) -> dict:
         "subsystems": [{"number": "01", "label": "core", "packages": ["core"]}],
         "acceptance_command": "",
         "artifacts_root": f"<PACK>/tmp/{name}",
-        "umlview": {
-            "policy": "design/policy.json",
-            "out": f"<PACK>/tmp/{name}/uml",
-        },
+        "policy_file": "design/policy.json",
         "scaffold": True,
     }
 
@@ -353,15 +350,12 @@ def detect(root: Path) -> dict:
             "python3 tests/acceptance/run_acceptance.py" if acceptance.is_file() else ""
         ),
         "artifacts_root": f"<PACK>/tmp/{top.name}",
-        "umlview": {
-            "policy": "design/policy.json",
-            "out": f"<PACK>/tmp/{top.name}/uml",
-        },
+        "policy_file": "design/policy.json",
     }
     certainties = {
         key: ("fact" if value else "missing") for key, value in entry.items()
     }
-    for key in ("design_root", "artifacts_root", "umlview"):
+    for key in ("design_root", "artifacts_root", "policy_file"):
         certainties[key] = "guess"
     questions = [key for key, value in certainties.items() if value == "missing"]
     siblings = _discover_siblings(top)

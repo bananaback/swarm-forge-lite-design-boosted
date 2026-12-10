@@ -74,7 +74,7 @@ def test_sf_help_and_no_args_and_unknown_flags(monkeypatch, capsys):
     assert "unknown command 'nonexistent'" in capsys.readouterr().err
 
 
-def test_sf_project_flag_forms_and_delegation(tmp_path, monkeypatch):
+def test_sf_project_flag_forms_and_delegation(tmp_path, monkeypatch, capsys):
     sf = _load_sf()
     seen: list[tuple[list[str], dict[str, str]]] = []
 
@@ -99,30 +99,33 @@ def test_sf_project_flag_forms_and_delegation(tmp_path, monkeypatch):
 
     for cmd in (
         "arch",
-        "uml",
-        "board",
+        "preflight",
+        "export-contract",
         "wb",
         "brief",
         "native",
         "remote",
         "install",
-        "update",
         "selftest",
     ):
         assert sf.main([cmd, "--help"]) == 0
         target_name = Path(seen[-1][0][1]).name
         assert target_name in {
             "arch.py",
-            "umlview",
-            "board.py",
+            "preflight.py",
+            "export_contract.py",
             "workbench.py",
             "brief.py",
             "native",
             "remote.py",
             "install.py",
-            "update.py",
             "selftest.py",
         }
+
+    # The retired commands are gone from the surface, not merely hidden.
+    for gone in ("uml", "update"):
+        assert sf.main([gone, "--help"]) == 2
+        assert f"unknown command '{gone}'" in capsys.readouterr().err
 
 
 def test_sf_delegate_missing_target_help_and_error(tmp_path, monkeypatch, capsys):
@@ -269,38 +272,20 @@ def test_sf_clean_dry_run_targeted_and_all(tmp_path, monkeypatch, capsys):
     assert sf.main(["clean", "--project", "unknown"]) == 0
     assert "clean: nothing to remove" in capsys.readouterr().out
 
-    # Clean all without --project: removes other/probe and tmp/wb, leaves uvcache
-    _write(pack / "local" / "boards" / "g1" / "board.json", "{}")
+    # Clean all without --project: removes other/probe, tmp/wb and tmp/wt,
+    # keeps unrelated local state and the uv cache.
     _write(pack / "local" / "keep.md", "# keep\n")
-    assert sf.main(["clean", "--boards", "--dry-run"]) == 0
+    _write(pack / "tmp" / "wt" / "wt-1" / "file.txt", "x")
+    assert sf.main(["clean", "--all", "--dry-run"]) == 0
     assert "would remove:" in capsys.readouterr().out
-    assert (pack / "local" / "boards" / "g1").exists()
+    assert (pack / "tmp" / "wt" / "wt-1").exists()
 
-    assert sf.main(["clean", "--boards"]) == 0
-    assert not (pack / "local" / "boards").exists()
-    assert (pack / "local" / "keep.md").is_file()
-
-    _write(pack / "local" / "boards" / "g2" / "board.json", "{}")
     assert sf.main(["clean", "--all"]) == 0
     assert not (pack / "tmp" / "other" / "probe").exists()
     assert not (pack / "tmp" / "wb").exists()
-    assert not (pack / "local" / "boards").exists()
+    assert not (pack / "tmp" / "wt").exists()
     assert (pack / "local" / "keep.md").is_file()
     assert (pack / "tmp" / "uvcache" / "cached").is_file()
-
-    # Unfinished tasks under local/boards/ warn on --dry-run, refuse without --force, remove with --force
-    _write(pack / "local" / "boards" / "g3" / "board.json", "{}")
-    _write(
-        pack / "local" / "boards" / "g3" / "tasks" / "T01.json",
-        '{"status": "in_progress"}',
-    )
-    assert sf.main(["clean", "--boards", "--dry-run"]) == 0
-    assert "1 unfinished" in capsys.readouterr().err
-    assert sf.main(["clean", "--boards"]) == 1
-    assert "pass --force" in capsys.readouterr().err
-    assert (pack / "local" / "boards" / "g3").is_dir()
-    assert sf.main(["clean", "--boards", "--force"]) == 0
-    assert not (pack / "local" / "boards").exists()
 
 
 @pytest.mark.parametrize("bad_args", [["spec"], ["spec", "unknown"]])
@@ -324,8 +309,8 @@ def test_sf_trailing_project_flag_forwarded_via_env_before_double_dash(
     monkeypatch.setattr(subprocess, "call", fake_call)
     monkeypatch.delenv("PACK_PROJECT", raising=False)
 
-    assert sf.main(["uml", "validate", "--strict", "--project", "alpha"]) == 0
-    assert seen[-1][0][2:] == ["validate", "--strict"]
+    assert sf.main(["arch", "check", "--strict", "--project", "alpha"]) == 0
+    assert seen[-1][0][2:] == ["check", "--strict"]
     assert seen[-1][1]["PACK_PROJECT"] == "alpha"
 
     assert (
@@ -344,5 +329,5 @@ def test_sf_trailing_project_flag_forwarded_via_env_before_double_dash(
     assert seen[-1][0][2:] == ["unit", "--", "--project", "kept-literal"]
     assert seen[-1][1]["PACK_PROJECT"] == "beta"
 
-    assert sf.main(["uml", "validate", "--project"]) == 2
+    assert sf.main(["arch", "check", "--project"]) == 2
     assert "--project requires a value" in capsys.readouterr().err

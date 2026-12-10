@@ -43,7 +43,6 @@ PIPELINE = (PROJECT / _CLASS_ROOT).resolve() if _CLASS_ROOT else APP
 DOCS = (PROJECT / CFG.get("docs_root", "docs")).resolve()
 SPECS: dict = dict(CFG.get("specs", {}))
 ARTIFACTS = packconfig.artifacts_dir(PACK, CFG, PROJECT)
-UMLVIEW: dict = CFG.get("umlview", {})
 
 # (number, label, packages[, layer]) per subsystem; the class view renders one
 # tab and one spec per entry, and the layer removes the "must be named shell"
@@ -74,7 +73,11 @@ else:
 
 ARCHITECTURE = DESIGN_DIR
 
-_POLICY = UMLVIEW.get("policy")
+# The policy file: `policy_file` in the project entry wins; a project that has
+# not adopted `design_root` keeps reading the pre-split `umlview.json` it always
+# had (last resort, never migrated away from under the operator); everything else
+# reads `<design_root>/policy.json`.
+_POLICY = str(CFG.get("policy_file") or "").strip()
 if _POLICY:
     POLICY = (PROJECT / _POLICY).resolve()
 elif LEGACY_DESIGN:

@@ -4,7 +4,7 @@ Drop this pack inside or alongside any workspace, then point an agent at `@INSTA
 
 ---
 
-## Part 1 — Autonomous Agent Onboarding (One-File Entrypoint)
+## Part 1 — Autonomous Agent Setup (One-File Entrypoint)
 
 Never assume or search for any external project name outside this workspace. Inspect **only** the operator's target directory (default `..` when this pack was cloned inside a new or existing workspace folder), pause **once** at Step 2 for confirmation, then install, configure, and prove `sf doctor` exits `0`.
 
@@ -36,7 +36,7 @@ Never assume or search for any external project name outside this workspace. Ins
 
    `apply` creates/updates untracked `config/pack.local.json`, renders missing `design/{runtime,overlay,policy}.json` files, creates `tmp/<name>`, renders `PROJECT.md` from `PROJECT.md.example` (if missing), verifies `.gitignore`, and (with `--scaffold`) creates starter source, smoke test, and structural spec files.
 
-5. **Populate `PROJECT.md` & Optional Workspace Pointer.** Fill any remaining environment facts in untracked `PROJECT.md` (host OS/arch, virtualenvs, source/doc/test trees, constraints, remotes) so zero template placeholders remain. If the workspace root has an agent instruction file without a Cold Start pointer yet, offer to add a short pointer referencing `<pack>/README.md` → `constitution.md` → `PROJECT.md` → `config/pack.local.json`.
+5. **Populate `PROJECT.md` & Optional Workspace Pointer.** Fill any remaining environment facts in untracked `PROJECT.md` (host OS/arch, virtualenvs, source/doc/test trees, constraints, remotes) so zero template placeholders remain. For the tracked pair that belongs inside the project repository, run `python3 tools/sf.py init-docs` — it writes `AGENTS.md` and `PROJECT.md` there from `templates/project/` and never overwrites an existing file without `--force`. If the workspace root has an agent instruction file without a Cold Start pointer yet, offer to add a short pointer referencing `<pack>/README.md` → `constitution.md` → `PROJECT.md` → `config/pack.local.json`.
 
 6. **Prove Health & Hand Over.** Run and verify all pass cleanly:
 
@@ -49,12 +49,11 @@ Never assume or search for any external project name outside this workspace. Ins
    git status --short
    ```
 
-   Inside the pack, `git status --short` must stay empty after a clean install. Report what was created/installed, any non-blocking warnings, and finish with the standard warm-up sentences:
+   Inside the pack, `git status --short` must stay empty after a clean install. Report what was created/installed and any non-blocking warnings, then hand over with the standard warm-up sentence:
 
    - Planner-Lead: `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
-   - Optional Consultant: `"Hello consultant, read <pack>/protocol/consultant.md to warm up your context and tell me when you are ready."`
 
-Never guess paths, never edit tracked legacy `config/pack.json`, never overwrite existing `design/` or `PROJECT.md` files, and never use git worktrees.
+Never guess paths, never edit tracked legacy `config/pack.json`, and never overwrite an existing `design/` or `PROJECT.md` file. Parallel work runs in ephemeral worktrees under `<PACK PARENT>/.wt-<wb-id>`, so the checkout you install into is never the tree an agent edits.
 
 ---
 
@@ -80,15 +79,17 @@ Fill in untracked `PROJECT.md` with your host, toolchain, and constraint notes. 
 
 ## Part 3 — Selective Sync & Updates
 
-To pull upstream improvements safely (or prepare local harness improvements to push back) without overwriting local changes blindly, use `sf update`:
+The pack is a plain git checkout, so syncing is git plus the gates. There is no separate updater to trust or to learn:
 
 ```sh
-python3 tools/sf.py update check                  # fetch + list upstream commits by risk
-python3 tools/sf.py update diff                   # inspect exact unified upstream diff
-python3 tools/sf.py update trial                  # disposable test against live project config
-python3 tools/sf.py update apply --yes            # clean fast-forward + rollback snapshot
-python3 tools/sf.py update pick <paths...> --yes  # selective pull with backup under local/backups/
-python3 tools/sf.py update upstream               # audit local ahead/dirty improvements to push back
+git fetch origin
+git log --oneline --stat HEAD..@{u}    # what is incoming, and which files it touches
+git diff HEAD..@{u}                    # read the exact change before taking it
+git merge --ff-only @{u}               # clean fast-forward when the tree is clean
+python3 tools/sf.py doctor             # must exit 0
+python3 tools/sf.py gate full          # must exit 0
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full selective-merge and upstream contribution workflow.
+When local harness edits are worth keeping, commit them on a branch, rebase onto `@{u}`, and resolve the conflicts by hand — save a patch under `local/backups/<timestamp>/` first so the step is reversible. To push an improvement back upstream, `git status --short` and `git log @{u}..HEAD` list what you have, `python3 tools/sf.py selftest --coverage` must be green, and only tracked harness files are staged (never `config/pack.local.json`, `PROJECT.md`, `local/`, or `tmp/`).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the invariants and the release procedure.

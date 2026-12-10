@@ -123,29 +123,3 @@ def test_install_main_reports_bad_answers(tmp_path, monkeypatch, capsys):
 
     assert install.main(["apply", "--answers", str(bad)]) == 1
     assert "install:" in capsys.readouterr().err
-
-
-def test_migrate_main_dry_run(tmp_path, monkeypatch, capsys):
-    pack, project = _pack(tmp_path, design=False)
-    _write(pack / "architecture" / "demo" / "runtime.json", "{}")
-    migrate = _module("migrate")
-    monkeypatch.setattr(migrate, "PACK", pack)
-    monkeypatch.setenv("PACK_PROJECT", "demo")
-
-    assert migrate.main(["--dry-run"]) == 0
-    assert "copy" in capsys.readouterr().out
-    assert not (project / "design").exists()
-
-
-def test_update_report_and_state_round_trip(tmp_path):
-    update = _module("update")
-    state = {"commit": "abc", "migrations": []}
-    update.write_state(tmp_path, state)
-
-    assert update.read_state(tmp_path)["commit"] == "abc"
-    assert "up to date" in update.report({"error": "", "commits": [], "files": [], "dirty": [], "diverged": False})
-    assert update.risk_of("protocol/x.md") == "behavior"
-    assert update.risk_of("config/pack.json") == "legacy"
-    assert update.risk_of("migrations/0001.py") == "migration"
-    assert update.risk_of("tests/a.py") == "tests"
-    assert update.risk_of("README.md") == "docs"

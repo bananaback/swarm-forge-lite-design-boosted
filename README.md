@@ -1,28 +1,24 @@
 # SwarmForge Lite
 
 A pure-Python 3.11+ stdlib, role-based engineering pipeline you drop into any
-project. Zero daemons, **zero git worktrees**, zero third-party parser binaries.
+project. Zero daemons, zero third-party parser binaries. Ephemeral git
+worktrees, a hard cap on expensive work, and integration by ordinary git.
 
 ```text
 operator
-  <-> consultant (optional) -> Swarm Board (local/boards/<goal-id>/)
-  -> planner-lead           plan, specs, .feature, wave dispatch
-  -> coder                  red/green unit + acceptance + implementation
-  -> test-reviewer          test verdict + mutation-honesty audit
-  -> refactorer             coverage, property tests, CRAP <= 10, DRY < 0.82
-  -> architect              Uncle Bob boundaries + terminal gate
-  -> operator
+  -> planner-lead           preflight, Wave 0 design lock, disjoint scopes, dispatch
+  -> builder                red test -> minimal green -> sculpt -> sf gate fast
+  -> verifier               fresh context, read-only: sf arch check + sf gate full
+  -> operator               integrates the reviewed worktree with git
 ```
 
-## Warm-Up Sentences
+## Warm-Up Sentence
 
-Both modes use a single warm-up sentence — wake the agent, let it reply ready,
-and give your request directly:
+One role uses a single warm-up sentence — wake the agent, let it reply ready, and
+give your request directly:
 
 - **Planner-Lead:**
   > `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
-- **Optional Frontier Consultant** (manual, ToS-safe handoff via Swarm Board):
-  > `"Hello consultant, read swarm-forge-lite/protocol/consultant.md to warm up your context and tell me when you are ready."`
 
 ## Cold Start
 
@@ -34,28 +30,70 @@ If you are an agent opening this pack for the first time:
    `constitution/articles/`: [engineering.md](constitution/articles/engineering.md),
    [workflow.md](constitution/articles/workflow.md), and
    [communication.md](constitution/articles/communication.md).
-3. Read `PROJECT.md`: the environment record (created from
-   [PROJECT.md.example](PROJECT.md.example), gitignored).
-4. Read [protocol/README.md](protocol/README.md) for the 5-role pipeline, order
+3. Read `PROJECT.md`: the environment record. `sf install` renders an untracked
+   copy at the pack root; `sf init-docs` writes the tracked pair (`AGENTS.md` and
+   `PROJECT.md`) into the project repo from
+   [templates/project/](templates/project/).
+4. Read [protocol/README.md](protocol/README.md) for the role pipeline, order
    rules, and gates.
-5. Read [protocol/planner-lead.md](protocol/planner-lead.md) to coordinate,
-   [protocol/consultant.md](protocol/consultant.md) for optional frontier
-   planning, or generate a task packet with `python3 tools/sf.py brief <role>
-   --board <goal-id> --task <task-id>`.
+5. Read [protocol/planner-lead.md](protocol/planner-lead.md) to plan and
+   dispatch, or generate a role packet with `python3 tools/sf.py brief <role>
+   --project <p> --wb <wb-id>`.
 6. Resolve project config from `config/pack.local.json` (with `SWARM_CONFIG`,
-   project-root `.swarmforge.json` layering, and legacy `config/pack.json`
+   project-root `.swarmforge.json` layering, and a legacy `config/pack.json`
    fallback). Never edit tracked `config/pack.json`. Run `python3 tools/sf.py
    arch env` to verify selection.
 7. Read [tools/README.md](tools/README.md) before running any command, and
    [tools/design/README.md](tools/design/README.md) when touching design specs or
    views.
 
+## Parallel Waves
+
+Two pack mechanisms carry parallel work, and one ordinary git step lands it.
+
+| Mechanism | Job | Command |
+|---|---|---|
+| Ephemeral worktree | isolate one worker's writes on local disk | `sf wb create <wb-id> --worktree [--base-ref <ref>]` |
+| Admission slot | cap the expensive work | automatic: every gate subprocess takes a pool slot |
+| Git integration | integrate the accepted tree | yours: commit, patch, cherry-pick, or fast-forward |
+
+**Worktrees.** Each worker gets `<PACK PARENT>/.wt-<wb-id>`, a detached checkout created
+from a base ref and removed on cleanup. The workbench exports one environment in
+front of it: `SWARM_WORKTREE` and `SWARM_WORKDIR` point at the worktree, and
+`VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`, `UV_CACHE_DIR`, and `CCACHE_DIR` point
+at the project's shared virtualenv and the pack's shared caches. Twenty
+worktrees therefore cost twenty thin trees and exactly one environment, not
+twenty copies. Mutating git calls are serialized by an `fcntl` lock under
+`tmp/.wtlock/`, so concurrent creates and removals cannot corrupt git metadata.
+
+**Admission.** `tools/slots.py` holds `fcntl` slots in two tiers: `fast`
+(default cap `6`, for `lint`, `format_check`, `unit`, `crap`, `dry`, `fast`) and
+`heavy` (default cap `2`, for `coverage`, `lcov`, `acceptance`, `full`,
+`property`, native builds). A gate that cannot get a slot waits
+`slot_wait_seconds` (default `300`) and then exits `75` with the holder set
+named. Twenty workers may be live; at most six cheap and two expensive gates
+actually burn CPU.
+
+**Integration is yours.** The pack never merges, rebases, or pushes for you. A
+worktree is a detached checkout, so an accepted task is still just a tree on
+disk until the operator takes it: commit it on a branch you own, apply it as a
+patch, cherry-pick it, or fast-forward it — whichever fits the repository. That
+is the whole integration story: ordinary git, on your terms, with no extra state
+for the pack to keep.
+
+**Why worktrees.** Keeping every worker on one checkout means one gate run at a
+time, half-finished edits sitting in the tree the next worker gates, and
+collisions prevented in advance by hand-written disjoint scopes. The answer here
+is to isolate the writes per worker and cap the expensive work with a real lock
+pool. Run `sf preflight` before a wave: it fails a plan that would put worktrees
+on FUSE/SSHFS or starve the disk.
+
 ## Install
 
 Clone this pack beside or inside a project, then point an agent at `@INSTALL.md`
-for autonomous one-file onboarding (inspects tree + tooling, asks once,
-installs approved dev packages, writes untracked `config/pack.local.json` and
-`PROJECT.md`, proves `sf doctor` exits `0`). Manual CLI path:
+for autonomous one-file setup (inspects tree + tooling, asks once, installs
+approved dev packages, writes untracked `config/pack.local.json`, proves
+`sf doctor` exits `0`). Manual CLI path:
 
 ```sh
 python3 tools/sf.py install inspect --root ../myproject
@@ -68,20 +106,6 @@ alongside detected Python/native tooling; [INSTALL.md](INSTALL.md) covers both
 the autonomous agent flow and the human-only path. `python3 tools/sf.py doctor`
 proves the result.
 
-## Update
-
-Never a blind overwrite:
-
-```sh
-python3 tools/sf.py update check                  # read-only upstream + local state by risk
-python3 tools/sf.py update diff [--risk <r>]      # unified diff against upstream
-python3 tools/sf.py update trial                  # disposable upstream test against live config
-python3 tools/sf.py update pick <paths...> --yes  # selective pull (auto-backup in local/backups/)
-python3 tools/sf.py update apply --yes            # clean fast-forward, migrations, gates
-python3 tools/sf.py update upstream               # audit local changes ready to push upstream
-python3 tools/sf.py update rollback               # restore prior commit and harness state
-```
-
 ## The Boundary
 
 A pack holds separate layers of state and never mixes them:
@@ -89,89 +113,126 @@ A pack holds separate layers of state and never mixes them:
 | Kind | Home | Versioned | Lost if pack wiped |
 |---|---|---|---|
 | harness: constitution, protocol, tools, guides | the pack | yes | re-clone |
-| workspace wiring: `config/pack.local.json`, `PROJECT.md` | the pack | no (gitignored) | cheap to recreate |
-| Swarm Boards: `local/boards/<goal-id>/` | the pack | no (gitignored) | ephemeral hot plans (cleaned on sign-off) |
-| project knowledge: `NN-*.md`, `.feature`, `design/` | the project repo | yes, by project | no |
-| workbench & scratch: `tmp/wb/<wb-id>/`, `tmp/<project>/` | pack scratch | no (gitignored) | re-run gates |
+| workspace wiring: `config/pack.local.json`, the untracked copy of `PROJECT.md` | the pack | no (gitignored) | cheap to recreate |
+| project knowledge: `AGENTS.md`, tracked `PROJECT.md`, `NN-*.md`, `.feature`, `design/` | the project repo | yes, by project | no |
+| workbenches, worktrees & scratch: `tmp/wb/<wb-id>/`, `<PACK PARENT>/.wt-<wb-id>`, `tmp/<project>/` | pack scratch | no (gitignored) | re-run gates |
 
 Authored design data (`design/runtime.json`, `design/overlay.json`,
 `design/policy.json`) belongs in the project repo; `architecture/` in the pack
-is a read-only legacy fallback.
+is a read-only legacy fallback. In `worktree_mode` projects the worktree is the
+working tree: the main checkout is never edited by a role, and the operator
+integrates the worktree's own commits with ordinary git.
 
 ## Working With It
 
 | You say | Flow |
 |---|---|
-| Warm up Planner-Lead | `planner-lead` checks `sf doctor`, asks whether to use **Frontier Consultant** or **direct planning**, and listens |
-| "Use Frontier Consultant" | `planner-lead` prints the single consultant warm-up sentence and waits; consultant creates the hot board and hands back *"The plan is ready, execute."* |
-| "Plan and execute directly" | `planner-lead` updates `NN-*.md` + `overlay.json` + `.feature` + hot board, pauses once for `"go"`, executes waves |
-| Task finished → `"clean"` | `planner-lead` asks if further changes are needed or ready to clean up; on `"clean"`, runs `sf board clean <goal-id>` and `sf clean --all` |
-| "Fix this one thing" | `coder` → `test-reviewer` → `architect` |
-| "Clean this up" | `refactorer` → `architect` |
-| "Show the design another way" | `planner-lead` (`sf arch` / `sf uml`) |
+| Warm up Planner-Lead | `planner-lead` checks `sf doctor`, reads the project, and listens |
+| "Plan this" | `planner-lead` runs `sf preflight`, locks Wave 0 (`design/`, specs, `.feature`, typed interfaces), and hands back the plan |
+| "go" | `planner-lead` creates one worktree per task (`sf wb create <wb-id> --worktree`) and dispatches |
+| Wave running | `builder` per task, then `verifier` per task; accepted trees are reported to you |
+| Task finished → `"clean"` | `planner-lead` asks if further changes are needed or ready to clean up; on `"clean"`, runs `sf clean --all` |
+| "Fix this one thing" | `builder` (or the standalone `coder` → `test-reviewer` card), then `verifier` |
+| "Clean this up" | standalone `refactorer` → `architect` cards, or `builder` → `verifier` |
+| "Show the design" | `planner-lead` runs `sf arch check`, `sf arch metrics`, or `sf arch render` |
 | "Commit" / "push" | operator owns git; roles never commit |
 
 ## Design Rules
 
-1. **Zero git worktrees.** Git worktrees are intentionally absent. Wave
-   parallelism runs on one checkout via strictly disjoint `write_scope` locks
-   plus per-task `$SWARM_WB` sandboxes (`<PACK>/tmp/wb/<wb-id>/`,
-   `<goal-id>-<task-id>` when on a board).
+1. **Isolate writes and cap work.** One ephemeral worktree per worker under
+   `<PACK PARENT>/.wt-<wb-id>`, one `fcntl` admission pool for gate
+   subprocesses. Parallel waves stay strictly disjoint on `write_scope`, and
+   integration is the operator's git step rather than a serialized pack command.
 2. **Pure stdlib Python 3.11+ core.** Gherkin APS, CRAP, DRY, Clean
-   Architecture scanning, Swarm Board, workbenches, and `sf` CLI run with zero
-   external parser binaries.
+   Architecture scanning, workbenches, and the `sf` CLI run with zero external
+   parser binaries.
 3. **Structural vs behavioral separation.** Structural `NN-*.md` specs hold the
-   six structural sections only; behavioral intent lives in Swarm Board
-   `PLAN.md` + `tasks/*.json` + `*.feature`.
+   six structural sections only; behavioral intent lives in `*.feature` files
+   and in the task the planner hands to each worker.
 4. **Quality gated by names, not tools.** Roles invoke `sf gate <name>`
    (`lint`, `format_check`, `unit`, `acceptance`, `coverage`, `lcov`, `dry`,
-   `crap`); projects configure commands and toolchains in `config/pack.local.json`
-   or `.swarmforge.json`.
+   `crap`, `property`, and the composite `fast` / `full`); projects configure
+   commands and toolchains in `config/pack.local.json` or `.swarmforge.json`.
+   `sf gate fast` is the in-loop gate; `sf gate full` is the release gate.
 5. **Match ceremony to change.** One-line fixes skip planning/specs; test edits
-   always pass through `test-reviewer`.
+   always pass through a fresh-context audit.
+6. **Two loops, one truth.** The merged `builder` → `verifier` loop runs the
+   suite two or three times per task instead of a dozen, and the verifier's
+   read-only audit is the only place a verdict is minted.
 
 ## Layout
 
 ```text
 constitution.md              entry point
 constitution/articles/       engineering, workflow, communication
-PROJECT.md.example           template for local gitignored PROJECT.md
-protocol/README.md           5-role pipeline, consultant path, gates
-protocol/planner-lead.md     merged orchestrator + designer + specifier
-protocol/consultant.md       optional Frontier Consultant planning card
+templates/project/           AGENTS.md and PROJECT.md templates
+protocol/README.md           role pipeline, order rules, and gates
+protocol/planner-lead.md     plan, Wave 0 design lock, waves, dispatch
+protocol/builder.md          merged coder + refactorer fast loop
+protocol/verifier.md         merged fresh-context audit and terminal gate
 protocol/native-plugin.md    optional C/C++/GPU plugin & soak playbook
 protocol/research.md         optional research-first playbook (epistemic grounding & primary verification)
-protocol/<role>.md           coder, test-reviewer, refactorer, architect (+ deprecated redirects)
+protocol/<role>.md           standalone coder, test-reviewer, refactorer, architect cards
 config/pack.example.json     config template (live wiring: config/pack.local.json)
 config/pack.schema.json      config schema
 INSTALL.md                   agent and human install paths
 CONTRIBUTING.md              invariants and release process
 examples/design/             skeletons for a project's design folder
-tools/sf.py                  unified CLI (doctor, gate, spec, arch, uml, board, wb, brief, native, remote, clean, install, update, selftest)
+tools/sf.py                  unified CLI (doctor, gate, spec, arch, preflight, init-docs, wb, brief, native, remote, clean, install, selftest, export-contract)
 tools/README.md              exact CLI commands and threshold contracts
 tools/design/README.md       spec shape and design surface
+tools/workbench.py           per-worker workbenches and ephemeral worktrees
+tools/slots.py               fcntl admission slots for gate subprocesses
+tools/preflight.py           pre-dispatch drift, base health, and storage guard
+tools/export_contract.py     neutral repo-native quality contract exporter
+tools/init_docs.py           tracked AGENTS.md and PROJECT.md writer
 tools/native/                optional C/C++/GPU static audit, parsers, ABI, soak
 tools/remote.py              optional SSH/container remote probe & exec with protected guard
 tools/aps/                   pure-Python Gherkin parser and IR DRY checker
 tools/arch/                  Uncle Bob scanner, metrics (Ca/Ce/I/A/D), Tarjan SCC, validator
 tools/metrics/               pure-Python AST CRAP and DRY analyzers
-tools/umlview/               zero-build interactive HTML UML viewer
 ```
+
+## Soft Local, Hard Boundary, Zero-Ego
+
+The pack is a local quality contract, not a club. A teammate on any execution
+harness — or a human editing by hand — never installs this pack. They work
+against the neutral contract `sf export-contract` writes into the project repo:
+`AGENTS.md` (the one standard every harness reads, plus a one-screen pointer file
+for harnesses whose entry document has a fixed name), a `Makefile`, a
+pre-commit config, `.githooks/pre-push`, `CODEOWNERS`, and optionally a
+dependency-free `scripts/quality_gate.py`. Never CI config: enforcement is local.
+
+- **Soft local:** nothing to adopt, install, or learn. Clone, run `make check`,
+  and the threshold is the threshold.
+- **Hard boundary:** the exported files are the contract. `--strict-changed`
+  with `--baseline` ratcheting means a touched function may never regress and a
+  new one may never be born above the threshold. Baseline files live in the
+  repo, so the ratchet is reviewable.
+- **Zero ego:** no name-calling in the failure text. Every non-zero exit prints
+  three lines — `ERROR`, `CAUSE`, `NEXT` — exactly like a compiler. The message
+  names the file, the number, and the next action, never the person or the
+  agent.
 
 ## Hosts
 
 There are no per-host adapters. The pack is Markdown plus stdlib Python tools:
-any execution harness that reads files and runs commands uses
-[protocol/planner-lead.md](protocol/planner-lead.md), and any optional frontier
-harness can draft boards via [protocol/consultant.md](protocol/consultant.md)
-with zero inter-harness calls.
+any agent harness that reads files and runs commands uses
+[protocol/planner-lead.md](protocol/planner-lead.md), and the role reports are
+plain prose, so nothing depends on how the harness delegates work.
 
 ## Troubleshooting
 
 - `sf doctor` fails: the row names the path and config key; fix it in
   `config/pack.local.json` and re-run.
+- `sf preflight` fails: the row names the check (`upstream`, `base`, `storage`)
+  and its fix. An upstream move under `design/`, `docs/specs/`, or
+  `tests/features/` invalidates the specs the wave was written against, so re-read
+  them before dispatching.
+- A gate exits `75`: no admission slot came free inside `slot_wait_seconds`. The
+  diagnostic names the holders; wait, or lower the wave size.
+- A gate exits `124`: the subprocess hit `gate_timeouts`. The receipt carries
+  `timed_out: true`; fix the hang instead of raising the ceiling.
 - `sf arch env` reports missing config: run `python3 tools/sf.py install inspect --root <project>` (or point an agent at `@INSTALL.md`), or set `SWARM_CONFIG`.
 - Stale scratch or workbench state: run `python3 tools/sf.py clean` or
   `python3 tools/sf.py wb clean <wb-id>`.
-- `sf update` refuses: dirty harness or diverged branch; `sf update check`
-  lists the files.

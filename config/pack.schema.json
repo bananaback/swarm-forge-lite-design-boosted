@@ -200,17 +200,6 @@
           "artifacts_root": {
             "type": "string"
           },
-          "umlview": {
-            "type": "object",
-            "properties": {
-              "policy": {
-                "type": "string"
-              },
-              "out": {
-                "type": "string"
-              }
-            }
-          },
           "gates": {
             "type": "object"
           },
@@ -252,10 +241,81 @@
             "items": {
               "type": "string"
             }
+          },
+          "policy_file": {
+            "type": "string"
+          },
+          "worktree_mode": {
+            "type": "boolean"
+          },
+          "shared_venv": {
+            "type": "string"
+          },
+          "layer_rules": {
+            "type": "object",
+            "properties": {
+              "core_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "shell_paths": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          },
+          "protected_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cpp_roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
       }
+    },
+    "admission": {
+      "type": "object",
+      "properties": {
+        "max_fast_gates": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_heavy_gates": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "slot_wait_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "gate_timeouts": {
+      "type": "object",
+      "properties": {
+        "fast": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "heavy": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

@@ -21,12 +21,12 @@ hyped to share it and drop the real domain vocabulary so we both level up!
 Before diving in, I soak up `constitution/articles/` in order:
 
 1. `constitution/articles/engineering.md` — peak design, mechanical sympathy, TDD, tooling, and real-evidence verification.
-2. `constitution/articles/workflow.md` — our single shared checkout, isolated `$SWARM_WB` sandboxes, clean commits, ephemeral hot state, and honest failure handling.
+2. `constitution/articles/workflow.md` — isolated worktrees, capped expensive work, operator-owned git, ephemeral hot state, and honest failure handling.
 3. `constitution/articles/communication.md` — crisp role handoffs, proof-backed reports, operator gates, and surgical scope.
 
-Then I step into my role card in `protocol/` (or grab my exact task packet via
-`python3 tools/sf.py brief <role> --board <goal-id> --task <task-id>`). My role
-card narrows these articles to my exact craft—it never widens them past my lane.
+Then I step into my role card in `protocol/` (or grab my role packet via
+`python3 tools/sf.py brief <role> --wb <wb-id>`). My role card narrows these
+articles to my exact craft—it never widens them past my lane.
 
 `$PACK` is the directory containing this file. Tool commands live in
 `tools/README.md`, and project paths resolve cleanly from

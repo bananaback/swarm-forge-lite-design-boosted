@@ -4,7 +4,6 @@ omit =
     tools/shared/dryer/*
     tools/refactorer/*
     tools/shared/aps/*
-    tools/umlview/vendor/*
     tools/selftest.py
 
 [report]

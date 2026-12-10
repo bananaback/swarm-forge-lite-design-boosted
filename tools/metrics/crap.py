@@ -549,7 +549,7 @@ def analyze_files(
 
 
 def render_edn(entries: list[CrapEntry], threshold: float | None) -> str:
-    """Render ``.metrics/crap.edn`` matching the v2 + umlview schema."""
+    """Render ``.metrics/crap.edn`` matching the EDN schema."""
     scored = [e.crap for e in entries if e.crap is not None]
     worst = max(scored) if scored else None
     rows: list[str] = []

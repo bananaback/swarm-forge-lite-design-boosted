@@ -30,10 +30,6 @@
       ],
       "acceptance_command": "python3 tests/acceptance/run_acceptance.py",
       "artifacts_root": "<PACK>/tmp/<project>",
-      "umlview": {
-        "policy": "design/policy.json",
-        "out": "<PACK>/tmp/<project>/uml"
-      },
       "gates": {
         "lint": [
           "ruff",
@@ -68,7 +64,35 @@
       "toolchain": "default",
       "baseline_file": "",
       "crap_args": [],
-      "dry_args": []
+      "dry_args": [],
+      "policy_file": "design/policy.json",
+      "worktree_mode": false,
+      "shared_venv": "<PROJECT>/.venv",
+      "layer_rules": {
+        "core_paths": [
+          "domain",
+          "core"
+        ],
+        "shell_paths": [
+          "adapters",
+          "http",
+          "workers",
+          "cli"
+        ]
+      },
+      "protected_paths": [
+        "design/",
+        "docs/specs/",
+        "tests/features/",
+        "CODEOWNERS",
+        "AGENTS.md",
+        "Makefile",
+        ".pre-commit-config.yaml"
+      ],
+      "cpp_roots": [
+        "src",
+        "include"
+      ]
     }
   },
   "toolchains": {
@@ -97,5 +121,14 @@
     "dry": 0.82,
     "min_lines": 4,
     "min_nodes": 20
+  },
+  "admission": {
+    "max_fast_gates": 6,
+    "max_heavy_gates": 2,
+    "slot_wait_seconds": 300
+  },
+  "gate_timeouts": {
+    "fast": 120,
+    "heavy": 600
   }
 }
