@@ -93,6 +93,16 @@ advance by hand-written scopes. Ephemeral worktrees isolate the writes per
 worker, `fcntl` slots cap the expensive work, and the merge stops being a shared
 resource at all because the operator owns it.
 
+**A worktree-mode gate measures that worktree.** The gate re-anchors its
+commands and paths into the active worktree, and the exported `SWARM_WORKDIR`
+tells everything downstream which tree that is. Each project's test harness
+resolves its own checkout from its own location, treats the contract's
+`source_roots`, `test_paths`, and `features` as checkout-relative, and runs a
+`pytest_sessionstart` provenance guard: if `import app` resolves outside the
+checkout under test, or `SWARM_WORKDIR` names a different tree, the session
+fails with the runner's usage-error exit (`4`) instead of passing on code nobody
+edited.
+
 **Verdict economics.** The merged loop runs the suite two or three times per
 task instead of roughly a dozen, because the builder's `sf gate fast` is the
 only in-loop run and the verifier's `sf gate full` is the only full one. It also

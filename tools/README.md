@@ -45,8 +45,25 @@ Resolution order is fixed:
 Project-root `.swarmforge.json` layers beneath `config/pack.local.json` (local
 wins). Values may use `<PACK>`, `<PROJECT>`, and `<ARTIFACTS>`.
 
-Project selection order: `PACK_PROJECT` env var → `cwd` auto-detection →
-`default_project`. Always verify with:
+Project selection order, first tier that answers:
+
+1. the selector variable — `PACK_PROJECT` unless `selector_env` names another
+   one;
+2. git identity — the `cwd`'s repository (`git rev-parse --path-format=absolute
+   --git-common-dir`) must match a main checkout or a linked worktree of it;
+   the project's subtree prefix, derived from `gates_cwd`, `class_root`,
+   `lint_paths`, `source_roots`, and `test_paths`, then disambiguates projects
+   that share one checkout;
+3. the legacy path-prefix rule, which needs no git — the fallback for a plain
+   checkout and for a `cwd` outside the repository;
+4. `default_project`, only when `cwd` is outside every configured checkout;
+5. otherwise `ConfigError` naming the candidate projects and the selector to
+   set — never a silent default.
+
+The two auto-detect tiers both report the reason `cwd`, which `sf arch env`
+prints as `selected by:`. From a checkout that two projects share, `sf` therefore
+requires an explicit `PACK_PROJECT` instead of quietly taking the default, and a
+missing git binary degrades to tier 3. Verify with:
 
 ```sh
 PACK_PROJECT=<project> python3 $PACK/tools/sf.py arch env
@@ -94,6 +111,16 @@ build cache. Mutating git calls are serialized by an `fcntl` lock under
 worktree that is already gone. A workbench is *active* while one of its gates
 holds an admission slot: `wb clean` / `sf clean` skip it (and say so) unless
 `--force` is passed, and `wb status` just lists what exists.
+
+**One tree identity, built once.** `PACK_PROJECT`, `SWARM_WORKTREE`, and
+`SWARM_WORKDIR` come from one builder (`tools/shared/runtimeenv.py`) that both
+`wb env` and the gate runner call, so the two cannot export different answers.
+With an active worktree both tree variables name it; without one `SWARM_WORKDIR`
+is the resolved `project_root` and `SWARM_WORKTREE` is absent, which keeps "no
+worktree" distinguishable from "a worktree at the checkout path". Gate
+subprocesses receive both variables, and that exported `SWARM_WORKDIR` is what
+lets a project harness resolve its own checkout to the same tree the gate
+re-anchored into. `sf wb env` prints exactly the keys and values it always did.
 
 **Workbench layout: four buckets and one latest link.**
 
@@ -219,7 +246,17 @@ Gate contracts:
   `soak` markers, slow acceptance seams) — optional leaves of the `timing`
   composite, never part of the in-loop `fast` gate.
 - `coverage` + `lcov`: coverage with `--branch`, exported as LCOV (`DA` +
-  `BRDA`) into the active artifacts directory.
+  `BRDA`) into the active artifacts directory. Both steps carry a fail-closed
+  guard. A `coverage` step that exits `0` fails when the run printed `No data
+  was collected`, or when its data file holds no executed line — no non-zero
+  `line_bits` byte and no positive `arc.fromno` (a branch run keeps no
+  `line_bits` rows). An `lcov` step that exits `0` fails when the `lcov.info` it
+  has just written records `DA:` hit counts that are all zero; that check reads
+  the report only at the step that writes it, so a report left behind by an
+  earlier run can never judge a healthy one. Either failure exits `2` with the
+  three-line header and `exit_code: 2` on the step receipt, and the guards run
+  inside `full` as well. An absent or unreadable artefact is "signal
+  unavailable", never a failure on its own.
 - `crap`: pure-Python AST analyzer (`tools/metrics/crap.py`) scoring **function
   bodies only** (excluding the `def` header, docstrings, and stubs) against
   `DA`+`BRDA` branch coverage. Passes at `<= 10.0` with zero headroom; exits `1`
@@ -278,9 +315,13 @@ Safety rails on every gate:
   certify the full suite. A `full` receipt also records `timing_required` and
   `timing_ran`; a standalone `timing` run writes `timing.json`. The verifier and
   the operator are the ones who check them.
-- **Three exit codes are the runner's own:** `124` subprocess timeout (receipt
+- **Four exit codes are the runner's own:** `124` subprocess timeout (receipt
   carries `timed_out: true`), `75` admission-slot timeout (no receipt, nothing
-  ran), `1` usage/config error.
+  ran), `1` usage/config error, and `2` for a `coverage` or `lcov` step that
+  exited `0` without recording an executed line (the guards above; the receipt
+  records `exit_code: 2`). `crap` and `dry` also exit `2` on a threshold breach,
+  but that is their own code passed through unchanged — the `CAUSE`/`NEXT`
+  header says which one fired.
 - **Three-line failure header.** A non-zero exit prints `ERROR`, `CAUSE`, `NEXT`
   to stderr instead of leaving the agent to scroll a log.
 
