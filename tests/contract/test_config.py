@@ -9,6 +9,7 @@ project-owned design folder with the legacy path as fallback.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -319,7 +320,182 @@ def test_select_auto_detects_project_from_cwd(tmp_path, monkeypatch):
         "svc_b",
         "cwd",
     )
-    assert packconfig.select(config, pack=tmp_path, cwd=root) == (
+    # The shared checkout root ties: re-pinned from a silent `default_project`
+    # to a loud error, because guessing "svc_a" is how a control-server
+    # worktree was once resolved as deepstream.
+    with pytest.raises(packconfig.ConfigError) as error:
+        packconfig.select(config, pack=tmp_path, cwd=root)
+
+    assert "svc_a" in str(error.value)
+    assert "svc_b" in str(error.value)
+    assert "PACK_PROJECT" in str(error.value)
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    """Run one git command in a throwaway repository under `tmp_path`."""
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+    )
+    return result.stdout.strip()
+
+
+def _make_repo(root: Path, paths: list[str]) -> Path:
+    """A committed repository holding one file per relative path.
+
+    An initial commit is required: `git worktree add` refuses a repository
+    that has no HEAD to point at.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    _git(["init", "-q"], root)
+    _git(["config", "user.email", "test@example.com"], root)
+    _git(["config", "user.name", "Test"], root)
+    for rel in paths:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x\n", encoding="utf-8")
+    _git(["add", "-A"], root)
+    _git(["commit", "-q", "-m", "init"], root)
+    return root
+
+
+def _linked_worktree(repo: Path, name: str) -> Path:
+    """The `sf wb create --worktree` shape: a worktree beside the pack.
+
+    The branch needs a name of its own: git rejects a leading dot there, while
+    the worktree directory (``.wt-<id>`` in the pack) keeps it.
+    """
+    path = repo.parent / name
+    branch = f"wt-{name.lstrip('.')}"
+    _git(["worktree", "add", "-q", "-b", branch, str(path)], repo)
+    return path
+
+
+def test_select_resolves_a_linked_worktree_to_its_project(tmp_path, monkeypatch):
+    """A worktree sits outside `project_root`; its repository still names the owner."""
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    repo = _make_repo(tmp_path / "repo", ["svc/app/main.py"])
+    worktree = _linked_worktree(repo, ".wt-only")
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc={"project_root": str(repo), "source_roots": ["svc/app"]},
+    )
+    config = packconfig.load(tmp_path)
+
+    assert packconfig.select(config, pack=tmp_path, cwd=worktree / "svc" / "app") == (
+        "svc",
+        "cwd",
+    )
+
+
+def test_select_tells_two_projects_apart_inside_one_worktree(tmp_path, monkeypatch):
+    """Both entries name one checkout, so the subtree path is what disambiguates."""
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    repo = _make_repo(tmp_path / "repo", ["svc_a/app/a.py", "svc_b/app/b.py"])
+    worktree = _linked_worktree(repo, ".wt-shared")
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc_a={
+            "project_root": str(repo),
+            "source_roots": ["svc_a/app"],
+            "lint_paths": "svc_a",
+        },
+        svc_b={
+            "project_root": str(repo),
+            "source_roots": ["svc_b/app"],
+            "lint_paths": "svc_b",
+        },
+    )
+    config = packconfig.load(tmp_path)
+
+    assert packconfig.select(config, pack=tmp_path, cwd=worktree / "svc_b" / "app") == (
+        "svc_b",
+        "cwd",
+    )
+    assert packconfig.select(config, pack=tmp_path, cwd=worktree / "svc_a") == (
         "svc_a",
+        "cwd",
+    )
+    # The main checkout resolves the same way; only the path prefix differs.
+    assert packconfig.select(config, pack=tmp_path, cwd=repo / "svc_a" / "app") == (
+        "svc_a",
+        "cwd",
+    )
+
+
+def test_select_refuses_a_worktree_root_two_projects_claim(tmp_path, monkeypatch):
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    repo = _make_repo(tmp_path / "repo", ["svc_a/app/a.py", "svc_b/app/b.py"])
+    worktree = _linked_worktree(repo, ".wt-shared")
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc_a={
+            "project_root": str(repo),
+            "source_roots": ["svc_a/app"],
+            "lint_paths": "svc_a",
+        },
+        svc_b={
+            "project_root": str(repo),
+            "source_roots": ["svc_b/app"],
+            "lint_paths": "svc_b",
+        },
+    )
+    config = packconfig.load(tmp_path)
+
+    for ambiguous in (worktree, repo):
+        with pytest.raises(packconfig.ConfigError) as error:
+            packconfig.select(config, pack=tmp_path, cwd=ambiguous)
+
+        assert "svc_a" in str(error.value)
+        assert "svc_b" in str(error.value)
+        assert "PACK_PROJECT" in str(error.value)
+
+
+def test_select_keeps_the_default_outside_every_checkout(tmp_path, monkeypatch):
+    """The pack root is not a project checkout, so `default_project` still applies."""
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    repo = _make_repo(tmp_path / "repo", ["svc/app/main.py"])
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc={"project_root": str(repo), "source_roots": ["svc/app"]},
+    )
+    config = packconfig.load(tmp_path)
+
+    assert packconfig.select(config, pack=tmp_path, cwd=tmp_path) == (
+        "svc",
         "default_project",
+    )
+
+
+def test_select_without_git_falls_back_to_the_path_rule(tmp_path, monkeypatch):
+    """A checkout on a machine without git must still resolve, never crash."""
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    repo = _make_repo(tmp_path / "repo", ["svc/app/main.py"])
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc={"project_root": str(repo), "source_roots": ["svc/app"]},
+    )
+    config = packconfig.load(tmp_path)
+    no_git = tmp_path / "nobin"
+    no_git.mkdir()
+    monkeypatch.setenv("PATH", str(no_git))
+
+    assert packconfig.select(config, pack=tmp_path, cwd=repo / "svc" / "app") == (
+        "svc",
+        "cwd",
+    )
+
+
+def test_select_outside_a_repository_falls_back_to_the_path_rule(tmp_path, monkeypatch):
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    root = tmp_path / "plain"
+    (root / "svc" / "app").mkdir(parents=True)
+    _write_config(
+        tmp_path / "config" / "pack.json",
+        svc={"project_root": str(root), "source_roots": ["svc/app"]},
+    )
+    config = packconfig.load(tmp_path)
+
+    assert packconfig.select(config, pack=tmp_path, cwd=root / "svc" / "app") == (
+        "svc",
+        "cwd",
     )

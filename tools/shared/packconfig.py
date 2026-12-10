@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 LOCAL_NAME = "pack.local.json"
@@ -218,19 +219,29 @@ def _cwd_candidates(
     return candidates
 
 
-def _match_cwd(projects: dict, pack: Path | None, cwd: Path | None) -> str | None:
-    resolved_cwd = (cwd or Path.cwd()).resolve()
+def _resolve_root(entry: dict, pack: Path | None) -> Path:
+    """Resolve one entry's ``project_root``: absolute as is, else beside the pack."""
     base_pack = pack if pack is not None else Path(__file__).resolve().parents[2]
+    raw_root = Path(str(entry["project_root"]))
+    return (
+        raw_root.resolve()
+        if raw_root.is_absolute()
+        else (base_pack / raw_root).resolve()
+    )
+
+
+def _match_cwd(projects: dict, pack: Path | None, cwd: Path | None) -> str | None:
+    """Tier 3: the legacy rule — an absolute path prefix of a candidate path.
+
+    It needs no git, so it still serves a plain checkout, but it cannot see a
+    linked worktree: that path is under no configured ``project_root``.
+    """
+    resolved_cwd = (cwd or Path.cwd()).resolve()
     scored: list[tuple[tuple[int, int], str]] = []
     for proj_name, entry in projects.items():
         if not isinstance(entry, dict) or not entry.get("project_root"):
             continue
-        raw_root = Path(str(entry["project_root"]))
-        proj_root = (
-            raw_root.resolve()
-            if raw_root.is_absolute()
-            else (base_pack / raw_root).resolve()
-        )
+        proj_root = _resolve_root(entry, pack)
         best: tuple[int, int] | None = None
         for cand, tier in _cwd_candidates(proj_root, proj_name, entry):
             if resolved_cwd == cand or cand in resolved_cwd.parents:
@@ -246,10 +257,147 @@ def _match_cwd(projects: dict, pack: Path | None, cwd: Path | None) -> str | Non
     return winners[0] if len(winners) == 1 else None
 
 
+_SUBTREE_KEYS = ("gates_cwd", "class_root", "lint_paths", "source_roots", "test_paths")
+
+
+def _git_query(path: Path, *args: str) -> str | None:
+    """Run one read-only git query; None when git is missing or path is no repo."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    output = result.stdout.strip()
+    return output if result.returncode == 0 and output else None
+
+
+def _git_repository(path: Path) -> tuple[Path, Path] | None:
+    """Return (common git dir, worktree root) for ``path``, or None outside git.
+
+    The *common* dir is the one fact a checkout shares with every linked
+    worktree of it — ``sf wb create --worktree`` puts one under the pack's
+    parent, outside every configured ``project_root``, which is why the path
+    rule could not see it. ``--path-format=absolute`` matters: the plain form
+    is relative to ``path`` and would differ between a worktree and its main
+    checkout.
+    """
+    common = _git_query(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    top = _git_query(path, "rev-parse", "--show-toplevel")
+    if common is None or top is None:
+        return None
+    return Path(common).resolve(), Path(top).resolve()
+
+
+def _subtree_prefix(entry: dict) -> Path | None:
+    """The one leading directory an entry's own paths share under its root.
+
+    Two projects can share a checkout (``deepstream`` and ``control-server``
+    both name the product repo), so their repository cannot tell them apart;
+    their paths do — every path lives under ``deepstream/`` or
+    ``control-server/``, and that component is the subtree each owns. None
+    means the entry's paths disagree, so it claims the whole checkout.
+    """
+    leads: set[str] = set()
+    for key in _SUBTREE_KEYS:
+        value = entry.get(key)
+        for item in value if isinstance(value, list) else [value]:
+            if not isinstance(item, str) or item in ("", "."):
+                continue
+            parts = Path(item).parts
+            if parts and parts[0] not in ("/", ".."):
+                leads.add(parts[0])
+    if len(leads) != 1:
+        return None
+    return Path(leads.pop())
+
+
+def _match_git(
+    projects: dict, pack: Path | None, cwd: Path
+) -> tuple[str | None, list[str]]:
+    """Tier 2: resolve ``cwd``'s repository, then the entry owning its subtree.
+
+    Returns ``(match, claimants)``: ``match`` names the project only when
+    exactly one entry claims the subtree ``cwd`` lives in, while ``claimants``
+    lists every entry whose repository contains ``cwd``. The caller needs both
+    to tell "outside every checkout" (no claimants: fall through) from "inside
+    a shared checkout that cannot be decided" (claimants but no match: fail).
+    """
+    repo = _git_repository(cwd)
+    if repo is None:
+        return None, []
+    common, top = repo
+    try:
+        relative = cwd.resolve().relative_to(top)
+    except ValueError:
+        return None, []
+    claimants: list[str] = []
+    matches: list[str] = []
+    for proj_name, entry in projects.items():
+        if not isinstance(entry, dict) or not entry.get("project_root"):
+            continue
+        proj_root = _resolve_root(entry, pack)
+        proj_repo = _git_repository(proj_root)
+        if proj_repo is None or proj_repo[0] != common:
+            continue
+        claimants.append(proj_name)
+        prefix = _subtree_prefix(entry)
+        if prefix is None:
+            matches.append(proj_name)
+            continue
+        try:
+            claimed = (proj_root / prefix).resolve().relative_to(proj_repo[1])
+        except ValueError:
+            continue
+        if relative == claimed or claimed in relative.parents:
+            matches.append(proj_name)
+    return (matches[0] if len(matches) == 1 else None), claimants
+
+
+def _checkout_claimants(projects: dict, pack: Path | None, cwd: Path) -> list[str]:
+    """Every project whose configured checkout path contains ``cwd``, git or not."""
+    resolved = cwd.resolve()
+    claimants: list[str] = []
+    for proj_name, entry in projects.items():
+        if not isinstance(entry, dict) or not entry.get("project_root"):
+            continue
+        proj_root = _resolve_root(entry, pack)
+        if resolved == proj_root or proj_root in resolved.parents:
+            claimants.append(proj_name)
+    return claimants
+
+
+def _undetermined(cwd: Path, claimants: list[str], selector: str) -> ConfigError:
+    """The fail-loud sentence: name the candidates and the way out.
+
+    Falling back to ``default_project`` here is what silently resolved a
+    control-server worktree as deepstream and broke its acceptance self-test,
+    so an undecidable cwd is an error, not a guess.
+    """
+    known = ", ".join(sorted(claimants))
+    return ConfigError(
+        f"cannot tell which project {cwd} belongs to: {known} all claim that "
+        f"checkout; set {selector} to one of: {known}"
+    )
+
+
 def select(
     data: dict, pack: Path | None = None, cwd: Path | None = None
 ) -> tuple[str, str]:
-    """Return (project name, where the selection came from)."""
+    """Return (project name, where the selection came from).
+
+    Tiers, in order: the configured selector env; git identity (a linked
+    worktree shares its main checkout's repository, and the entry's own subtree
+    names the project); the legacy path-prefix rule for checkout without git;
+    then ``default_project``. Inside a configured checkout the answer must be
+    provable — an undecidable cwd raises instead of silently becoming the
+    default, and the reason stays ``"cwd"`` for both detection tiers because
+    the CLI prints it as "selected by" and both are cwd auto-detection.
+    """
     selector = data.get("selector_env", "PACK_PROJECT")
     projects = data.get("projects") or {}
     known = ", ".join(sorted(projects)) or "<none configured>"
@@ -260,9 +408,18 @@ def select(
                 f"unknown project {requested!r} in {selector}; known: {known}"
             )
         return requested, selector
-    detected = _match_cwd(projects, pack, cwd)
+    resolved_cwd = (cwd or Path.cwd()).resolve()
+    detected, claimants = _match_git(projects, pack, resolved_cwd)
     if detected:
         return detected, "cwd"
+    if claimants:
+        raise _undetermined(resolved_cwd, claimants, selector)
+    detected = _match_cwd(projects, pack, resolved_cwd)
+    if detected:
+        return detected, "cwd"
+    claimants = _checkout_claimants(projects, pack, resolved_cwd)
+    if claimants:
+        raise _undetermined(resolved_cwd, claimants, selector)
     default = data.get("default_project")
     if not default:
         raise ConfigError(f"no project selected: set {selector} to one of {known}")
