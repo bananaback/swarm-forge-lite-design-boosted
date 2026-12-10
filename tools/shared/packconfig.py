@@ -84,7 +84,14 @@ def _replace_text(value, old: str, new: str):
 
 
 def artifacts_dir(pack: Path, entry: dict, project: Path | None = None) -> Path:
-    """Resolve the artifacts directory, honoring ``SWARM_ARTIFACTS_DIR`` / ``SWARM_WB``."""
+    """Resolve the artifacts directory, honoring ``SWARM_ARTIFACTS_DIR`` / ``SWARM_WB``.
+
+    A workbench keeps its tool-owned output in its ``gates/`` bucket, so
+    ``SWARM_WB=<id>`` resolves to ``<PACK>/tmp/wb/<id>/gates`` — the same
+    directory ``workbench.py`` exports as ``SWARM_ARTIFACTS_DIR``. An explicit
+    ``SWARM_ARTIFACTS_DIR`` still wins unchanged, and a plain run keeps the
+    project's ``artifacts_root``.
+    """
     explicit = os.environ.get("SWARM_ARTIFACTS_DIR", "").strip()
     if explicit:
         return Path(explicit).expanduser().resolve()
@@ -92,7 +99,7 @@ def artifacts_dir(pack: Path, entry: dict, project: Path | None = None) -> Path:
     if wb_id:
         if "/" in wb_id or "\\" in wb_id or wb_id in {".", ".."}:
             raise ConfigError(f"invalid SWARM_WB workbench id {wb_id!r}")
-        return (pack / "tmp" / "wb" / wb_id / "artifacts").resolve()
+        return (pack / "tmp" / "wb" / wb_id / "gates").resolve()
     if project is None:
         project = (pack / entry["project_root"]).resolve()
     return (project / entry.get("artifacts_root", "tmp")).resolve()

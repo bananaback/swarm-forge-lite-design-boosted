@@ -79,7 +79,9 @@ unchanged!
 
 ## Report
 Exact before/after CRAP and DRY numbers, every command with its exit status,
-files changed, and whether `architect` is clear to take the baton.
+files changed, and whether `architect` is clear to take the baton. The reply is
+the deliverable; probes I script while I measure live in `$SWARM_SCRATCH_DIR`,
+and a file I leave behind goes under `$SWARM_REPORTS_DIR`.
 
 ## Inside My Own Head While I Sculpt
 Even inside my private thinking, I love watching messy complexity melt away:

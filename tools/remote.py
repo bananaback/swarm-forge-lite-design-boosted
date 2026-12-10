@@ -352,7 +352,7 @@ def _resolve_wb_artifacts(pack: Path) -> Path | None:
         return None
     if "/" in wb_id or "\\" in wb_id or wb_id in {".", ".."}:
         raise RemoteError(f"invalid SWARM_WB workbench id {wb_id!r}")
-    return (pack / "tmp" / "wb" / wb_id / "artifacts").resolve()
+    return (pack / "tmp" / "wb" / wb_id / "gates").resolve()
 
 
 def _write_receipt(
@@ -530,7 +530,7 @@ def _build_parser() -> argparse.ArgumentParser:
     exec_p.add_argument(
         "--receipt",
         default="",
-        help="receipt name under workbench artifacts/receipts/<name>.json",
+        help="receipt name under workbench gates/receipts/<name>.json",
     )
     exec_p.add_argument(
         "--dry-run", action="store_true", help="print SSH command without executing"

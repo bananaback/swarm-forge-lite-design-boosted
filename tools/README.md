@@ -86,14 +86,43 @@ python3 $PACK/tools/sf.py wb status|clean [<wb-id> | --all]
 `--base-ref` (default `HEAD`) and records `worktree_path` + `base_head` in the
 workbench `meta.json`. `wb env` exports `SWARM_WORKTREE`, `SWARM_WORKDIR`
 (worktree when active, else `project_root`), `VIRTUAL_ENV`,
-`UV_PROJECT_ENVIRONMENT`, `UV_CACHE_DIR`, and `CCACHE_DIR`
-(`<PACK>/tmp/ccache`), so twenty trees share one environment and one build
-cache. Mutating git calls are serialized by an `fcntl` lock under
+`UV_PROJECT_ENVIRONMENT`, `UV_CACHE_DIR`, `RUFF_CACHE_DIR`, and `CCACHE_DIR`
+(`<PACK>/tmp/.cache/ccache`), so twenty trees share one environment and one
+build cache. Mutating git calls are serialized by an `fcntl` lock under
 `tmp/.wtlock/`. `wb clean` runs `git worktree remove --force` plus
 `git worktree prune` before deleting the workbench folder, and tolerates a
-worktree that is already gone. A workbench is a plain sandbox: nothing marks it
-"active", so `wb clean` removes the one you name and `wb status` just lists what
-exists. `--force` is accepted as an override and changes nothing today.
+worktree that is already gone. A workbench is *active* while one of its gates
+holds an admission slot: `wb clean` / `sf clean` skip it (and say so) unless
+`--force` is passed, and `wb status` just lists what exists.
+
+**Workbench layout: four buckets and one latest link.**
+
+```
+<PACK>/tmp/wb/<wb-id>/
+  gates/    tool-owned: receipts/<gate>.json, coverage/, metrics/, acceptance/
+            (exported as SWARM_GATES_DIR; SWARM_ARTIFACTS_DIR still points here)
+  reports/  agent deliverables only: research.md, builder.md, review-r<N>.md
+  logs/     <role>-<step>.log
+  scratch/  throwaway probes, wiped on close
+  meta.json, env.sh   tool-owned metadata (the documented root exception)
+<PACK>/tmp/latest/<project> -> ../wb/<wb-id>   relative symlink to the newest
+```
+
+The root stays `tmp/wb/<wb-id>/` because the native and remote contracts spell
+that prefix; only the subdirectories are buckets. A legacy workbench is migrated
+on load or create (`artifacts/` -> `gates/`, `build/` -> `scratch/build/`) so
+existing gate receipts survive. A round that is already closed is never
+overwritten: `review-r<N>.md` names its round, so a redo of the *same* round is
+the one case that replaces a review. `wb status` (and `sf clean`) warn about
+stray entries — anything in a workbench root outside the four buckets plus
+`meta.json`/`env.sh`.
+
+**Caches live in the pack, never in a checkout.** Every cache resolves under
+`<PACK>/tmp/.cache/`: a per-workbench test cache (through
+`PYTEST_ADDOPTS -o cache_dir=...`), a shared package cache, a per-workbench
+linter cache, and a shared compiler cache. `sf doctor` names each location and
+warns when a legacy `.pytest_cache`, `.ruff_cache`, `.coverage`, `.metrics`,
+`tmp/uvcache`, or `tmp/ccache` is still sitting in the workspace root.
 
 **Admission slots cap expensive work.** `tools/slots.py` holds `fcntl` locks at
 `tmp/.slots/<tier>-<idx>.lock`. Gates take `fast` (lint, format check, unit,
@@ -111,12 +140,14 @@ and every command with its exit status.
 
 Workbenches (`tmp/wb/`) and worktrees (`<PACK PARENT>/.wt-<wb-id>`) are
 ephemeral hot working state. When `SWARM_WB=<wb-id>` (or `SWARM_ARTIFACTS_DIR`)
-is set, `sf gate` isolates artifacts, coverage `.coverage` / `lcov.info`, test
-caches, and JSON receipts (`artifacts/receipts/<gate>.json`) inside
-`<PACK>/tmp/wb/<wb-id>/artifacts/` automatically. `sf brief` reports
-`wb_status` (`ready` vs `NOT CREATED`), `available_gates`, and optional
-`native_mode`. After sign-off, run `sf wb clean <wb-id>` (or `sf clean --all`)
-so subsequent tasks start clean.
+is set, `sf gate` isolates coverage `.coverage` / `lcov.info`, metrics, and JSON
+receipts (`gates/receipts/<gate>.json`) inside the workbench's tool-owned
+`<PACK>/tmp/wb/<wb-id>/gates/` bucket (`SWARM_ARTIFACTS_DIR` still points
+there), while the test, package, linter, and compiler caches all resolve under
+`<PACK>/tmp/.cache/`.
+`sf brief` reports `wb_status` (`ready` vs `NOT CREATED`), `available_gates`,
+the four bucket paths, and optional `native_mode`. After sign-off, run
+`sf wb clean <wb-id>` (or `sf clean --all`) so subsequent tasks start clean.
 
 ## Preflight (`preflight`)
 
@@ -266,8 +297,9 @@ solely to silence them.
 
 Project acceptance runners resolve config via `PACK_PROJECT` (refusing to fall
 back silently when multiple projects exist), write IR/dry reports/generated
-tests under `artifacts_root` (or `$SWARM_ARTIFACTS_DIR` when `$SWARM_WB` is
-active), and purge stale IR before regenerating.
+tests under `artifacts_root` — inside a workbench that is the tool-owned
+`<PACK>/tmp/wb/<wb-id>/gates/` bucket, which `$SWARM_ARTIFACTS_DIR` still
+names — and purge stale IR before regenerating.
 
 ## Search and Navigation
 
@@ -373,9 +405,13 @@ existing file is never overwritten without `--force`.
   --answers <json> [--scaffold] [--dry-run]` writes untracked
   `config/pack.local.json` and `PROJECT.md` cleanly without clobbering existing
   files (see [INSTALL.md](../INSTALL.md)).
-- **Cleanup:** `sf clean [--project <p>] [--all] [--force] [--dry-run]` removes
-  stale scratch under `tmp/<project>/`; `--all` also removes `tmp/wb/`
-  workbenches, `tmp/wt/` checkouts, and `tmp/.slots`.
+- **Cleanup:** `sf clean [--project <p>] [--all] [--force] [--dry-run]`.
+  `--project <p>` removes the whole `tmp/<p>/` directory plus every workbench
+  whose `meta.json` names that project (worktree released first, `tmp/latest/<p>`
+  repointed or dropped). `--all` removes every workbench, `tmp/wb/`, `tmp/wt/`
+  checkouts, `tmp/.slots`, and `tmp/latest`. A workbench whose gate holds an
+  admission slot is skipped unless `--force`. Anything under `tmp/<project>/`
+  outside the tool-owned allowlist is reported as a warning, never a failure.
 
 ## Not Here
 

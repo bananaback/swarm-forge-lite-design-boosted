@@ -260,11 +260,38 @@ def test_swarm_wb_redirects_artifacts_root_and_gate_paths(tmp_path, monkeypatch)
     monkeypatch.setenv("SWARM_WB", "wb-42")
 
     loaded = packconfig.load(tmp_path)
-    expected = str((tmp_path / "tmp" / "wb" / "wb-42" / "artifacts").resolve())
+    expected = str((tmp_path / "tmp" / "wb" / "wb-42" / "gates").resolve())
 
     assert loaded["projects"]["demo"]["artifacts_root"] == expected
     assert (
         loaded["projects"]["demo"]["gates"]["coverage"][-1] == f"{expected}/.coverage"
+    )
+
+
+def test_artifacts_dir_resolves_workbench_gates_bucket(tmp_path, monkeypatch):
+    """A workbench owns tool output in `gates/`, never legacy `artifacts/`."""
+    entry = {"project_root": "proj", "artifacts_root": "tmp"}
+    monkeypatch.delenv("SWARM_ARTIFACTS_DIR", raising=False)
+    monkeypatch.setenv("SWARM_WB", "wb-g")
+
+    assert (
+        packconfig.artifacts_dir(tmp_path, entry)
+        == (tmp_path / "tmp" / "wb" / "wb-g" / "gates").resolve()
+    )
+
+    # An explicit SWARM_ARTIFACTS_DIR still wins over the workbench bucket.
+    monkeypatch.setenv("SWARM_ARTIFACTS_DIR", str(tmp_path / "explicit"))
+    assert (
+        packconfig.artifacts_dir(tmp_path, entry) == (tmp_path / "explicit").resolve()
+    )
+
+    # No workbench: the project's own artifacts_root is unchanged.
+    monkeypatch.delenv("SWARM_ARTIFACTS_DIR")
+    monkeypatch.delenv("SWARM_WB")
+    project = tmp_path / "proj"
+    assert (
+        packconfig.artifacts_dir(tmp_path, entry, project)
+        == (project / "tmp").resolve()
     )
 
 

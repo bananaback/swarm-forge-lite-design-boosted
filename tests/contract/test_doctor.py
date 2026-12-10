@@ -214,3 +214,52 @@ def test_doctor_main_text_and_warnings_for_missing_env_toolchain_and_legacy_desi
 
     assert doctor.main(["--project", "unknown_proj"]) == 1
     assert "doctor:" in capsys.readouterr().err
+
+
+def test_every_cache_is_named_under_tmp_dot_cache(tmp_path):
+    pack, _ = _fixture(tmp_path)
+
+    rows = _doctor()._cache_rows(pack)
+
+    texts = {text: status for status, text in rows}
+    root = str((pack / "tmp" / ".cache").resolve())
+    assert any(text.startswith(f"cache root: {root}") for text in texts)
+    for name in ("pytest", "uv", "ruff", "ccache"):
+        assert any(
+            text.startswith(f"cache {name}: {root}") and status == "ok"
+            for text, status in texts.items()
+        ), name
+    assert any("no legacy caches or dot caches" in text for text in texts)
+
+
+def test_legacy_dot_caches_in_the_workspace_root_are_warned_about(tmp_path):
+    pack, _ = _fixture(tmp_path)
+    (pack / ".pytest_cache").mkdir()
+    (pack / ".ruff_cache").mkdir()
+    (pack / "tmp" / "uvcache").mkdir(parents=True)
+
+    rows = _doctor()._cache_rows(pack)
+
+    text, status = next(
+        (text, status) for status, text in rows if "legacy caches" in text
+    )
+    assert status == "warn"
+    assert str(pack / ".pytest_cache") in text
+    assert str(pack / ".ruff_cache") in text
+    assert str(pack / "tmp" / "uvcache") in text
+    # A warning never turns into a failure.
+    assert [t for s, t in rows if s == "fail"] == []
+
+
+def test_a_cache_root_under_a_read_only_parent_warns_instead_of_failing(tmp_path):
+    pack, _ = _fixture(tmp_path)
+    blocker = pack / "tmp"
+    blocker.mkdir()
+    blocker.chmod(0o500)
+    try:
+        rows = _doctor()._cache_rows(pack)
+    finally:
+        blocker.chmod(0o700)
+
+    assert rows[0][0] == "warn"
+    assert "cache root:" in rows[0][1]

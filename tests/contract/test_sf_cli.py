@@ -251,41 +251,154 @@ def test_sf_clean_dry_run_targeted_and_all(tmp_path, monkeypatch, capsys):
     _write(pack / "tmp" / "demo" / "a.dry.json", "{}")
     _write(pack / "tmp" / "demo" / "keep.txt", "keep")
     _write(pack / "tmp" / "other" / "probe" / "p.txt", "p")
+    _write(pack / "tmp" / "other" / "keep.txt", "other")
     _write(pack / "tmp" / "wb" / "state.json", "{}")
     _write(pack / "tmp" / "uvcache" / "cached", "c")
 
-    # Dry-run on demo only
+    # --project removes the WHOLE tmp/<project>/ directory, so the dry run
+    # names the directory (and warns about anything not tool-owned inside it).
     assert sf.main(["clean", "--project", "demo", "--dry-run"]) == 0
-    out = capsys.readouterr().out
-    assert "would remove:" in out
-    assert (pack / "tmp" / "demo" / "mutant").exists()
-
-    # Clean demo only: removes demo stale files, keeps keep.txt, other, wb, uvcache
-    assert sf.main(["clean", "--project", "demo"]) == 0
-    assert not (pack / "tmp" / "demo" / "mutant").exists()
-    assert not (pack / "tmp" / "demo" / "a.dry.json").exists()
+    captured = capsys.readouterr()
+    assert f"would remove: {pack / 'tmp' / 'demo'}" in captured.out
+    assert f"stray entry {pack / 'tmp' / 'demo' / 'keep.txt'}" in captured.err
+    # --project scopes the warning scan: another project's scratch is not ours.
+    assert f"stray entry {pack / 'tmp' / 'other' / 'keep.txt'}" not in captured.err
     assert (pack / "tmp" / "demo" / "keep.txt").is_file()
+
+    # Clean demo only: the whole directory goes; other, wb, uvcache stay.
+    assert sf.main(["clean", "--project", "demo"]) == 0
+    assert not (pack / "tmp" / "demo").exists()
     assert (pack / "tmp" / "other" / "probe").exists()
     assert (pack / "tmp" / "wb").exists()
+    assert (pack / "tmp" / "uvcache" / "cached").is_file()
 
     # Unknown --project has nothing to remove
     assert sf.main(["clean", "--project", "unknown"]) == 0
     assert "clean: nothing to remove" in capsys.readouterr().out
 
-    # Clean all without --project: removes other/probe, tmp/wb and tmp/wt,
-    # keeps unrelated local state and the uv cache.
+    # Clean all without --project: removes other/probe, tmp/wb, tmp/wt,
+    # tmp/.slots and tmp/latest, keeps unrelated local state and the uv cache.
     _write(pack / "local" / "keep.md", "# keep\n")
     _write(pack / "tmp" / "wt" / "wt-1" / "file.txt", "x")
+    _write(pack / "tmp" / ".slots" / "fast-0.lock", "")
+    (pack / "tmp" / "latest").mkdir(parents=True, exist_ok=True)
+    (pack / "tmp" / "latest" / "demo").symlink_to(Path("..") / "wb" / "gone")
     assert sf.main(["clean", "--all", "--dry-run"]) == 0
     assert "would remove:" in capsys.readouterr().out
     assert (pack / "tmp" / "wt" / "wt-1").exists()
+    assert (pack / "tmp" / "latest" / "demo").is_symlink()
 
     assert sf.main(["clean", "--all"]) == 0
     assert not (pack / "tmp" / "other" / "probe").exists()
     assert not (pack / "tmp" / "wb").exists()
     assert not (pack / "tmp" / "wt").exists()
+    assert not (pack / "tmp" / ".slots").exists()
+    assert not (pack / "tmp" / "latest").exists()
     assert (pack / "local" / "keep.md").is_file()
     assert (pack / "tmp" / "uvcache" / "cached").is_file()
+
+
+def test_sf_clean_project_removes_that_projects_workbenches_and_latest_link(
+    tmp_path, monkeypatch, capsys
+):
+    sf = _load_sf()
+    pack = tmp_path / "pack"
+    monkeypatch.setattr(sf, "PACK", pack)
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    _write(
+        pack / "config" / "pack.json",
+        json.dumps(
+            {
+                "default_project": "demo",
+                "projects": {
+                    "demo": {
+                        "project_root": str(tmp_path / "proj"),
+                        "artifacts_root": "<PACK>/tmp/demo",
+                    },
+                    "other": {
+                        "project_root": str(tmp_path / "other"),
+                        "artifacts_root": "<PACK>/tmp/other",
+                    },
+                },
+            }
+        ),
+    )
+    demo_wb = pack / "tmp" / "wb" / "demo-wb"
+    _write(demo_wb / "meta.json", json.dumps({"wb_id": "demo-wb", "project": "demo"}))
+    other_wb = pack / "tmp" / "wb" / "other-wb"
+    _write(other_wb / "meta.json", json.dumps({"wb_id": "other-wb", "project": "other"}))
+    _write(pack / "tmp" / "demo" / "receipts" / "unit.json", "{}")
+    linked = pack / "tmp" / "demo-wb.bin"
+    linked.write_text("x", encoding="utf-8")
+    latest = pack / "tmp" / "latest"
+    latest.mkdir(parents=True, exist_ok=True)
+    (latest / "demo").symlink_to(Path("..") / "wb" / "demo-wb")
+
+    assert sf.main(["clean", "--project", "demo", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert f"would remove: {demo_wb}" in out
+    assert demo_wb.is_dir()
+
+    assert sf.main(["clean", "--project", "demo"]) == 0
+    assert not demo_wb.exists()
+    assert not (pack / "tmp" / "demo").exists()
+    assert other_wb.is_dir()
+    assert not (latest / "demo").is_symlink()
+
+
+def test_sf_clean_project_skips_a_workbench_that_holds_a_gate_slot(
+    tmp_path, monkeypatch, capsys
+):
+    sf = _load_sf()
+    pack = tmp_path / "pack"
+    monkeypatch.setattr(sf, "PACK", pack)
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
+    _write(
+        pack / "config" / "pack.json",
+        json.dumps(
+            {
+                "default_project": "demo",
+                "projects": {
+                    "demo": {
+                        "project_root": str(tmp_path / "proj"),
+                        "artifacts_root": "<PACK>/tmp/demo",
+                    }
+                },
+            }
+        ),
+    )
+    wdir = pack / "tmp" / "wb" / "busy-wb"
+    _write(wdir / "meta.json", json.dumps({"wb_id": "busy-wb", "project": "demo"}))
+    _write(pack / "tmp" / "demo" / "receipts" / "unit.json", "{}")
+
+    slots = sf.workbench_tool.slots_tool
+    with slots.acquire_slot(
+        pack, "fast", max_slots=1, wait_seconds=1, gate="unit", wb_id="busy-wb"
+    ):
+        assert sf.main(["clean", "--project", "demo"]) == 0
+        captured = capsys.readouterr()
+        assert "active:" in captured.err
+        assert "busy-wb" in captured.err
+        assert "admission slot" in captured.err
+        assert wdir.is_dir()
+        assert not (pack / "tmp" / "demo").exists()
+
+    assert sf.main(["clean", "--project", "demo", "--force"]) == 0
+    assert not wdir.exists()
+
+
+def test_sf_clean_rejects_a_project_name_that_would_escape_tmp(
+    tmp_path, monkeypatch, capsys
+):
+    sf = _load_sf()
+    pack = tmp_path / "pack"
+    monkeypatch.setattr(sf, "PACK", pack)
+    _write(pack / "tmp" / "demo" / "keep.txt", "keep")
+
+    for bad in ("../escape", "a/b", ".hidden", "."):
+        assert sf.main(["clean", "--project", bad]) == 2
+        assert "invalid --project" in capsys.readouterr().err
+    assert (pack / "tmp" / "demo" / "keep.txt").is_file()
 
 
 @pytest.mark.parametrize("bad_args", [["spec"], ["spec", "unknown"]])

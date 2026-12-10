@@ -608,6 +608,44 @@ def test_cli_abi_soak_analyze_and_run_receipts(tmp_path, monkeypatch, capsys):
     assert (artifacts / "receipts" / "native-soak.json").is_file()
 
 
+def test_workbench_native_receipts_land_in_the_gates_bucket(
+    tmp_path, monkeypatch, capsys
+):
+    """`SWARM_WB` alone resolves receipts under `<PACK>/tmp/wb/<wb>/gates/`."""
+    pack = tmp_path / "pack"
+    monkeypatch.setattr(native_cli, "PACK", pack)
+    monkeypatch.delenv("SWARM_ARTIFACTS_DIR", raising=False)
+    monkeypatch.setenv("SWARM_WB", "wb-native")
+    jsonl = _write(
+        tmp_path / "soak.jsonl",
+        "\n".join(
+            [
+                json.dumps(
+                    {"elapsed_s": 0.0, "rss_mb": 10.0, "fd_count": 5, "fps": 30.0}
+                ),
+                json.dumps(
+                    {"elapsed_s": 60.0, "rss_mb": 10.0, "fd_count": 5, "fps": 30.0}
+                ),
+            ]
+        )
+        + "\n",
+    )
+
+    assert native_cli.main(["soak", "--analyze", str(jsonl), "--json"]) == 0
+    capsys.readouterr()
+    receipt = (
+        pack
+        / "tmp"
+        / "wb"
+        / "wb-native"
+        / "gates"
+        / "receipts"
+        / "native-soak.json"
+    )
+    assert receipt.is_file()
+    assert not (pack / "tmp" / "wb" / "wb-native" / "artifacts").exists()
+
+
 def test_cli_run_sanitizer_and_optional_real_asan(tmp_path, monkeypatch, capsys):
     artifacts = tmp_path / "artifacts"
     monkeypatch.setenv("SWARM_ARTIFACTS_DIR", str(artifacts))

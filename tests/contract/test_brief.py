@@ -182,3 +182,58 @@ def test_the_brief_stays_compact_for_every_role(tmp_path, monkeypatch):
         result = brief.build_brief(pack, role)
         assert result["char_count"] < 4000, role
         assert result["prompt"].strip(), role
+
+
+def test_the_brief_names_the_four_buckets_and_the_fixed_report_files(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _setup_pack(tmp_path)
+    brief = _use(monkeypatch, pack)
+
+    assert brief.main(["coder", "--wb", "wb-01"]) == 0
+    out = capsys.readouterr().out
+
+    wb_root = pack / "tmp" / "wb" / "wb-01"
+    assert f"- gates_dir: `{(wb_root / 'gates').resolve()}`" in out
+    assert f"- reports_dir: `{(wb_root / 'reports').resolve()}`" in out
+    assert f"- logs_dir: `{(wb_root / 'logs').resolve()}`" in out
+    assert f"- scratch_dir: `{(wb_root / 'scratch').resolve()}`" in out
+    assert "research.md" in out
+    assert "builder.md" in out
+    assert "review-r<N>.md" in out
+    assert "<role>-<step>.log" in out
+    # The tool-owned bucket is what gates call SWARM_ARTIFACTS_DIR.
+    assert f"- artifacts_dir: `{(wb_root / 'gates').resolve()}`" in out
+
+
+def test_json_paths_carry_every_bucket_and_gates_is_the_artifacts_dir(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _setup_pack(tmp_path)
+    brief = _use(monkeypatch, pack)
+
+    assert brief.main(["verifier", "--wb", "wb-01", "--json"]) == 0
+    paths = json.loads(capsys.readouterr().out)["paths"]
+
+    wb_root = pack / "tmp" / "wb" / "wb-01"
+    assert paths["wb_root"] == str(wb_root)
+    assert paths["gates_dir"] == str((wb_root / "gates").resolve())
+    assert paths["reports_dir"] == str((wb_root / "reports").resolve())
+    assert paths["logs_dir"] == str((wb_root / "logs").resolve())
+    assert paths["scratch_dir"] == str((wb_root / "scratch").resolve())
+    assert paths["artifacts_dir"] == paths["gates_dir"]
+
+
+def test_without_a_workbench_the_buckets_are_shown_as_a_placeholder(
+    tmp_path, monkeypatch, capsys
+):
+    pack, _ = _setup_pack(tmp_path)
+    brief = _use(monkeypatch, pack)
+
+    assert brief.main(["architect", "--json"]) == 0
+    paths = json.loads(capsys.readouterr().out)["paths"]
+
+    assert paths["gates_dir"].endswith("<wb-id>/gates")
+    assert paths["reports_dir"].endswith("<wb-id>/reports")
+    # No workbench means gates fall back to the project's artifacts_root.
+    assert paths["artifacts_dir"] != paths["gates_dir"]

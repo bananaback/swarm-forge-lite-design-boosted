@@ -101,11 +101,11 @@ Reject at most twice on the same defect. Hit that limit? Stop cleanly and ask
 `planner-lead` to escalate the pattern to the operator.
 
 ## Output & Done When
-Write findings *only* inside `$SWARM_WB` artifacts
-(`<PACK>/tmp/wb/<wb-id>/artifacts/<task-id>-review.md`): one sharp finding per
+Write findings *only* to `$SWARM_REPORTS_DIR/review-r<N>.md` (`review-r1.md` for
+the first audit, `review-r2.md` after one fix round): one sharp finding per
 line, `path:line — smell — fix`. Never edit tests! State the verdict in the
 report as well: the operator and the planner read it there, and the gate
-receipts under the same artifacts directory are the evidence it cites.
+receipts under `$SWARM_GATES_DIR` are the evidence it cites.
 
 Done when `sf gate full` exits `0` (its `unit` and `acceptance` steps included),
 the verdict is stated with its evidence, every changed test has a named oracle

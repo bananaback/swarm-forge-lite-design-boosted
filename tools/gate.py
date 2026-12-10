@@ -63,6 +63,13 @@ Safety rails, all additive:
 - **Worktree cwd** — when ``SWARM_WB`` names a workbench whose ``meta.json``
   records a ``worktree_path``, gates run inside that worktree (plus the
   project's ``gates_cwd``), never in the main checkout.
+- **Pack-local caches** — pytest's ``cache_dir`` (``-o
+  cache_dir=<PACK>/tmp/.cache/pytest/<run-id>``), ``RUFF_CACHE_DIR``,
+  ``UV_CACHE_DIR`` and ``CCACHE_DIR`` all default to ``<PACK>/tmp/.cache/``, so
+  a gate never scatters dot-cache folders into the project or the workspace
+  root. A command that already spells ``cache_dir=`` or passes ``-p
+  no:cacheprovider`` keeps its own choice, and an explicit toolchain/gate_env
+  value beats the default.
 - **Admission slots** — every subprocess is wrapped in
   ``slots.acquire_slot`` so twenty agents cannot thrash one CPU.  Cheap gates
   take the ``fast`` pool, expensive ones the ``heavy`` pool; ``--dry-run``
@@ -263,6 +270,35 @@ def _wb_active() -> bool:
     return bool(_wb_id() or os.environ.get("SWARM_ARTIFACTS_DIR", "").strip())
 
 
+def pack_cache_root(pack: Path | None = None) -> Path:
+    """``<PACK>/tmp/.cache`` — the one place a gate's fallback caches live.
+
+    Nothing a gate runs may write a dot-cache folder into the project or the
+    workspace root (``<PACK PARENT>``): a tool run from the workspace root
+    would otherwise scatter ``.pytest_cache`` / ``.ruff_cache`` / ``uv``
+    directories there. ``pack`` is the pack the caller is planning for, so a
+    gate built for a throwaway/fixture pack resolves its cache there and never
+    inside the live checkout; omitting it means the module-level ``PACK``.
+    """
+    base = Path(pack) if pack is not None else PACK
+    return (base / "tmp" / ".cache").resolve()
+
+
+def _pytest_cache_run_id() -> str:
+    """The bucket a pytest run writes: its workbench, its project, or ``main``."""
+    return (
+        os.environ.get("SWARM_WB", "").strip()
+        or os.environ.get("PACK_PROJECT", "").strip()
+        or "main"
+    )
+
+
+def pytest_cache_dir(pack: Path | None = None, run_id: str | None = None) -> Path:
+    """``<PACK>/tmp/.cache/pytest/<run-id>`` — where pytest must keep its cache."""
+    bucket = run_id if run_id is not None else _pytest_cache_run_id()
+    return (pack_cache_root(pack) / "pytest" / bucket).resolve()
+
+
 def _expand_str(text: str, project: Path, artifacts: Path, pack: Path) -> str:
     return (
         text.replace(PACK_TOKEN, str(pack))
@@ -331,9 +367,13 @@ def _default_gates(
     thresholds: dict | None = None,
     config: dict | None = None,
     artifacts: Path | None = None,
+    pack: Path | None = None,
 ) -> dict[str, list[str]]:
     """The Python reference implementation, derived from the project entry."""
-    resolved_artifacts = artifacts or packconfig.artifacts_dir(PACK, entry, project)
+    base_pack = Path(pack) if pack is not None else PACK
+    resolved_artifacts = artifacts or packconfig.artifacts_dir(
+        base_pack, entry, project
+    )
     thresh = dict(DEFAULT_THRESHOLDS)
     thresh.update(thresholds or ((config or {}).get("thresholds") or {}))
     tc = _toolchain(entry, config)
@@ -341,17 +381,14 @@ def _default_gates(
         entry, config=config, project=project, artifacts=resolved_artifacts
     )
     ruff_exe = (
-        _expand_str(str(tc["ruff"]), project, resolved_artifacts, PACK)
+        _expand_str(str(tc["ruff"]), project, resolved_artifacts, base_pack)
         if tc.get("ruff")
         else "ruff"
     )
     lint = entry.get("lint_paths", ".")
     unit = entry.get("unit_paths", "tests/unit")
-    pytest_cache_args = (
-        ["-o", f"cache_dir={resolved_artifacts / '.pytest_cache'}"]
-        if _wb_active()
-        else []
-    )
+    # A default pytest gate keeps its cache in the pack, never in the project.
+    pytest_cache_args = ["-o", f"cache_dir={pytest_cache_dir(base_pack)}"]
     gates = {
         "lint": [ruff_exe, "check", lint],
         "format_check": [ruff_exe, "format", "--check", lint],
@@ -443,14 +480,22 @@ def resolve(
     thresholds: dict | None = None,
     config: dict | None = None,
     artifacts: Path | None = None,
+    pack: Path | None = None,
 ) -> dict[str, tuple[list[str], str]]:
     """Every gate as (command, where it came from). Config overrides defaults.
 
     Only single-command gates appear here; the composite gates are expansions
-    over these names and are produced by :func:`plan_gate`.
+    over these names and are produced by :func:`plan_gate`. ``pack`` scopes the
+    cache defaults: a fixture pack must never resolve a cache path inside the
+    real pack.
     """
     defaults = _default_gates(
-        project, entry, thresholds=thresholds, config=config, artifacts=artifacts
+        project,
+        entry,
+        thresholds=thresholds,
+        config=config,
+        artifacts=artifacts,
+        pack=pack,
     )
     gates = {name: (cmd, DEFAULTS_NOTE) for name, cmd in defaults.items()}
     for name, value in (entry.get("gates") or {}).items():
@@ -779,16 +824,36 @@ def coverage_combine_command(command: Sequence[str], data_file: Path) -> list[st
     return [*prefix, "combine", "--data-file", str(data_file)]
 
 
-def _inject_wb_pytest_cache(command: list[str], artifacts: Path) -> list[str]:
-    if not _wb_active():
+def _inject_pack_pytest_cache(
+    command: list[str], cache_dir: Path | None = None
+) -> list[str]:
+    """Point a pytest command's cache at ``<PACK>/tmp/.cache/pytest/<run-id>``.
+
+    pytest writes ``.pytest_cache`` relative to its rootdir by default, which
+    means a gate run from the workspace root leaves a dot-cache folder beside
+    the pack.  The injection is unconditional — the pack cache is the default,
+    not a workbench-only nicety — but it never fights the project:
+
+    - a command that already spells ``cache_dir=`` keeps its own directory;
+    - a command that passes ``-p no:cacheprovider`` asked for no cache at all;
+    - a command that is not pytest is untouched.
+    """
+    if not command:
         return command
-    if any("cache_dir=" in part for part in command):
+    if any("cache_dir=" in str(part) for part in command):
         return command
-    if "pytest" not in command:
+    if any("no:cacheprovider" in str(part) for part in command):
         return command
-    idx = command.index("pytest")
-    cache_arg = f"cache_dir={artifacts / '.pytest_cache'}"
-    return [*command[: idx + 1], "-o", cache_arg, *command[idx + 1 :]]
+    index = _pytest_index(command)
+    if index is None:
+        return command
+    resolved_cache = Path(cache_dir) if cache_dir is not None else pytest_cache_dir()
+    return [
+        *command[: index + 1],
+        "-o",
+        f"cache_dir={resolved_cache}",
+        *command[index + 1 :],
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1582,19 +1647,25 @@ def _environment(
     *,
     config: dict | None = None,
     artifacts: Path | None = None,
+    pack: Path | None = None,
 ) -> dict[str, str]:
-    resolved_artifacts = artifacts or packconfig.artifacts_dir(PACK, entry, project)
+    base_pack = Path(pack) if pack is not None else PACK
+    resolved_artifacts = artifacts or packconfig.artifacts_dir(
+        base_pack, entry, project
+    )
+    cache_root = pack_cache_root(base_pack)
     environment = dict(os.environ)
     environment["PACK_PROJECT"] = name
     environment["SWARM_ARTIFACTS_DIR"] = str(resolved_artifacts)
     environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-    environment.setdefault(
-        "RUFF_CACHE_DIR", str((resolved_artifacts / ".ruff_cache").resolve())
-    )
+    # Every fallback cache lives in the pack, so a tool run from the workspace
+    # root cannot scatter dot-cache folders there. A project value (toolchain
+    # `uv_cache`, `gate_env`, or the caller's own exported variable) still wins.
+    environment.setdefault("RUFF_CACHE_DIR", str(cache_root / "ruff"))
     extra_py = [
-        str(PACK / "tools"),
-        str(PACK / "tools" / "shared"),
-        str(PACK / "tools" / "refactorer"),
+        str(base_pack / "tools"),
+        str(base_pack / "tools" / "shared"),
+        str(base_pack / "tools" / "refactorer"),
     ]
     existing_py = environment.get("PYTHONPATH", "")
     environment["PYTHONPATH"] = (
@@ -1607,7 +1678,8 @@ def _environment(
     if extra_path:
         raw_paths = [extra_path] if isinstance(extra_path, str) else list(extra_path)
         expanded_paths = [
-            _expand_str(str(p), project, resolved_artifacts, PACK) for p in raw_paths
+            _expand_str(str(p), project, resolved_artifacts, base_pack)
+            for p in raw_paths
         ]
         existing_path = environment.get("PATH", "")
         environment["PATH"] = (
@@ -1617,27 +1689,29 @@ def _environment(
         )
     if tc.get("cxx"):
         environment["CXX"] = _expand_str(
-            str(tc["cxx"]), project, resolved_artifacts, PACK
+            str(tc["cxx"]), project, resolved_artifacts, base_pack
         )
     if tc.get("cmake"):
         environment["CMAKE"] = _expand_str(
-            str(tc["cmake"]), project, resolved_artifacts, PACK
+            str(tc["cmake"]), project, resolved_artifacts, base_pack
         )
     if tc.get("uv_cache") and "UV_CACHE_DIR" not in environment:
         environment["UV_CACHE_DIR"] = _expand_str(
-            str(tc["uv_cache"]), project, resolved_artifacts, PACK
+            str(tc["uv_cache"]), project, resolved_artifacts, base_pack
         )
     for key, value in (entry.get("gate_env") or {}).items():
-        environment[key] = _expand_str(str(value), project, resolved_artifacts, PACK)
-    if not environment.get("UV_CACHE_DIR") and not _home_cache_writable():
-        environment["UV_CACHE_DIR"] = str(PACK / "tmp" / "uvcache")
+        environment[key] = _expand_str(
+            str(value), project, resolved_artifacts, base_pack
+        )
+    # The pack's own caches are the default — no probing of ``~/.cache``, whose
+    # writability is no longer the question. `uv run` in one of these projects
+    # would otherwise download a cache per tool invocation from the workspace
+    # root; a configured toolchain `uv_cache` / `gate_env` value already won.
+    if not environment.get("UV_CACHE_DIR"):
+        environment["UV_CACHE_DIR"] = str(cache_root / "uv")
+    if not environment.get("CCACHE_DIR"):
+        environment["CCACHE_DIR"] = str(cache_root / "ccache")
     return environment
-
-
-def _home_cache_writable() -> bool:
-    uv_cache = Path.home() / ".cache" / "uv"
-    probe = uv_cache if uv_cache.exists() else Path.home() / ".cache"
-    return probe.exists() and os.access(probe, os.W_OK)
 
 
 def make_context(
@@ -1697,7 +1771,11 @@ def make_context(
         gates
         if gates is not None
         else resolve(
-            resolved_project, entry, config=config, artifacts=resolved_artifacts
+            resolved_project,
+            entry,
+            config=config,
+            artifacts=resolved_artifacts,
+            pack=Path(pack),
         )
     )
     resolved_env = (
@@ -1709,6 +1787,7 @@ def make_context(
             resolved_project,
             config=config,
             artifacts=resolved_artifacts,
+            pack=Path(pack),
         )
     )
     # Every gate subprocess inherits the same budget, however `env` arrived.
@@ -1758,7 +1837,7 @@ def _prepare_command(
     prepared = _expand(
         list(command), ctx.project, artifacts=ctx.artifacts, pack=ctx.pack
     )
-    prepared = _inject_wb_pytest_cache(prepared, ctx.artifacts)
+    prepared = _inject_pack_pytest_cache(prepared, pytest_cache_dir(ctx.pack))
     prepared = inject_pytest_workers(prepared, workers=ctx.workers)
     if is_parallel_coverage(prepared):
         prepared = add_coverage_parallel_mode(prepared)
@@ -2202,6 +2281,48 @@ def _write_step_receipts(
         )
 
 
+_CACHE_ENV_KEYS = ("UV_CACHE_DIR", "RUFF_CACHE_DIR", "CCACHE_DIR")
+
+
+def _ensure_cache_dirs(ctx: GateContext, steps: Sequence[PlannedStep]) -> None:
+    """Create every pack-local cache bucket the planned steps will write.
+
+    Only paths under ``<PACK>/tmp/.cache`` are created here. A configured cache
+    outside the pack belongs to the project (or a shared/read-only mirror) and
+    is left alone — except ``UV_CACHE_DIR``, which `uv` refuses to start
+    without and which the runner has always created.
+    """
+    root = pack_cache_root(ctx.pack)
+    for key in _CACHE_ENV_KEYS:
+        raw = str(ctx.env.get(key) or "").strip()
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        try:
+            path.resolve().relative_to(root)
+        except ValueError:
+            if key == "UV_CACHE_DIR":
+                path.mkdir(parents=True, exist_ok=True)
+            continue
+        path.mkdir(parents=True, exist_ok=True)
+    for step in steps:
+        for index, part in enumerate(step.command):
+            text = str(part)
+            raw = ""
+            if text == "-o" and index + 1 < len(step.command):
+                raw = str(step.command[index + 1])
+            elif text.startswith("--override-ini="):
+                raw = text.split("=", 1)[1]
+            if not raw.startswith("cache_dir="):
+                continue
+            path = Path(raw.split("=", 1)[1]).expanduser()
+            try:
+                path.resolve().relative_to(root)
+            except ValueError:
+                continue
+            path.mkdir(parents=True, exist_ok=True)
+
+
 def run_gate(ctx: GateContext, gate_name: str) -> int:
     """Plan, execute, and receipt one gate. Returns its exit code."""
     timing_failure = _timing_failure(ctx, gate_name)
@@ -2267,8 +2388,7 @@ def run_gate(ctx: GateContext, gate_name: str) -> int:
         return EXIT_USAGE
 
     ctx.artifacts.mkdir(parents=True, exist_ok=True)
-    if ctx.env.get("UV_CACHE_DIR"):
-        Path(ctx.env["UV_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+    _ensure_cache_dirs(ctx, steps)
 
     tree_hash = compute_tree_hash(ctx.workdir)
     started = time.monotonic()
@@ -2481,7 +2601,7 @@ def main(argv: list[str] | None = None) -> int:
     # artifacts stay outside the tree (`<PACK>/tmp/...`), where they belong.
     project = rebase_project(checkout, active_worktree(PACK))
     artifacts = packconfig.artifacts_dir(PACK, entry, checkout)
-    gates = resolve(project, entry, config=config, artifacts=artifacts)
+    gates = resolve(project, entry, config=config, artifacts=artifacts, pack=PACK)
 
     if args.list or not args.gates:
         print("\n".join(gate_names(gates)))

@@ -26,7 +26,7 @@ operator
 - **Close-out cleanup:** workbenches, worktrees, and scratch are ephemeral hot
   state. When a task finishes, `planner-lead` asks whether more changes are
   needed or it is ready to clean up; on *"clean"*, it runs `sf clean --all` so
-  the next task starts with zero stale artifacts.
+  the next task starts with zero stale run state.
 
 ## Gates
 
@@ -38,7 +38,7 @@ operator
 | implementation | builder | red test first, then green; `sf gate fast` exits 0 in under three seconds |
 | structure | builder | `sf gate crap --changed` ≤ 10.0; `sf gate dry --changed` < 0.82 |
 | audit & terminal | verifier | `sf gate full` exits 0; `sf arch check` exits 0 (plus `sf native arch` when the task touches C/C++) |
-| verdict | verifier | the accept or reject is stated in the report and in the review; gate receipts stay under the workbench artifacts |
+| verdict | verifier | the accept or reject is stated in the report and in `reports/review-r<N>.md`; gate receipts stay in the workbench `gates/` bucket |
 | integration | operator | the accepted tree is committed and merged with ordinary git |
 
 ## Roles
@@ -46,14 +46,14 @@ operator
 | Role | Owns | Writes |
 |---|---|---|
 | [planner-lead](planner-lead.md) | preflight, Wave 0 design lock, specs, `.feature`, disjoint scopes, dispatch | `NN-*.md`, `design/*.json`, `*.feature`, project entries in `config/pack.local.json` |
-| [builder](builder.md) | red/green tests, implementation, CRAP/DRY, property tests — one hot loop | scoped `write_scope` + `test_scope` |
-| [verifier](verifier.md) | read-only audit: oracles, mutation honesty, boundaries, terminal gate, verdict | findings and gate receipts only inside `$SWARM_WB` artifacts |
-| [coder](coder.md) | standalone unit tests, acceptance handlers, implementation | scoped `write_scope` + `test_scope` |
-| [test-reviewer](test-reviewer.md) | standalone test verdict and mutation-honesty audit | findings only in `$SWARM_WB` artifacts |
-| [refactorer](refactorer.md) | standalone complexity, duplication, property tests | scoped `write_scope` + `test_scope` |
-| [architect](architect.md) | standalone Uncle Bob boundaries and terminal gate | scoped `write_scope` + `test_scope` |
+| [builder](builder.md) | red/green tests, implementation, CRAP/DRY, property tests — one hot loop | scoped `write_scope` + `test_scope`; `reports/builder.md` |
+| [verifier](verifier.md) | read-only audit: oracles, mutation honesty, boundaries, terminal gate, verdict | findings in `$SWARM_REPORTS_DIR` (`reports/review-r<N>.md`); no source edits |
+| [coder](coder.md) | standalone unit tests, acceptance handlers, implementation | scoped `write_scope` + `test_scope`; report in the dispatch reply |
+| [test-reviewer](test-reviewer.md) | standalone test verdict and mutation-honesty audit | findings in `$SWARM_REPORTS_DIR` (`reports/review-r<N>.md`) |
+| [refactorer](refactorer.md) | standalone complexity, duplication, property tests | scoped `write_scope` + `test_scope`; report in the dispatch reply |
+| [architect](architect.md) | standalone Uncle Bob boundaries and terminal gate | scoped `write_scope` + `test_scope`; report in the dispatch reply |
 | [native-plugin](native-plugin.md) | optional C/C++/GPU plugin & soak playbook (`native_mode` only) | scoped native `write_scope` + `test_scope` |
-| [research](research.md) | optional research-first playbook for external epistemic grounding and primary-source verification | `RESEARCH.md` in pack scratch or the task's workbench artifacts |
+| [research](research.md) | optional research-first playbook for external epistemic grounding and primary-source verification | `reports/research.md` in the task's workbench |
 
 ## Parallelism & Reporting
 
@@ -98,6 +98,57 @@ task instead of roughly a dozen, because the builder's `sf gate fast` is the
 only in-loop run and the verifier's `sf gate full` is the only full one. It also
 halves cold starts: one builder context and one verifier context instead of four
 relay hops.
+
+## Artifacts & Environment
+
+One workbench per task owns everything a worker produces, so a finished run is
+inspectable without replaying a transcript. The root is `<PACK>/tmp/wb/<wb-id>/`,
+and it holds exactly four buckets:
+
+| Bucket | Owner | Holds |
+|---|---|---|
+| `gates/` | tools only | `receipts/<gate>.json`, `coverage/`, `metrics/`, `acceptance/` — `SWARM_ARTIFACTS_DIR` points here, so a script written against the old layout keeps working |
+| `reports/` | agents only | deliverables: `research.md`, `builder.md`, `review-r<N>.md` |
+| `logs/` | agents only | step logs named `logs/<role>-<step>.log` |
+| `scratch/` | throwaway | probes and one-off runs; wiped with the workbench |
+
+`meta.json` and `env.sh` sit at the root beside the buckets and belong to the
+tools; no role edits them. A file anywhere else under the root is stray, and
+`sf clean` names it before sweeping.
+
+`sf wb env <wb-id>` exports the addresses, so no card hard-codes a path:
+
+| Variable | Points at |
+|---|---|
+| `SWARM_GATES_DIR` | the `gates/` bucket |
+| `SWARM_REPORTS_DIR` | the `reports/` bucket |
+| `SWARM_LOGS_DIR` | the `logs/` bucket |
+| `SWARM_SCRATCH_DIR` | the `scratch/` bucket |
+| `SWARM_ARTIFACTS_DIR` | the same `gates/` bucket, kept for compatibility |
+| `SWARM_WB`, `SWARM_WORKDIR` | the workbench id and the tree to edit |
+| `UV_CACHE_DIR`, `RUFF_CACHE_DIR`, `CCACHE_DIR` | pack-local build caches |
+
+Report names are fixed so the operator always knows where to look:
+
+- `reports/research.md` — the research card's verified truth.
+- `reports/builder.md` — the builder's loop report.
+- `reports/review-r<N>.md` — review round `N`: the verifier's audit in a planned
+  wave, the test reviewer's verdict on the standalone path. A reject and its
+  re-audit write `review-r2.md`; a closed round is never overwritten.
+
+`coder`, `refactorer`, and `architect` have no fixed report file: their
+deliverable is the report in the dispatch reply, and a file they do leave behind
+belongs under `$SWARM_REPORTS_DIR`, never inside the tree they changed.
+
+`<PACK>/tmp/latest/<project>` is a symlink to the newest workbench for that
+project, so inspection starts at one stable path. `sf clean --project <p>`
+removes that project's artifact directory and every inactive workbench for it,
+and warns about stray files outside the four buckets; `--all` sweeps every
+workbench and `--force` includes the active ones.
+
+Caches stay inside the pack: `UV_CACHE_DIR`, `RUFF_CACHE_DIR`, `CCACHE_DIR`, and
+the suite runner's own `cache_dir` all live under `<PACK>/tmp/.cache/`, so the
+workspace root never grows a dot-cache folder.
 
 ## Deliberately Absent
 

@@ -670,8 +670,8 @@ def test_a_detected_project_venv_is_shared_by_every_worktree(git_env):
 
     assert env["VIRTUAL_ENV"] == str(venv.resolve())
     assert env["UV_PROJECT_ENVIRONMENT"] == str(venv.resolve())
-    assert env["UV_CACHE_DIR"] == str((pack / "tmp" / "uvcache").resolve())
-    assert env["CCACHE_DIR"] == str((pack / "tmp" / "ccache").resolve())
+    assert env["UV_CACHE_DIR"] == str((pack / "tmp" / ".cache" / "uv").resolve())
+    assert env["CCACHE_DIR"] == str((pack / "tmp" / ".cache" / "ccache").resolve())
 
 
 def test_a_configured_shared_venv_wins_and_expands_tokens(tmp_path):
@@ -712,7 +712,7 @@ def test_venv_keys_are_omitted_when_no_venv_exists(git_env):
 
     assert "VIRTUAL_ENV" not in env
     assert "UV_PROJECT_ENVIRONMENT" not in env
-    assert env["CCACHE_DIR"] == str((pack / "tmp" / "ccache").resolve())
+    assert env["CCACHE_DIR"] == str((pack / "tmp" / ".cache" / "ccache").resolve())
 
 
 def test_uv_cache_precedence_is_preserved(git_env):
@@ -755,10 +755,10 @@ def test_twenty_worktrees_share_one_venv_and_one_cache(tmp_path):
         str((repo / ".venv").resolve())
     }
     assert {env["CCACHE_DIR"] for env in envs} == {
-        str((pack / "tmp" / "ccache").resolve())
+        str((pack / "tmp" / ".cache" / "ccache").resolve())
     }
     assert {env["UV_CACHE_DIR"] for env in envs} == {
-        str((pack / "tmp" / "uvcache").resolve())
+        str((pack / "tmp" / ".cache" / "uv").resolve())
     }
     for row in created:
         assert Path(row["worktree_path"]).is_dir()

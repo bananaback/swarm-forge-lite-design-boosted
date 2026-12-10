@@ -299,7 +299,7 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
     assert dry["container"] == "app-dev"
     assert isinstance(dry["ssh_command"], list)
 
-    # Real exec with SWARM_WB writes receipt under pack/tmp/wb/<wb>/artifacts/receipts/
+    # Real exec with SWARM_WB writes receipt under pack/tmp/wb/<wb>/gates/receipts/
     monkeypatch.setenv("SWARM_WB", "wb-remote-1")
     monkeypatch.delenv("SWARM_ARTIFACTS_DIR", raising=False)
 
@@ -327,7 +327,7 @@ def test_exec_remote_protected_dry_run_and_receipt(tmp_path, monkeypatch):
         / "tmp"
         / "wb"
         / "wb-remote-1"
-        / "artifacts"
+        / "gates"
         / "receipts"
         / "remote-build.json"
     )
@@ -438,7 +438,7 @@ def test_cli_list_probe_exec_and_error_cases(tmp_path, monkeypatch, capsys):
     assert exec_out["exit_code"] == 42
     assert "ls -la --color=never" in seen[0][-1]
     assert (
-        pack / "tmp" / "wb" / "wb-cli" / "artifacts" / "receipts" / "cli-run.json"
+        pack / "tmp" / "wb" / "wb-cli" / "gates" / "receipts" / "cli-run.json"
     ).is_file()
 
 

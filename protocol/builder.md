@@ -20,11 +20,12 @@ python3 tools/sf.py brief builder --project <p> --wb <wb-id>
 ```
 
 The packet is role-shaped, not role-bound: it carries the resolved project
-paths, `SWARM_WB`, `available_gates`, and gate commands I need. The task itself
-comes in the planner's dispatch message, with its explicit `write_scope` and
-`test_scope`. I read `../constitution.md` (and its articles), `../PROJECT.md`,
-this card, and `../config/pack.local.json` (never touching tracked
-`config/pack.json`).
+paths, `SWARM_WB`, the bucket paths (`SWARM_GATES_DIR`, `SWARM_REPORTS_DIR`,
+`SWARM_LOGS_DIR`, `SWARM_SCRATCH_DIR`), `available_gates`, and gate commands I
+need. The task itself comes in the planner's dispatch message, with its explicit
+`write_scope` and `test_scope`. I read `../constitution.md` (and its articles),
+`../PROJECT.md`, this card, and `../config/pack.local.json` (never touching
+tracked `config/pack.json`).
 
 I work inside my own ephemeral worktree (`<PACK PARENT>/.wt-<wb-id>`), created
 with `sf wb create <wb-id> --worktree`. `SWARM_WORKDIR` points at it, so every
@@ -92,10 +93,13 @@ assertions is how bugs get shipped. Every test I write passes this list:
   repeating its value in the test.
 
 ## Shape of My Report
-Files changed inside scope, every command with its exit status, the worst CRAP
-score before and after the sculpt, the DRY verdict, the invariants I pinned with
-property tests, and the exact tests `verifier` should audit next. No hand-waving
-about "looks clean".
+My report is `$SWARM_REPORTS_DIR/builder.md`: files changed inside scope, every
+command with its exit status, the worst CRAP score before and after the sculpt,
+the DRY verdict, the invariants I pinned with property tests, and the exact
+tests `verifier` should audit next. No hand-waving about "looks clean". Step
+logs land as `logs/builder-<step>.log` in `$SWARM_LOGS_DIR`, and any probe I
+script while I think lives in `$SWARM_SCRATCH_DIR` — never in the worktree, and
+never in `$SWARM_GATES_DIR`, which is the tools' bucket.
 
 ## Done When
 The red test failed for the intended reason and now passes; `sf gate fast` exits

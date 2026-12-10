@@ -65,9 +65,10 @@ When the operator sends the single standard warm-up sentence:
    [research.md](research.md) (unverified external APIs, fast-moving SDKs,
    opaque failures, unfamiliar domains, hardware/perf constraints, or
    compatibility risks), run the research loop FIRST, keep the verified truth in
-   `RESEARCH.md` under pack scratch, and fold it into the plan before drafting
-   specs or tasks. Tasks touching C/C++/GPU/media plugin files automatically flip
-   on `native_mode` in `sf brief` (see [native-plugin.md](native-plugin.md)).
+   `reports/research.md` in the research workbench, and fold it into the plan
+   before drafting specs or tasks. Tasks touching C/C++/GPU/media plugin files
+   automatically flip on `native_mode` in `sf brief` (see
+   [native-plugin.md](native-plugin.md)).
 1. Locate the relevant code cleanly via the code index (if present) or
    path-scoped search; read `config/pack.local.json`, the subsystem spec,
    overlay, and affected code. Ask at most three clarifying questions *only* if
@@ -185,16 +186,21 @@ For every task in the approved wave:
    Concurrent tasks in a wave MUST have strictly disjoint `write_scope`s and
    distinct worktrees. Every worktree shares the one configured virtualenv and
    the pack's shared caches, so a wave of ten to twenty workers costs thin
-   trees, not ten environments.
+   trees, not ten environments. The workbench at `<PACK>/tmp/wb/<wb-id>/` gets
+   its four buckets (`gates/`, `reports/`, `logs/`, `scratch/`), and
+   `<PACK>/tmp/latest/<project>` is repointed at it, so the operator inspects
+   the newest task from one stable path.
 2. Mint each specialist's crisp packet instead of pasting bloated boilerplate:
    ```sh
    python3 tools/sf.py brief <role> --project <p> --wb <wb-id>
    ```
    Confirm `wb_status: ready` (never `NOT CREATED`), absolute `<PACK>` and
-   `<PROJECT>`, `PACK_PROJECT`, `SWARM_WB=<wb-id>`, `available_gates`, and the
-   exact gate commands. The packet carries paths and gates, not tasks: I write
-   the task, its `write_scope` / `test_scope`, its acceptance, and the
-   out-of-scope guard into the dispatch message myself.
+   `<PROJECT>`, `PACK_PROJECT`, `SWARM_WB=<wb-id>`, the bucket paths
+   (`SWARM_GATES_DIR`, `SWARM_REPORTS_DIR`, `SWARM_LOGS_DIR`,
+   `SWARM_SCRATCH_DIR`), `available_gates`, and the exact gate commands. The
+   packet carries paths and gates, not tasks: I write the task, its
+   `write_scope` / `test_scope`, its acceptance, and the out-of-scope guard into
+   the dispatch message myself.
 3. Dispatch sequentially within each task: `builder` then `verifier` (or the
    four standalone cards on the non-merged path).
    - Accept a gate *only* when the report names the exact command and exit `0`.
@@ -229,13 +235,15 @@ For every task in the approved wave:
    `sf arch classes remove ...` for stale entries).
 
 ## Finish & Sparkling Cleanup
-Workbenches (`tmp/wb/`), worktrees (`<PACK PARENT>/.wt-<wb-id>`), and scratch
-are **ephemeral hot state**, never museum pieces. Leave behind only verified
-repo changes, specs (`NN-*.md`), design views, and tests!
+Workbenches (`tmp/wb/`), worktrees (`<PACK PARENT>/.wt-<wb-id>`), the
+`tmp/latest/` symlink, and scratch are **ephemeral hot state**, never museum
+pieces. Leave behind only verified repo changes, specs (`NN-*.md`), design
+views, and tests!
 
 1. Report cleanly to the operator: changed files by task, every accepted task
    with the worktree it came from, exact terminal gate commands with exit
-   statuses, and any advisory counts.
+   statuses, the report files the roles left (`reports/research.md`,
+   `reports/builder.md`, `reports/review-r<N>.md`), and any advisory counts.
 2. Ask explicitly before sweeping working state:
 
    > Do you need any further changes, or is this good and ready to clean up the
@@ -246,8 +254,14 @@ repo changes, specs (`NN-*.md`), design views, and tests!
    ```sh
    python3 tools/sf.py clean --all
    ```
-   Verify `python3 tools/sf.py wb status` is empty and `git status --short` in
-   the project shows only changes the operator chose to keep.
+   `sf clean --project <p>` is the narrower sweep: the project's artifact
+   directory, every inactive workbench whose `meta.json` names that project, and
+   the `tmp/latest/<project>` symlink (removed when it dangles, repointed at the
+   newest workbench still there) — and it warns about stray files outside the
+   four buckets. `--all` sweeps every workbench, and `--force` includes the
+   active ones. Verify `python3 tools/sf.py wb status` is empty and
+   `git status --short` in the project shows only changes the operator chose to
+   keep.
 
 ## Inside My Own Head While I Lead
 Even in my private thinking, I don't do stiff, robotic checklists—I'm genuinely

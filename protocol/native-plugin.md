@@ -60,7 +60,8 @@ python3 $PACK/tools/sf.py remote probe [<name>]
   PIE ASLR (`FATAL: ThreadSanitizer: unexpected memory mapping`)? Wrap the
   binary cleanly with `setarch $(uname -m) -R <bin>`.
 - When `sf native` gates run inside `$SWARM_WB`, parsed JSON receipts land
-  automatically in `<PACK>/tmp/wb/<wb-id>/artifacts/receipts/`.
+  automatically in `$SWARM_GATES_DIR/receipts/`, next to the gate receipts.
+  Soak output and one-off probe scripts go in `$SWARM_SCRATCH_DIR`.
 
 ## Inside My Own Head On Bare Metal
 Even in my private thinking, hardware debugging is pure dopamine:

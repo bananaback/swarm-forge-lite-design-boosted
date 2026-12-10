@@ -57,7 +57,7 @@ def _artifacts_dir(*, allow_default: bool = False) -> Path | None:
     if wb_id:
         if "/" in wb_id or "\\" in wb_id or wb_id in {".", ".."}:
             raise NativeError(f"invalid SWARM_WB workbench id {wb_id!r}")
-        return (PACK / "tmp" / "wb" / wb_id / "artifacts").resolve()
+        return (PACK / "tmp" / "wb" / wb_id / "gates").resolve()
     if allow_default:
         return (PACK / "tmp" / "native").resolve()
     return None

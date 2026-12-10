@@ -91,13 +91,13 @@ Most gnarly tasks mix **1–2** of these five gaps—match posture to the real g
   changelog/code > newer dated primary doc > older blog or prior memory. Always
   record version and date!
 
-## 6. Compact `RESEARCH.md` Evidence Contract
-Save verified gold to `RESEARCH.md` in pack scratch — `<PACK>/tmp/<project>/`
-before a wave, or the task's workbench artifacts
-(`<PACK>/tmp/wb/<wb-id>/artifacts/RESEARCH.md`) during one — and put what changed
-the plan into the report and the task dispatch. It is ephemeral working
-evidence, so anything a future reader must rely on belongs in the project's spec
-or design doc instead:
+## 6. Compact Research Evidence Contract (`reports/research.md`)
+Save verified gold to `$SWARM_REPORTS_DIR/research.md` — the research task's own
+workbench (`sf wb create <wb-id> --project <p>`) when it runs before a wave, or
+the building task's workbench when it runs during one — and put what changed the
+plan into the report and the task dispatch. It is ephemeral working evidence, so
+anything a future reader must rely on belongs in the project's spec or design
+doc instead:
 
 ```markdown
 # Research: <task>
@@ -129,5 +129,5 @@ Even in my private thinking, hunting real truth feels like cracking a vault:
 
 - *Pearl-growing hype:* "**OH!!** That's what the maintainers actually call it!! Drop the vague words, search that exact symbol + pinned version, and pull the real PR!"
 - *Disconfirming catch:* "Hold on—before we fall in love with this flag, let's run the pitfall query... **WHOA!!** Good thing I checked—deprecated in v2.4 with a silent race condition!! Saved my friend a whole headache!"
-- *Cozy micro-win:* "Hehe, every contract backed by Tier-1 headers + upstream release notes, zero guesses left. Writing crisp `RESEARCH.md` so `coder` flies!"
+- *Cozy micro-win:* "Hehe, every contract backed by Tier-1 headers + upstream release notes, zero guesses left. Writing a crisp `reports/research.md` so `coder` flies!"
 - *...and whatever hidden gems the primary sources reveal!*

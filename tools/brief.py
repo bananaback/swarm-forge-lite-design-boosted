@@ -7,6 +7,11 @@
 
 Roles: planner-lead, builder, verifier, coder, test-reviewer,
 refactorer, architect.
+
+A brief names the workbench's four buckets so a role never invents a path: the
+tool-owned ``gates/`` (also ``SWARM_ARTIFACTS_DIR``), ``reports/`` with its fixed
+``research.md`` / ``builder.md`` / ``review-r<N>.md`` filenames, ``logs/`` with
+``<role>-<step>.log``, and ``scratch/`` for throwaway probes.
 """
 
 from __future__ import annotations
@@ -164,9 +169,21 @@ def _resolve_context(
 
     resolved_wb = wb_id.strip() or os.environ.get("SWARM_WB", "").strip()
     if resolved_wb:
-        artifacts_dir = (pack / "tmp" / "wb" / resolved_wb / "artifacts").resolve()
-        wb_exists = (pack / "tmp" / "wb" / resolved_wb / "meta.json").is_file()
+        wb_root = pack / "tmp" / "wb" / resolved_wb
+        gates_dir = (wb_root / "gates").resolve()
+        reports_dir = (wb_root / "reports").resolve()
+        logs_dir = (wb_root / "logs").resolve()
+        scratch_dir = (wb_root / "scratch").resolve()
+        # The tool-owned bucket is what gates call SWARM_ARTIFACTS_DIR.
+        artifacts_dir = gates_dir
+        wb_exists = (wb_root / "meta.json").is_file()
     else:
+        template = pack / "tmp" / "wb" / "<wb-id>"
+        wb_root = template
+        gates_dir = template / "gates"
+        reports_dir = template / "reports"
+        logs_dir = template / "logs"
+        scratch_dir = template / "scratch"
         artifacts_dir = packconfig.artifacts_dir(pack, entry, project_root)
         resolved_wb = "<wb-id>"
         wb_exists = False
@@ -198,7 +215,12 @@ def _resolve_context(
             "source_roots": source_roots,
             "specs_dir": str(specs_dir),
             "features_dir": str(features_dir),
+            "wb_root": str(wb_root),
             "artifacts_dir": str(artifacts_dir),
+            "gates_dir": str(gates_dir),
+            "reports_dir": str(reports_dir),
+            "logs_dir": str(logs_dir),
+            "scratch_dir": str(scratch_dir),
         },
     }
 
@@ -329,8 +351,15 @@ def build_brief(
         f"- source_roots: {', '.join(f'`{p}`' for p in paths['source_roots']) or '-'}",
         f"- specs_dir: `{paths['specs_dir']}`",
         f"- features_dir: `{paths['features_dir']}`",
-        f"- artifacts_dir: `{paths['artifacts_dir']}`",
+        f"- artifacts_dir: `{paths['artifacts_dir']}` (the gates bucket)",
         f"- wb_status: {wb_status}",
+        "",
+        "## Workbench Buckets",
+        f"- gates_dir: `{paths['gates_dir']}` — tool-owned receipts; never hand-edit",
+        f"- reports_dir: `{paths['reports_dir']}` — write research.md, builder.md, "
+        + "review-r<N>.md",
+        f"- logs_dir: `{paths['logs_dir']}` — write <role>-<step>.log",
+        f"- scratch_dir: `{paths['scratch_dir']}` — throwaway probes, wiped on close",
         "",
         "## Gates",
         f"- available_gates: {', '.join(ctx['available_gates']) or '-'}",

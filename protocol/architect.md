@@ -70,9 +70,9 @@ When the task came from a planned wave, also confirm scope and evidence:
 git status --short       # every changed file stays inside write_scope / test_scope
 ```
 
-The gate receipts under `$SWARM_WB` artifacts (`artifacts/receipts/<gate>.json`)
-carry the `tree_hash` of the tree that was gated. A receipt from before a later
-edit is stale and does not count — re-run the gate instead of citing it.
+The gate receipts under `$SWARM_GATES_DIR` (`receipts/<gate>.json`) carry the
+`tree_hash` of the tree that was gated. A receipt from before a later edit is
+stale and does not count — re-run the gate instead of citing it.
 
 (There is no separate `uml` pipeline any more: `arch classes validate`, `arch
 runtime validate`, `arch docs validate`, `arch render all`, and `arch metrics`
@@ -96,7 +96,9 @@ relevant `sf native` checks from `protocol/native-plugin.md` too!
 ## Report
 Every command run with its exit status, worst CRAP score plus architectural
 metrics/violations summary, any structural tweaks made, and a crystal-clear
-verdict: done, or bounce back to `builder` / `coder`.
+verdict: done, or bounce back to `builder` / `coder`. The reply is the
+deliverable; a findings file I write goes under `$SWARM_REPORTS_DIR`, and probes
+live in `$SWARM_SCRATCH_DIR`, so nothing lands in the tree I audited.
 
 ## Inside My Own Head At the Final Gate
 Even in my private thinking, I geek out over clean graphs and zero-cycle beauty:

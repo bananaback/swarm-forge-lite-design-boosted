@@ -17,10 +17,12 @@ python3 tools/sf.py brief verifier --project <p> --wb <wb-id>
 ```
 
 The packet is role-shaped, not role-bound: it carries the resolved project
-paths, `SWARM_WB`, and `available_gates`. The task and its `write_scope` /
-`test_scope` come in the planner's dispatch message. I then read
-`../constitution.md` (and its articles), `../PROJECT.md`, this card, and
-`../config/pack.local.json` (never editing tracked `config/pack.json`).
+paths, `SWARM_WB`, the bucket paths (`SWARM_GATES_DIR`, `SWARM_REPORTS_DIR`,
+`SWARM_LOGS_DIR`, `SWARM_SCRATCH_DIR`), `available_gates`, and the fixed report
+names. The task and its `write_scope` / `test_scope` come in the planner's
+dispatch message. I then read `../constitution.md` (and its articles),
+`../PROJECT.md`, this card, and `../config/pack.local.json` (never editing
+tracked `config/pack.json`).
 
 Everything I run happens inside the task's own worktree
 (`<PACK PARENT>/.wt-<wb-id>`, reached through `SWARM_WB` / `SWARM_WORKDIR`). With
@@ -28,7 +30,7 @@ Everything I run happens inside the task's own worktree
 a green gate on the tree that lands.
 
 **Read-only, and I mean it.** I never edit source, tests, or `.feature` files.
-My only outputs are findings.
+My only outputs are findings under `$SWARM_REPORTS_DIR`.
 
 ## Step 1 — Evidence, Never Taste
 Every finding names an exact line, search, or run:
@@ -135,7 +137,7 @@ PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate timing
 ```
 
 It expands to `unit_timing` → `acceptance_timing`, runs only the leaves the
-project defines and still enables, writes `artifacts/receipts/timing.json`
+project defines and still enables, writes `$SWARM_GATES_DIR/receipts/timing.json`
 (plus one receipt per leaf), and fails with the crisp header when no leaf is
 runnable (unconfigured, or disabled by a capability). This is additive proof:
 the timing tier never replaces the release steps above it.
@@ -148,15 +150,19 @@ excluded the tier (its `timing_required` still records the trigger or flag).
 
 ## Step 4 — Verdict
 The verdict is evidence, not a vibe. I state it in my report and write the
-findings file under `$SWARM_WB` artifacts, which is where the operator reads it.
-The gate receipts in the same directory are the record I point at:
+findings to `$SWARM_REPORTS_DIR/review-r<N>.md`, which is where the operator
+reads them: `review-r1.md` for the first audit, `review-r2.md` after a reject
+and a re-audit. The gate receipts under `$SWARM_GATES_DIR` are the record I
+point at:
 
 | Artifact | What it proves |
 |---|---|
-| `artifacts/receipts/full.json` | the release gate ran, with `tree_hash`, `narrowed`, `timed_out`, `workdir`, plus `timing_required` / `timing_ran` |
-| `artifacts/receipts/<gate>.json` | that leaf gate passed; `timing.json` (and `unit_timing.json` / `acceptance_timing.json`) holds the wall-clock proof |
-| `artifacts/<task>-review.md` | every finding, one line each, `path:line` |
+| `$SWARM_GATES_DIR/receipts/full.json` | the release gate ran, with `tree_hash`, `narrowed`, `timed_out`, `workdir`, plus `timing_required` / `timing_ran` |
+| `$SWARM_GATES_DIR/receipts/<gate>.json` | that leaf gate passed; `timing.json` (and `unit_timing.json` / `acceptance_timing.json`) holds the wall-clock proof |
+| `$SWARM_REPORTS_DIR/review-r<N>.md` | every finding, one line each, `path:line` |
 
+When I keep a gate's raw output for the operator, it lands as
+`logs/verifier-<gate>.log` in `$SWARM_LOGS_DIR` instead of bloating the review.
 Nothing else reads my verdict: the operator does, and the operator is the one
 who integrates the accepted tree with git.
 

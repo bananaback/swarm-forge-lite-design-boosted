@@ -34,7 +34,21 @@ def _entry(**extra) -> dict:
     return entry
 
 
-def test_defaults_cover_the_python_reference(tmp_path):
+def inserted_cache_dir(command) -> str:
+    """The `cache_dir` a gate command spells, or ``''`` when it spells none."""
+    for index, part in enumerate(command):
+        if part == "-o" and index + 1 < len(command):
+            following = str(command[index + 1])
+            if following.startswith("cache_dir="):
+                return following.split("=", 1)[1]
+        if str(part).startswith("--override-ini=cache_dir="):
+            return str(part).split("=", 1)[1]
+    return ""
+
+
+def test_defaults_cover_the_python_reference(tmp_path, monkeypatch):
+    monkeypatch.delenv("SWARM_WB", raising=False)
+    monkeypatch.delenv("PACK_PROJECT", raising=False)
     gate = _gate_module()
 
     gates = gate.resolve(tmp_path / "proj", _entry())
@@ -50,6 +64,10 @@ def test_defaults_cover_the_python_reference(tmp_path):
         "lcov",
     }
     assert gates["unit"][0][-1] == "tests/unit"
+    # A default pytest gate keeps its cache in the pack, not the project tree.
+    expected = (PACK / "tmp" / ".cache" / "pytest" / "main").resolve()
+    assert inserted_cache_dir(gates["unit"][0]) == str(expected)
+    assert inserted_cache_dir(gates["coverage"][0]) == str(expected)
 
 
 def test_config_overrides_a_default(tmp_path):
@@ -224,7 +242,7 @@ def test_multi_gate_passthrough_and_receipt_with_swarm_wb(run_tool, tmp_path):
         )
         assert multi.returncode == 0
         assert multi.stdout.count("one") == 2
-        receipt = wb_root / "artifacts" / "receipts" / "ok1.json"
+        receipt = wb_root / "gates" / "receipts" / "ok1.json"
         assert receipt.is_file()
         payload = json.loads(receipt.read_text(encoding="utf-8"))
         assert payload["gate"] == "ok1"
@@ -315,15 +333,12 @@ def test_gate_main_in_process_env_receipts_and_error_guards(
     # failing gate returns exact exit code
     assert gate.main(["fail"]) == 3
 
-    # _inject_wb_pytest_cache when SWARM_WB is active
+    # the pack-local pytest cache is injected for every pytest command
     monkeypatch.setenv("SWARM_WB", "wb-1")
-    injected = gate._inject_wb_pytest_cache(
-        ["python3", "-m", "pytest", "-q"], tmp_path / "art"
-    )
-    assert "-o" in injected and any("cache_dir=" in p for p in injected)
-    assert gate._inject_wb_pytest_cache(
-        ["python3", "-m", "unittest"], tmp_path / "art"
-    ) == [
+    injected = gate._inject_pack_pytest_cache(["python3", "-m", "pytest", "-q"])
+    cache_bucket = (pack / "tmp" / ".cache" / "pytest" / "wb-1").resolve()
+    assert inserted_cache_dir(injected) == str(cache_bucket)
+    assert gate._inject_pack_pytest_cache(["python3", "-m", "unittest"]) == [
         "python3",
         "-m",
         "unittest",
@@ -345,8 +360,10 @@ def test_gate_main_in_process_env_receipts_and_error_guards(
     assert gate.main(["--project", "nope", "ok"]) == 1
     assert "gate:" in capsys.readouterr().err
 
-    # _environment isolates RUFF_CACHE_DIR and PYTHONDONTWRITEBYTECODE into artifacts
+    # _environment keeps every fallback cache under <PACK>/tmp/.cache
     monkeypatch.delenv("RUFF_CACHE_DIR", raising=False)
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("CCACHE_DIR", raising=False)
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     env = gate._environment(
         "demo",
@@ -354,5 +371,8 @@ def test_gate_main_in_process_env_receipts_and_error_guards(
         proj,
         artifacts=tmp_path / "wb-art",
     )
+    cache_root = (pack / "tmp" / ".cache").resolve()
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
-    assert env["RUFF_CACHE_DIR"] == str((tmp_path / "wb-art" / ".ruff_cache").resolve())
+    assert env["RUFF_CACHE_DIR"] == str(cache_root / "ruff")
+    assert env["UV_CACHE_DIR"] == str(cache_root / "uv")
+    assert env["CCACHE_DIR"] == str(cache_root / "ccache")

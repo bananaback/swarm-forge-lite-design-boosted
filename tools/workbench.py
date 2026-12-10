@@ -7,14 +7,31 @@
     python3 tools/workbench.py status [--json]
     python3 tools/workbench.py clean [<wb-id> | --all]
 
-A workbench isolates ``artifacts``, ``build``, and ``scratch`` under
-``<PACK>/tmp/wb/<wb-id>`` and resolves toolchain and concurrency environment
-variables from ``packconfig``. With ``--worktree`` (or a project configured
-``worktree_mode: true``) it also gets a detached checkout at
-``<PACK PARENT>/.wt-<wb-id>``, so an agent edits real files without touching the
-main checkout or another agent's tree. Twenty worktrees share one virtualenv
-and one build cache through the exported ``VIRTUAL_ENV``, ``UV_CACHE_DIR``, and
-``CCACHE_DIR``.
+One workbench is one directory at ``<PACK>/tmp/wb/<wb-id>`` holding exactly four
+buckets, plus two tool-owned files at its root::
+
+    gates/    tool-owned: receipts/<gate>.json, coverage/, metrics/, acceptance/
+              (also exported as SWARM_ARTIFACTS_DIR for compatibility)
+    reports/  agent deliverables only: research.md, builder.md, review-r<N>.md
+    logs/     <role>-<step>.log
+    scratch/  throwaway probes, wiped on close
+    meta.json, env.sh   tool-owned metadata — the documented root exception
+
+The root stays ``tmp/wb/<wb-id>/`` because the native/remote contracts and
+their tests spell that prefix; only the subdirectories are the four buckets.
+``tmp/latest/<project>`` is a relative symlink to the newest workbench of that
+project, so a role addresses "my project's current workbench" without knowing
+its id. Legacy workbenches that still carry ``artifacts/`` or ``build/`` are
+migrated on load or create (``artifacts/`` -> ``gates/``, ``build/`` ->
+``scratch/build/``) so existing receipts survive.
+
+Caches never live in a checkout: pytest, uv, ruff, and ccache all point into
+``<PACK>/tmp/.cache/`` (``pytest/<wb-id>``, ``uv``, ``ruff/<wb-id>``,
+``ccache``). With ``--worktree`` (or a project configured ``worktree_mode:
+true``) a workbench also gets a detached checkout at ``<PACK PARENT>/.wt-<wb-id>``,
+so an agent edits real files without touching the main checkout or another
+agent's tree; every worktree shares one virtualenv and one build cache through
+the exported ``VIRTUAL_ENV``, ``UV_CACHE_DIR``, and ``CCACHE_DIR``.
 
 Git is driven through this module only: every failure surfaces as
 ``WorkbenchError`` with an actionable message, never as a raw traceback.
@@ -42,8 +59,11 @@ except ImportError:  # pragma: no cover - platform guard
 PACK = Path(__file__).resolve().parents[1]
 if str(PACK / "tools" / "shared") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "shared"))
+if str(PACK / "tools") not in sys.path:
+    sys.path.insert(0, str(PACK / "tools"))
 
 import packconfig
+import slots as slots_tool
 
 DEFAULT_MAX_AGENTS = 3
 DEFAULT_PYTEST_WORKERS = 3
@@ -53,6 +73,45 @@ DEFAULT_BASE_REF = "HEAD"
 # every mutating worktree call is serialized through this lock file.
 GIT_LOCK_NAME = ".git-worktree.lock"
 GIT_LOCK_WAIT_SECONDS = 120
+
+# --- workbench layout ------------------------------------------------------
+#: The four buckets every workbench root holds, and nothing else.
+GATES = "gates"
+REPORTS = "reports"
+LOGS = "logs"
+SCRATCH = "scratch"
+BUCKETS = (GATES, REPORTS, LOGS, SCRATCH)
+#: Tool-owned subdirectory of ``gates/`` that must exist before the first gate.
+RECEIPTS = "receipts"
+#: The only workbench-root entries that are not strays.
+TOOL_OWNED_ROOT = frozenset({GATES, REPORTS, LOGS, SCRATCH, "meta.json", "env.sh"})
+#: Retired layout -> bucket it now belongs to; migrated on load or create.
+LEGACY_DIRS = (("artifacts", GATES), ("build", f"{SCRATCH}/build"))
+#: Files a project's ``tmp/<project>/`` directory may hold without a warning.
+PROJECT_ALLOWLIST = frozenset(
+    {
+        "receipts",
+        "acceptance",
+        "target",
+        "coverage",
+        "metrics",
+        ".metrics",
+        ".coverage",
+        ".pytest_cache",
+        ".ruff_cache",
+        "__pycache__",
+    }
+)
+#: ``tmp/`` entries that are tool state, never projects.
+TMP_TOOL_ENTRIES = frozenset(
+    {"wb", "wt", ".slots", ".cache", "latest", ".wtlock", "uvcache"}
+)
+CACHE_DIR = ".cache"
+LATEST_DIR = "latest"
+CACHE_NAMES = ("pytest", "uv", "ruff", "ccache")
+#: A real workspace can accumulate hundreds of stray scratch files; a command
+#: prints this many and then one "and N more" line instead of drowning the user.
+MAX_STRAY_WARNINGS = 20
 
 
 class WorkbenchError(RuntimeError):
@@ -75,6 +134,22 @@ def validate_wb_id(wb_id: str) -> str:
     return text
 
 
+def validate_project_name(project: str) -> str:
+    """Validate a project name used as one ``tmp/latest/`` symlink component."""
+    text = project.strip()
+    if (
+        not text
+        or text != project
+        or text in {".", ".."}
+        or text.startswith(".")
+        or "/" in text
+        or "\\" in text
+        or any(ch.isspace() for ch in text)
+    ):
+        raise WorkbenchError(f"invalid project name {project!r}")
+    return text
+
+
 def wb_root(pack: Path) -> Path:
     """Return the root folder containing all workbenches."""
     return (pack / "tmp" / "wb").resolve()
@@ -83,6 +158,68 @@ def wb_root(pack: Path) -> Path:
 def wb_dir(pack: Path, wb_id: str) -> Path:
     """Return the directory for one validated workbench."""
     return wb_root(pack) / validate_wb_id(wb_id)
+
+
+def bucket_dir(pack: Path, wb_id: str, bucket: str) -> Path:
+    """Return one of the four workbench buckets (``gates``/``reports``/...)."""
+    if bucket not in BUCKETS:
+        raise WorkbenchError(f"unknown workbench bucket {bucket!r}")
+    return wb_dir(pack, wb_id) / bucket
+
+
+def gates_dir(pack: Path, wb_id: str) -> Path:
+    """Return ``<wb>/gates``: the tool-owned bucket (``SWARM_ARTIFACTS_DIR``)."""
+    return bucket_dir(pack, wb_id, GATES)
+
+
+def reports_dir(pack: Path, wb_id: str) -> Path:
+    """Return ``<wb>/reports``: agent deliverables only."""
+    return bucket_dir(pack, wb_id, REPORTS)
+
+
+def logs_dir(pack: Path, wb_id: str) -> Path:
+    """Return ``<wb>/logs``: ``<role>-<step>.log`` captures."""
+    return bucket_dir(pack, wb_id, LOGS)
+
+
+def scratch_dir(pack: Path, wb_id: str) -> Path:
+    """Return ``<wb>/scratch``: throwaway probes, wiped on close."""
+    return bucket_dir(pack, wb_id, SCRATCH)
+
+
+def cache_root(pack: Path) -> Path:
+    """Return ``<PACK>/tmp/.cache``, the one home for every tool cache."""
+    return (pack / "tmp" / CACHE_DIR).resolve()
+
+
+def pytest_cache_dir(pack: Path, wb_id: str) -> Path:
+    """Return the per-workbench pytest cache under ``tmp/.cache/pytest``."""
+    return (cache_root(pack) / "pytest" / validate_wb_id(wb_id)).resolve()
+
+
+def ruff_cache_dir(pack: Path, wb_id: str) -> Path:
+    """Return the per-workbench ruff cache under ``tmp/.cache/ruff``."""
+    return (cache_root(pack) / "ruff" / validate_wb_id(wb_id)).resolve()
+
+
+def uv_cache_dir(pack: Path) -> Path:
+    """Return the shared uv cache at ``tmp/.cache/uv``."""
+    return (cache_root(pack) / "uv").resolve()
+
+
+def ccache_dir(pack: Path) -> Path:
+    """Return the shared compiler cache at ``tmp/.cache/ccache``."""
+    return (cache_root(pack) / "ccache").resolve()
+
+
+def latest_root(pack: Path) -> Path:
+    """Return ``<PACK>/tmp/latest``: one relative symlink per project."""
+    return (pack / "tmp" / LATEST_DIR).resolve()
+
+
+def latest_link(pack: Path, project: str) -> Path:
+    """Return the ``tmp/latest/<project>`` symlink path for a project."""
+    return latest_root(pack) / validate_project_name(project)
 
 
 def wt_root(pack: Path) -> Path:
@@ -392,6 +529,294 @@ def _existing_wb_names(pack: Path) -> list[str]:
     )
 
 
+# --- layout: buckets, migration, cache homes ------------------------------
+
+
+def _free_name(directory: Path, name: str) -> Path:
+    """Return a non-existent path in *directory* derived from *name*."""
+    candidate = directory / f"{name}.legacy"
+    index = 2
+    while candidate.exists() or candidate.is_symlink():
+        candidate = directory / f"{name}.legacy{index}"
+        index += 1
+    return candidate
+
+
+def _merge_tree(source: Path, destination: Path) -> None:
+    """Move every entry of *source* into *destination*, never overwriting.
+
+    A destination entry wins (the tool-owned copy is newer by construction);
+    the legacy one is parked beside it as ``<name>.legacy`` so no receipt
+    content is silently lost.
+    """
+    destination.mkdir(parents=True, exist_ok=True)
+    for child in sorted(source.iterdir()):
+        target = destination / child.name
+        if not target.exists() and not target.is_symlink():
+            shutil.move(str(child), str(target))
+            continue
+        if child.is_dir() and not child.is_symlink() and target.is_dir():
+            _merge_tree(child, target)
+            continue
+        shutil.move(str(child), str(_free_name(destination, child.name)))
+
+
+def migrate_workbench(pack: Path, wb_id: str) -> list[str]:
+    """Move a legacy ``artifacts/`` into ``gates/`` and ``build/`` into scratch.
+
+    Runs on load and on create, is idempotent, and returns the one-line moves it
+    performed so a caller can report them. Older workbenches keep their gate
+    receipts: ``artifacts/receipts/<gate>.json`` becomes
+    ``gates/receipts/<gate>.json``.
+    """
+    wdir = wb_dir(pack, wb_id)
+    if not wdir.is_dir():
+        return []
+    moved: list[str] = []
+    for legacy_name, bucket in LEGACY_DIRS:
+        legacy = wdir / legacy_name
+        if not legacy.is_dir() or legacy.is_symlink():
+            continue
+        _merge_tree(legacy, wdir / bucket)
+        shutil.rmtree(legacy, ignore_errors=True)
+        moved.append(f"{legacy_name} -> {bucket}")
+    return moved
+
+
+def ensure_buckets(pack: Path, wb_id: str) -> Path:
+    """Create the four buckets (and ``gates/receipts``) for a workbench."""
+    wdir = wb_dir(pack, wb_id)
+    for bucket in BUCKETS:
+        (wdir / bucket).mkdir(parents=True, exist_ok=True)
+    (wdir / GATES / RECEIPTS).mkdir(parents=True, exist_ok=True)
+    return wdir
+
+
+# --- active workbenches: a held admission slot means "in use" -------------
+
+
+def active_workbenches(pack: Path) -> set[str]:
+    """Workbench ids whose gate currently holds an admission slot.
+
+    ``slots.slot_status`` reads the ``tmp/.slots/<tier>-<n>.lock`` holders, so a
+    running gate no longer needs a separate marker file: the flock that keeps it
+    off the CPU is also what keeps ``sf clean`` from deleting its sandbox.
+    Reading the pool is best-effort — a broken slot directory must never block a
+    cleanup — so any failure degrades to "nothing is active".
+    """
+    try:
+        rows = slots_tool.slot_status(pack)
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    return {
+        str(row.get("wb_id") or "")
+        for row in rows
+        if row.get("held") and row.get("wb_id")
+    }
+
+
+def _busy_names(pack: Path, *, force: bool) -> set[str]:
+    """The workbench ids to skip because a gate is running in them."""
+    return set() if force else active_workbenches(pack)
+
+
+# --- tmp/latest/<project>: the newest workbench, addressed by project ------
+
+
+def _read_wb_meta(wdir: Path) -> dict:
+    """Read ``<wb>/meta.json`` without raising; ``{}`` when absent or broken."""
+    try:
+        loaded = json.loads((wdir / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def project_workbenches(pack: Path, project: str) -> list[str]:
+    """Return the workbench directory names whose ``meta.project`` matches."""
+    wanted = project.strip()
+    names: list[str] = []
+    for name in _existing_wb_names(pack):
+        meta = _read_wb_meta(wb_root(pack) / name)
+        if str(meta.get("project") or "") == wanted:
+            names.append(name)
+    return names
+
+
+def newest_workbench(
+    pack: Path, project: str, *, names: list[str] | None = None
+) -> str:
+    """Return the newest workbench directory name for *project* (``""`` if none)."""
+    wanted = project.strip()
+    if not wanted:
+        return ""
+    candidates: list[tuple[str, float, str]] = []
+    for name in _existing_wb_names(pack) if names is None else names:
+        wdir = wb_root(pack) / name
+        meta = _read_wb_meta(wdir)
+        if str(meta.get("project") or "") != wanted:
+            continue
+        mtime = wdir.stat().st_mtime if wdir.exists() else 0.0
+        candidates.append((str(meta.get("created_at") or ""), mtime, name))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0] == "", item[0], item[1], item[2]))
+    return candidates[-1][2]
+
+
+def _atomic_symlink(link: Path, target: str) -> None:
+    """Create *link* -> *target* atomically (symlink + ``os.replace``)."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    staged = link.parent / f".{link.name}.{os.getpid()}.tmp"
+    if staged.is_symlink() or staged.exists():
+        staged.unlink()
+    os.symlink(target, staged)
+    try:
+        os.replace(staged, link)
+    except OSError as error:
+        staged.unlink(missing_ok=True)
+        raise WorkbenchError(
+            f"cannot update the latest-workbench symlink {link}: {error} — "
+            "remove whatever is in the way under <PACK>/tmp/latest/"
+        ) from error
+
+
+def point_latest(
+    pack: Path, project: str, *, names: list[str] | None = None
+) -> str:
+    """Point ``tmp/latest/<project>`` at the newest workbench for *project*.
+
+    The target is **relative** (``../wb/<wb-id>``) so ``tmp/`` stays
+    relocatable, and the swap is atomic. With no workbench left the stale link
+    is removed. Returns the target, or ``""`` when the project has none.
+    """
+    if not project.strip():
+        return ""
+    link = latest_link(pack, project.strip())
+    wb_id = newest_workbench(pack, project, names=names)
+    if not wb_id:
+        if link.is_symlink():
+            link.unlink()
+        return ""
+    target = os.path.relpath(wb_root(pack) / wb_id, link.parent)
+    _atomic_symlink(link, target)
+    return target
+
+
+# --- stray entries: advisory only, never a failure ------------------------
+
+
+def _configured_project_artifacts(pack: Path) -> list[tuple[str, Path]] | None:
+    """``(project, artifacts dir)`` pairs from the config, or ``None`` unreadable."""
+    try:
+        config = packconfig.load(pack)
+    except packconfig.ConfigError:
+        return None
+    rows: list[tuple[str, Path]] = []
+    for name, entry in sorted((config.get("projects") or {}).items()):
+        if not isinstance(entry, dict) or not entry.get("project_root"):
+            continue
+        raw = str(entry.get("artifacts_root") or "tmp")
+        path = Path(raw).expanduser()
+        rows.append(
+            (str(name), (path if path.is_absolute() else (pack / path)).resolve())
+        )
+    return rows
+
+
+def project_artifact_dirs(pack: Path) -> list[tuple[str, Path]]:
+    """Return the ``(project, dir)`` pairs that hold project gate scratch."""
+    tmp_root = (pack / "tmp").resolve()
+    configured = _configured_project_artifacts(pack)
+    if configured is None:
+        # No readable config: still name the obvious project scratch dirs.
+        if not tmp_root.is_dir():
+            return []
+        return [
+            (entry.name, entry.resolve())
+            for entry in sorted(tmp_root.iterdir())
+            if entry.is_dir()
+            and not entry.is_symlink()
+            and entry.name not in TMP_TOOL_ENTRIES
+        ]
+    rows: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for name, path in configured:
+        if path in seen:
+            continue
+        try:
+            path.relative_to(tmp_root)
+        except ValueError:
+            continue
+        seen.add(path)
+        rows.append((name, path))
+    return rows
+
+
+def stray_entries(pack: Path, project: str = "") -> list[str]:
+    """Advisory list of entries outside the tool-owned allowlists.
+
+    A workbench root may hold only the four buckets plus ``meta.json`` and
+    ``env.sh``; a project's ``tmp/<project>/`` may hold only tool-owned gate
+    state. *project* scopes both scans, so ``sf clean --project <p>`` names only
+    that project's scratch. Never raises: this is a warning surface, not a gate.
+    """
+    rows: list[str] = []
+    for name, path in project_artifact_dirs(pack):
+        if project and name != project:
+            continue
+        if not path.is_dir():
+            continue
+        for entry in sorted(path.iterdir()):
+            if entry.name in PROJECT_ALLOWLIST:
+                continue
+            rows.append(
+                f"stray entry {entry} (not tool-owned under tmp/{project}/; "
+                "keep project scratch inside a workbench scratch/ bucket)"
+            )
+    if wb_root(pack).is_dir():
+        for name in _existing_wb_names(pack):
+            if project:
+                try:
+                    meta = load_meta(pack, name)
+                except WorkbenchError:
+                    meta = {}
+                if str(meta.get("project") or "") != project:
+                    continue
+            for entry in sorted((wb_root(pack) / name).iterdir()):
+                if entry.name in TOOL_OWNED_ROOT:
+                    continue
+                rows.append(
+                    f"stray entry {entry} (not tool-owned in workbench {name}; "
+                    "only gates/, reports/, logs/, scratch/, meta.json, env.sh "
+                    "belong there)"
+                )
+    return rows
+
+
+def stray_warning_lines(
+    entries: list[str], limit: int = MAX_STRAY_WARNINGS
+) -> list[str]:
+    """Format stray entries for a CLI, capped per scope to stay readable.
+
+    Project scratch and workbench-root strays are capped separately: a workspace
+    with hundreds of leftover project files must never hide the one workbench
+    root entry that matters.
+    """
+    project = [entry for entry in entries if " in workbench " not in entry]
+    workbench = [entry for entry in entries if " in workbench " in entry]
+    lines: list[str] = []
+    for group in (project, workbench):
+        lines.extend(f"warning: {entry}" for entry in group[:limit])
+        remaining = len(group) - limit
+        if remaining > 0:
+            lines.append(
+                f"warning: ... and {remaining} more stray entries in this scope "
+                "(run `sf clean --project <p>` to remove the project's scratch)"
+            )
+    return lines
+
+
 def _active_worktree_path(pack: Path, meta: dict) -> Path | None:
     """Return the recorded worktree path of a workbench, if it still exists.
 
@@ -431,11 +856,19 @@ def resolve_env_map(
     config: dict | None = None,
     base_env: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
-    """Build resolved environment variables and extra PATH entries for a workbench."""
+    """Build resolved environment variables and extra PATH entries for a workbench.
+
+    The four buckets are exported as ``SWARM_GATES_DIR``, ``SWARM_REPORTS_DIR``,
+    ``SWARM_LOGS_DIR``, and ``SWARM_SCRATCH_DIR``; ``SWARM_ARTIFACTS_DIR`` stays
+    an alias for ``gates/`` so every existing gate keeps writing receipts there.
+    Every cache points into ``<PACK>/tmp/.cache`` (pytest per workbench through
+    ``PYTEST_ADDOPTS``, uv/ccache shared, ruff per workbench), so no gate ever
+    leaves ``.pytest_cache``/``.ruff_cache``/``.coverage`` in a checkout.
+    """
     wb_id = validate_wb_id(str(meta["wb_id"]))
     wdir = wb_dir(pack, wb_id)
-    artifacts = (wdir / "artifacts").resolve()
-    scratch = (wdir / "scratch").resolve()
+    gates = (wdir / GATES).resolve()
+    scratch = (wdir / SCRATCH).resolve()
     project_name = str(meta.get("project") or "")
     tc_name = str(meta.get("toolchain") or "")
     workers = str(meta.get("pytest_workers_per_agent", DEFAULT_PYTEST_WORKERS))
@@ -456,7 +889,11 @@ def resolve_env_map(
 
     env: dict[str, str] = {
         "SWARM_WB": wb_id,
-        "SWARM_ARTIFACTS_DIR": str(artifacts),
+        "SWARM_ARTIFACTS_DIR": str(gates),
+        "SWARM_GATES_DIR": str(gates),
+        "SWARM_REPORTS_DIR": str((wdir / REPORTS).resolve()),
+        "SWARM_LOGS_DIR": str((wdir / LOGS).resolve()),
+        "SWARM_SCRATCH_DIR": str(scratch),
     }
     if project_name:
         env["PACK_PROJECT"] = project_name
@@ -469,24 +906,32 @@ def resolve_env_map(
     else:
         env["SWARM_WORKDIR"] = str(project_root)
 
-    shared_venv = _shared_venv(entry, pack, project_root, artifacts)
+    shared_venv = _shared_venv(entry, pack, project_root, gates)
     if shared_venv is not None:
         env["VIRTUAL_ENV"] = str(shared_venv)
         env["UV_PROJECT_ENVIRONMENT"] = str(shared_venv)
 
     uv_cache = tc.get("uv_cache") or (entry.get("gate_env") or {}).get("UV_CACHE_DIR")
     env["UV_CACHE_DIR"] = (
-        _expand_token(str(uv_cache), pack, project_root, artifacts)
+        _expand_token(str(uv_cache), pack, project_root, gates)
         if uv_cache
-        else str((pack / "tmp" / "uvcache").resolve())
+        else str(uv_cache_dir(pack))
     )
-    env["CCACHE_DIR"] = str((pack / "tmp" / "ccache").resolve())
-    env["RUFF_CACHE_DIR"] = str((scratch / ".ruff_cache").resolve())
+    env["CCACHE_DIR"] = str(ccache_dir(pack))
+    env["RUFF_CACHE_DIR"] = str(ruff_cache_dir(pack, wb_id))
+
+    pytest_cache = pytest_cache_dir(pack, wb_id)
+    cache_arg = f"-o cache_dir={pytest_cache}"
+    if " " in str(pytest_cache):
+        cache_arg = f'-o "cache_dir={pytest_cache}"'
+    source = base_env if base_env is not None else os.environ
+    inherited = str(source.get("PYTEST_ADDOPTS", "")).strip()
+    env["PYTEST_ADDOPTS"] = f"{inherited} {cache_arg}".strip()
 
     raw_extra = tc.get("extra_path") or []
     extra_items = [raw_extra] if isinstance(raw_extra, str) else list(raw_extra)
     extra_paths = [
-        _expand_token(str(item), pack, project_root, artifacts)
+        _expand_token(str(item), pack, project_root, gates)
         for item in extra_items
         if str(item).strip()
     ]
@@ -500,9 +945,9 @@ def resolve_env_map(
             else os.pathsep.join(extra_paths)
         )
     if tc.get("cxx"):
-        env["CXX"] = _expand_token(str(tc["cxx"]), pack, project_root, artifacts)
+        env["CXX"] = _expand_token(str(tc["cxx"]), pack, project_root, gates)
     if tc.get("cmake"):
-        env["CMAKE"] = _expand_token(str(tc["cmake"]), pack, project_root, artifacts)
+        env["CMAKE"] = _expand_token(str(tc["cmake"]), pack, project_root, gates)
     env["SWARM_WORKERS"] = workers
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env, extra_paths
@@ -540,21 +985,29 @@ def _evict_oldest_inactive(
         mtime = wdir.stat().st_mtime if wdir.exists() else 0.0
         candidates.append((created, mtime, name))
     candidates.sort(key=lambda item: (item[0] == "", item[0], item[1], item[2]))
+    busy = active_workbenches(pack)
+    candidates = [item for item in candidates if item[2] not in busy]
     if len(candidates) < needed:
         raise WorkbenchError(
             f"all {len(existing)} workbenches are in use; "
             "clean one or pass --force"
         )
     evicted: list[str] = []
+    projects: set[str] = set()
     for _, _, name in candidates[:needed]:
         # Eviction must release the git worktree too, or repo admin entries pile up.
         try:
             meta = load_meta(pack, name)
         except WorkbenchError:
             meta = {}
+        project = str(meta.get("project") or "")
+        if project:
+            projects.add(project)
         _remove_recorded_worktree(pack, meta)
         shutil.rmtree(root / name, ignore_errors=True)
         evicted.append(name)
+    for project in projects:
+        point_latest(pack, project)
     return evicted
 
 
@@ -604,8 +1057,8 @@ def create_workbench(
         worktree_path = wt_path
 
     wdir = wb_dir(pack, clean_id)
-    for sub in ("artifacts/receipts", "build", "scratch"):
-        (wdir / sub).mkdir(parents=True, exist_ok=True)
+    migrated = migrate_workbench(pack, clean_id)
+    ensure_buckets(pack, clean_id)
 
     meta_path = wdir / "meta.json"
     created_at = _utc_now()
@@ -635,15 +1088,24 @@ def create_workbench(
     env_sh_path = wdir / "env.sh"
     env_sh_path.write_text(env_sh, encoding="utf-8")
     env_sh_path.chmod(0o755)
-    return {**meta, "path": str(wdir), "env": env, "evicted": evicted}
+    latest = point_latest(pack, project_name)
+    return {
+        **meta,
+        "path": str(wdir),
+        "env": env,
+        "evicted": evicted,
+        "migrated": migrated,
+        "latest": latest,
+    }
 
 
 def load_meta(pack: Path, wb_id: str) -> dict:
-    """Load ``meta.json`` for an existing workbench."""
+    """Load ``meta.json`` for an existing workbench (migrating a legacy layout)."""
     wdir = wb_dir(pack, wb_id)
     meta_path = wdir / "meta.json"
     if not wdir.is_dir() or not meta_path.is_file():
         raise WorkbenchError(f"workbench not found: {wb_id}")
+    migrate_workbench(pack, wb_id)
     try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -654,13 +1116,18 @@ def load_meta(pack: Path, wb_id: str) -> dict:
 
 
 def list_workbenches(pack: Path) -> list[dict]:
-    """Return status rows for every workbench under ``tmp/wb/``."""
+    """Return status rows for every workbench under ``tmp/wb/``.
+
+    A row also reports the bucket ``stray`` entries (advisory) so ``wb status``
+    names anything that does not belong inside a workbench root.
+    """
     root = wb_root(pack)
     if not root.is_dir():
         return []
     rows: list[dict] = []
     for name in _existing_wb_names(pack):
         wdir = root / name
+        migrate_workbench(pack, name)
         meta_path = wdir / "meta.json"
         meta: dict = {}
         if meta_path.is_file():
@@ -675,13 +1142,17 @@ def list_workbenches(pack: Path) -> list[dict]:
             for item in wdir.rglob("*")
             if item.is_file() and not item.is_symlink()
         )
-        receipts_dir = wdir / "artifacts" / "receipts"
+        receipts_dir = wdir / GATES / RECEIPTS
         receipt_count = (
             len(list(receipts_dir.glob("*.json"))) if receipts_dir.is_dir() else 0
+        )
+        stray = sorted(
+            entry.name for entry in wdir.iterdir() if entry.name not in TOOL_OWNED_ROOT
         )
         rows.append(
             {
                 "wb_id": str(meta.get("wb_id") or name),
+                "name": name,
                 "project": str(meta.get("project") or ""),
                 "toolchain": str(meta.get("toolchain") or ""),
                 "created_at": str(meta.get("created_at") or ""),
@@ -689,6 +1160,7 @@ def list_workbenches(pack: Path) -> list[dict]:
                 "receipt_count": receipt_count,
                 "worktree": bool(str(meta.get("worktree_path") or "").strip()),
                 "worktree_path": str(meta.get("worktree_path") or ""),
+                "stray": stray,
                 "path": str(wdir),
             }
         )
@@ -701,44 +1173,62 @@ def clean_workbenches(
     *,
     clean_all: bool = False,
     force: bool = False,
+    project: str = "",
 ) -> list[str]:
-    """Remove a specific workbench or all inactive workbenches.
+    """Remove a specific workbench, one project's workbenches, or all of them.
 
-    A recorded git worktree is released first (``worktree remove --force`` then
-    ``worktree prune``) so removing the folder never orphans a checkout. Every
-    git step is best-effort: a vanished worktree or a project that is no longer
-    a repository must not make cleanup fail.
+    A workbench whose gate currently holds an admission slot is *active*: it is
+    skipped unless ``force``. A recorded git worktree is released first
+    (``worktree remove --force`` then ``worktree prune``) so removing the folder
+    never orphans a checkout. Every git step is best-effort: a vanished worktree
+    or a project that is no longer a repository must not make cleanup fail.
+    ``project`` selects every inactive workbench whose ``meta.json`` names that
+    project, which is what ``sf clean --project`` needs;
+    ``tmp/latest/<project>`` is repointed (or dropped) afterwards so it can
+    never dangle.
     """
-    active: set[str] = set()
+    busy = _busy_names(pack, force=force)
     if wb_id:
         clean_id = validate_wb_id(wb_id)
         wdir = wb_dir(pack, clean_id)
         if not wdir.is_dir():
             raise WorkbenchError(f"workbench not found: {clean_id}")
-        if clean_id in active:
+        if clean_id in busy:
             raise WorkbenchError(
-                f"workbench {clean_id!r} is in use; pass --force to remove"
+                f"workbench {clean_id!r} is in use: a gate holds an admission "
+                "slot for it; pass --force to remove"
             )
-        _remove_recorded_worktree(pack, load_meta(pack, clean_id))
+        meta = load_meta(pack, clean_id)
+        _remove_recorded_worktree(pack, meta)
         shutil.rmtree(wdir, ignore_errors=True)
+        point_latest(pack, str(meta.get("project") or ""))
         return [clean_id]
-    if clean_all:
+    if clean_all or project.strip():
         root = wb_root(pack)
         if not root.is_dir():
             return []
+        if project.strip():
+            names = project_workbenches(pack, project)
+        else:
+            names = _existing_wb_names(pack)
+        names = [name for name in names if name not in busy]
         removed: list[str] = []
-        for name in _existing_wb_names(pack):
-            if name in active:
-                continue
+        touched: set[str] = set()
+        for name in names:
             try:
                 meta = load_meta(pack, name)
             except WorkbenchError:
                 meta = {}
+            touched_project = str(meta.get("project") or project or "")
+            if touched_project:
+                touched.add(touched_project)
             _remove_recorded_worktree(pack, meta)
             shutil.rmtree(root / name, ignore_errors=True)
             removed.append(name)
+        for touched_project in touched:
+            point_latest(pack, touched_project)
         return removed
-    raise WorkbenchError("specify <wb-id> or --all")
+    raise WorkbenchError("specify <wb-id>, --project <p>, or --all")
 
 
 def _human_size(num_bytes: int) -> str:
@@ -798,11 +1288,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true", help="output JSON")
 
     p_clean = sub.add_parser(
-        "clean", help="remove one workbench or all inactive workbenches"
+        "clean", help="remove one workbench, one project's workbenches, or all"
     )
     p_clean.add_argument("wb_id", nargs="?", default="", help="workbench identifier")
     p_clean.add_argument(
         "--all", action="store_true", help="remove all inactive workbenches"
+    )
+    p_clean.add_argument(
+        "--project",
+        default="",
+        help="remove every workbench whose meta.json names this project",
     )
     p_clean.add_argument(
         "--force", action="store_true", help="remove even if the workbench is still in use"
@@ -844,6 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "env":
             meta = load_meta(PACK, args.wb_id)
             env, extra_paths = resolve_env_map(PACK, meta)
+            point_latest(PACK, str(meta.get("project") or ""))
             if args.json:
                 print(json.dumps(env, indent=2))
             else:
@@ -852,9 +1348,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "status":
             rows = list_workbenches(PACK)
+            warnings = stray_entries(PACK)
             if args.json:
                 print(json.dumps(rows, indent=2))
                 return 0
+            for line in stray_warning_lines(warnings):
+                print(line)
             if not rows:
                 print("No workbenches.")
                 return 0
@@ -862,21 +1361,44 @@ def main(argv: list[str] | None = None) -> int:
             print("|---|---|---|---|---|---|---|")
             for row in rows:
                 wt = f"`{row['worktree_path']}`" if row.get("worktree_path") else "-"
+                marker = " *" if row.get("stray") else ""
                 print(
-                    f"| {row['wb_id']} | {row['project'] or '-'} | "
+                    f"| {row['wb_id']}{marker} | {row['project'] or '-'} | "
                     f"{row['toolchain'] or '-'} | {_human_size(row['disk_bytes'])} | "
                     f"{row['receipt_count']} | "
                     f"{wt} |"
                 )
+            if any(row.get("stray") for row in rows):
+                print("\n* stray entries in the workbench root (see warnings above)")
             return 0
 
         if args.command == "clean":
+            warnings = stray_entries(PACK)
+            if args.wb_id:
+                requested = [args.wb_id]
+            elif args.project:
+                requested = project_workbenches(PACK, args.project)
+            elif args.all:
+                requested = _existing_wb_names(PACK)
+            else:
+                requested = []
+            busy = set() if args.force else active_workbenches(PACK)
             removed = clean_workbenches(
                 PACK,
                 args.wb_id or None,
                 clean_all=args.all,
                 force=args.force,
+                project=args.project,
             )
+            for line in stray_warning_lines(warnings):
+                print(line, file=sys.stderr)
+            for name in requested:
+                if name in busy and name not in removed:
+                    print(
+                        f"active: {name} skipped (a gate holds an admission slot; "
+                        "pass --force)",
+                        file=sys.stderr,
+                    )
             if args.json:
                 print(json.dumps({"removed": removed}, indent=2))
             elif removed:

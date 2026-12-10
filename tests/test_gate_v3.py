@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -420,6 +421,19 @@ def _pack_with_toolchain_python(
     pack.config["concurrency"] = {"pytest_workers_per_agent": workers}
     pack.write()
     return pack
+
+
+def _cache_dir_arg(command: Sequence[str]) -> str:
+    """The `cache_dir=` a command spells, or ``''`` when it spells none."""
+    for index, part in enumerate(command):
+        if part == "-o" and index + 1 < len(command):
+            value = str(command[index + 1])
+            if value.startswith("cache_dir="):
+                return value.split("=", 1)[1]
+        if str(part).startswith("--override-ini=cache_dir="):
+            return str(part).split("=", 1)[1]
+    return ""
+
 
 
 def test_the_xdist_probe_asks_the_interpreter_it_is_given(tmp_path, gate):
@@ -1010,8 +1024,175 @@ def test_a_wrapper_gate_stays_serial(tmp_path, gate):
 
     command = gate.plan_gate(pack.context(gate), "unit")[0].command
 
-    assert command == ["uv", "run", "pytest", "-q", "tests/unit"]
+    assert command == [
+        "uv",
+        "run",
+        "pytest",
+        "-o",
+        f"cache_dir={gate.pytest_cache_dir(pack.root)}",
+        "-q",
+        "tests/unit",
+    ]
     assert gate._XDIST_CACHE == {}, "a wrapper gate must not probe anything"
+
+
+def test_a_planned_pytest_gate_keeps_its_cache_in_the_pack(tmp_path, gate, monkeypatch):
+    """A pytest gate must never leave `.pytest_cache` in the project tree."""
+    monkeypatch.setattr(gate, "PACK", tmp_path / "pack")
+    fake = _fake_python(tmp_path, has_xdist=False)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "-q", "tests/unit"]},
+        fake,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    cache = Path(_cache_dir_arg(command))
+    assert cache == (pack.root / "tmp" / ".cache" / "pytest" / "main").resolve()
+    assert cache.is_relative_to(pack.root)
+    assert cache.parent.name == "pytest"
+
+
+def test_a_workbench_gate_caches_pytest_under_its_own_bucket(
+    tmp_path, gate, monkeypatch
+):
+    monkeypatch.setattr(gate, "PACK", tmp_path / "pack")
+    monkeypatch.setenv("SWARM_WB", "wb-cache")
+    fake = _fake_python(tmp_path, has_xdist=False)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": ["uv", "run", "pytest", "-q", "tests/unit"]},
+        fake,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    assert (
+        Path(_cache_dir_arg(command))
+        == (pack.root / "tmp" / ".cache" / "pytest" / "wb-cache").resolve()
+    )
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        ["-o", "cache_dir=/tmp/custom-pytest-cache"],
+        ["--override-ini=cache_dir=/tmp/custom-pytest-cache"],
+        ["-p", "no:cacheprovider"],
+        ["-pno:cacheprovider"],
+    ],
+)
+def test_an_explicit_pytest_cache_choice_is_never_overridden(gate, preset):
+    """The user's cache_dir (or `-p no:cacheprovider`) is final."""
+    command = [sys.executable, "-m", "pytest", *preset, "-q", "tests/unit"]
+
+    assert gate._inject_pack_pytest_cache(command) == command
+
+
+def test_a_non_pytest_command_never_gets_a_pytest_cache(gate):
+    command = [sys.executable, "-m", "metrics.crap", "--threshold", "10"]
+
+    assert gate._inject_pack_pytest_cache(command) == command
+
+
+def test_fallback_caches_default_under_the_pack_cache_root(tmp_path, gate, monkeypatch):
+    """uv, ruff and ccache all fall back into `<PACK>/tmp/.cache`."""
+    monkeypatch.setattr(gate, "PACK", tmp_path / "pack")
+    for key in ("UV_CACHE_DIR", "RUFF_CACHE_DIR", "CCACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    fake = _fake_python(tmp_path, has_xdist=False)
+    pack = _pack_with_toolchain_python(tmp_path, {}, fake)
+
+    ctx = pack.context(gate)
+
+    cache_root = (pack.root / "tmp" / ".cache").resolve()
+    assert Path(ctx.env["UV_CACHE_DIR"]) == cache_root / "uv"
+    assert Path(ctx.env["RUFF_CACHE_DIR"]) == cache_root / "ruff"
+    assert Path(ctx.env["CCACHE_DIR"]) == cache_root / "ccache"
+
+
+def test_explicit_cache_config_still_beats_the_pack_defaults(
+    tmp_path, gate, monkeypatch
+):
+    monkeypatch.setattr(gate, "PACK", tmp_path / "pack")
+    for key in ("UV_CACHE_DIR", "RUFF_CACHE_DIR", "CCACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    fake = _fake_python(tmp_path, has_xdist=False)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {},
+        fake,
+        gate_env={
+            "RUFF_CACHE_DIR": "<PROJECT>/my-ruff",
+            "CCACHE_DIR": "<PACK>/my-ccache",
+        },
+    )
+    pack.config["toolchains"] = {
+        "local": {"python": str(fake), "uv_cache": "<PACK>/my-uv"}
+    }
+    pack.write()
+
+    ctx = pack.context(gate)
+
+    assert Path(ctx.env["UV_CACHE_DIR"]) == (pack.root / "my-uv").resolve()
+    assert Path(ctx.env["RUFF_CACHE_DIR"]) == (pack.project / "my-ruff").resolve()
+    assert Path(ctx.env["CCACHE_DIR"]) == (pack.root / "my-ccache").resolve()
+
+
+def test_a_fixture_pack_never_plans_a_cache_inside_the_real_pack(tmp_path, gate):
+    """A gate planned for a throwaway pack must not point at the live pack.
+
+    Resolving the cache against the module-level ``PACK`` made every fixture
+    gate drop `tmp/.cache/pytest/...` into the real checkout instead of its own
+    pack; the context pack must win.
+    """
+    real_pack = gate.PACK
+    fake = _fake_python(tmp_path, has_xdist=False)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "-q", "tests/unit"]},
+        fake,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    cache = Path(_cache_dir_arg(command))
+    assert cache.is_relative_to(pack.root)
+    assert not cache.is_relative_to(real_pack)
+
+
+def test_default_gates_resolve_the_cache_against_the_given_pack(tmp_path, gate):
+    other_pack = tmp_path / "other-pack"
+
+    gates = gate.resolve(
+        tmp_path / "proj", {"source_roots": ["app"]}, pack=other_pack
+    )
+
+    expected = (other_pack / "tmp" / ".cache" / "pytest" / "main").resolve()
+    assert Path(_cache_dir_arg(gates["unit"][0])) == expected
+    assert Path(_cache_dir_arg(gates["coverage"][0])) == expected
+
+
+def test_environment_cache_defaults_follow_the_given_pack(
+    tmp_path, gate, monkeypatch
+):
+    for key in ("UV_CACHE_DIR", "RUFF_CACHE_DIR", "CCACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    other_pack = tmp_path / "other-pack"
+
+    env = gate._environment(
+        "demo",
+        {},
+        tmp_path / "proj",
+        artifacts=tmp_path / "art",
+        pack=other_pack,
+    )
+
+    cache_root = (other_pack / "tmp" / ".cache").resolve()
+    assert Path(env["UV_CACHE_DIR"]) == cache_root / "uv"
+    assert Path(env["RUFF_CACHE_DIR"]) == cache_root / "ruff"
+    assert Path(env["CCACHE_DIR"]) == cache_root / "ccache"
 
 
 def test_a_planned_gate_honours_the_long_worker_flag(tmp_path, gate):
@@ -1113,6 +1294,31 @@ def _fake_pytest(tmp_path: Path, name: str, unit_root: str = "tests/unit") -> li
     )
     binary.chmod(0o755)
     return [sys.executable, str(binary), "-q", unit_root]
+
+
+def test_a_real_pytest_gate_creates_the_pack_cache_bucket(
+    tmp_path, gate, monkeypatch, capsys
+):
+    """Running a pytest gate leaves its cache under `<PACK>/tmp/.cache`, never in
+    the project tree."""
+    pack = Pack(
+        tmp_path,
+        {
+            "lint": _echo("lint"),
+            "unit": _fake_pytest(tmp_path, "unit"),
+        },
+    )
+    (pack.project / "tests" / "unit").mkdir(parents=True, exist_ok=True)
+    module = _gate_module()
+
+    assert pack.run(module, ["unit", "--receipt"]) == 0
+    capsys.readouterr()
+
+    bucket = (pack.root / "tmp" / ".cache" / "pytest" / "demo").resolve()
+    assert bucket.is_dir(), "the gate must create its pytest cache bucket"
+    command = _receipt(pack, "unit")["command"]
+    assert _cache_dir_arg(command) == str(bucket)
+    assert not (pack.project / ".pytest_cache").exists()
 
 
 def test_fast_expands_in_the_documented_order(gate, tmp_path, monkeypatch):

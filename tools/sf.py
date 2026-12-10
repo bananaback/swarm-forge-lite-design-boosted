@@ -26,8 +26,11 @@ from pathlib import Path
 PACK = Path(__file__).resolve().parents[1]
 if str(PACK / "tools" / "shared") not in sys.path:
     sys.path.insert(0, str(PACK / "tools" / "shared"))
+if str(PACK / "tools") not in sys.path:
+    sys.path.insert(0, str(PACK / "tools"))
 
 import packconfig
+import workbench as workbench_tool
 
 DELEGATED: dict[str, tuple[Path, str]] = {
     "doctor": (
@@ -80,6 +83,9 @@ STALE_PATTERNS = (
     ".pytest_cache",
 )
 
+#: Directories under ``tmp/`` that are tool state, never a project's scratch.
+TOOL_TMP_ENTRIES = frozenset({"wb", "wt", ".slots", ".cache", "latest", "uvcache"})
+
 TOP_HELP = """\
 usage: sf.py [-h] [--project PROJECT] <command> [args...]
 
@@ -96,7 +102,7 @@ commands:
   brief     Generate compact agent briefs
   native    Run optional C++/CUDA/GStreamer native checks, soak, arch, and parsers
   remote    Probe or run optional commands on a configured remote GPU target
-  clean     Remove stale scratch files under tmp/ safely
+  clean     Remove stale scratch under tmp/ plus workbenches
   install   Inspect a project and write local harness wiring
   selftest  Run harness self-checks and contract suite
   export-contract Write the neutral repo-native quality contract into a project
@@ -273,7 +279,7 @@ def _clean_targets(tmp_root: Path, project: str) -> list[Path]:
     return [
         entry
         for entry in sorted(tmp_root.iterdir())
-        if entry.is_dir() and entry.name not in {"wb", "uvcache"}
+        if entry.is_dir() and entry.name not in TOOL_TMP_ENTRIES
     ]
 
 
@@ -288,21 +294,54 @@ def _remove_path(path: Path, dry_run: bool) -> None:
     print(f"removed: {path}")
 
 
+def _valid_project(project: str) -> bool:
+    text = project.strip()
+    return bool(
+        text
+        and text == project
+        and text not in {".", ".."}
+        and not text.startswith(".")
+        and "/" not in text
+        and "\\" not in text
+    )
+
+
+def _workbench_names(pack: Path, project: str = "") -> list[str]:
+    """Workbench directory names, optionally only those of one project."""
+    rows = workbench_tool.list_workbenches(pack)
+    return [
+        str(row.get("name") or row.get("wb_id"))
+        for row in rows
+        if not project or str(row.get("project") or "") == project
+    ]
+
+
+def _print_stray_warnings(pack: Path, project: str = "") -> None:
+    for line in workbench_tool.stray_warning_lines(
+        workbench_tool.stray_entries(pack, project=project)
+    ):
+        print(line, file=sys.stderr)
+
+
 def _cmd_clean(args: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="sf.py clean",
         description=(
-            "Safely remove stale scratch files under tmp/<project>/, plus the "
-            "optional tmp/wb/ workbench state."
+            "Remove stale scratch under tmp/<project>/ and, with --project or "
+            "--all, the workbenches (and their worktrees) that belong to them."
         ),
     )
     parser.add_argument(
-        "--project", default="", help="limit cleanup to one project under tmp/"
+        "--project",
+        default="",
+        help="remove the whole tmp/<project>/ directory and every workbench "
+        "whose meta.json names that project",
     )
     parser.add_argument(
         "--all",
         action="store_true",
-        help="also remove tmp/wb/ workbenches and tmp/wt/ checkouts",
+        help="also remove every workbench, tmp/wt/ checkouts, tmp/.slots, and "
+        "tmp/latest",
     )
     parser.add_argument(
         "--force", action="store_true", help="also remove active workbenches"
@@ -313,21 +352,81 @@ def _cmd_clean(args: list[str]) -> int:
     parsed = parser.parse_args(args)
 
     tmp_root = PACK / "tmp"
-    removed = 0
-    for proj_dir in _clean_targets(tmp_root, parsed.project):
-        for pattern in STALE_PATTERNS:
-            for match in sorted(proj_dir.glob(pattern)):
-                _remove_path(match, parsed.dry_run)
+    if parsed.project and not _valid_project(parsed.project):
+        print(f"sf: invalid --project {parsed.project!r}", file=sys.stderr)
+        return 2
+
+    try:
+        _print_stray_warnings(PACK, project=parsed.project)
+        workbenches = _workbench_names(PACK, parsed.project)
+        plan: list[Path] = []
+        if parsed.project:
+            targets = _clean_targets(tmp_root, parsed.project)
+            plan.extend(targets)
+        else:
+            for proj_dir in _clean_targets(tmp_root, ""):
+                for pattern in STALE_PATTERNS:
+                    plan.extend(sorted(proj_dir.glob(pattern)))
+            if parsed.all:
+                for name in ("wb", "wt", ".slots", "latest"):
+                    target = tmp_root / name
+                    if target.is_dir() or target.is_symlink():
+                        plan.append(target)
+
+        if parsed.dry_run:
+            busy = set() if parsed.force else workbench_tool.active_workbenches(PACK)
+            for name in workbenches:
+                wdir = tmp_root / "wb" / name
+                if name in busy:
+                    print(
+                        f"would skip (active): {wdir} "
+                        "(a gate holds an admission slot; --force overrides)"
+                    )
+                else:
+                    print(f"would remove: {wdir}")
+            for path in plan:
+                print(f"would remove: {path}")
+            if parsed.project:
+                link = workbench_tool.latest_link(PACK, parsed.project)
+                if link.is_symlink():
+                    print(f"would repoint or drop: {link}")
+            if not workbenches and not plan:
+                print("clean: nothing to remove")
+            return 0
+
+        removed = 0
+        busy = (
+            set()
+            if parsed.force
+            else workbench_tool.active_workbenches(PACK)
+        )
+        if workbenches:
+            done = workbench_tool.clean_workbenches(
+                PACK,
+                clean_all=not parsed.project,
+                force=parsed.force,
+                project=parsed.project,
+            )
+            for name in done:
+                print(f"removed: {tmp_root / 'wb' / name}")
+            for name in workbenches:
+                if name in busy and name not in done:
+                    print(
+                        f"active: {tmp_root / 'wb' / name} skipped "
+                        "(a gate holds an admission slot; pass --force)",
+                        file=sys.stderr,
+                    )
+            removed += len(done)
+        for path in plan:
+            if path.exists() or path.is_symlink():
+                _remove_path(path, False)
                 removed += 1
-    if parsed.all:
-        for name in ("wb", "wt", ".slots"):
-            target = tmp_root / name
-            if target.is_dir():
-                _remove_path(target, parsed.dry_run)
-                removed += 1
-    if removed == 0:
-        print("clean: nothing to remove")
-    return 0
+        if removed == 0:
+            print("clean: nothing to remove")
+        return 0
+    except workbench_tool.WorkbenchError as error:
+        print(f"clean: {error}", file=sys.stderr)
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:

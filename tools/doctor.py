@@ -40,6 +40,18 @@ NETWORK_FS_PREFIXES = ("fuse", "nfs", "cifs", "smbfs", "9p")
 
 PROC_MOUNTS = Path("/proc/mounts")
 
+#: Tool caches belong under ``<PACK>/tmp/.cache/`` and nowhere else.
+CACHE_SUBDIRS = ("pytest", "uv", "ruff", "ccache")
+#: Legacy cache homes a previous layout left in the workspace root.
+LEGACY_CACHE_RELPATHS = (
+    ".pytest_cache",
+    ".ruff_cache",
+    ".coverage",
+    ".metrics",
+    "tmp/uvcache",
+    "tmp/ccache",
+)
+
 
 def _row(status: str, text: str) -> tuple[str, str]:
     return status, text
@@ -361,6 +373,51 @@ def _git(pack: Path) -> list[tuple[str, str]]:
     return rows
 
 
+def _cache_rows(pack: Path) -> list[tuple[str, str]]:
+    """Every tool cache belongs under ``<PACK>/tmp/.cache/``, not in a checkout.
+
+    ``pytest``/``ruff`` are per-workbench (``pytest/<wb-id>``,
+    ``ruff/<wb-id>``); ``uv``/``ccache`` are shared by every worktree. A cache
+    directory that does not exist yet is fine — the first gate run creates it —
+    but ``.pytest_cache``/``.ruff_cache``/``tmp/uvcache`` in the workspace root
+    mean some tool is still resolving the old layout.
+    """
+    root = (pack / "tmp" / ".cache").resolve()
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    writable = probe.is_dir() and os.access(probe, os.W_OK)
+    rows = [
+        _row(
+            "ok" if writable else "warn",
+            f"cache root: {root} (pytest, uv, ruff, ccache live here)",
+        )
+    ]
+    for name in CACHE_SUBDIRS:
+        path = root / name
+        state = "" if path.is_dir() else " (created on first gate run)"
+        rows.append(_row("ok", f"cache {name}: {path}{state}"))
+    legacy = [
+        str(pack / rel)
+        for rel in LEGACY_CACHE_RELPATHS
+        if (pack / rel).exists()
+    ]
+    if legacy:
+        rows.append(
+            _row(
+                "warn",
+                f"legacy caches outside tmp/.cache/: {', '.join(legacy)} — "
+                "remove them; every gate now writes under "
+                f"{root} (run `sf wb env <wb-id>` for the resolved paths)",
+            )
+        )
+    else:
+        rows.append(
+            _row("ok", f"no legacy caches or dot caches in the workspace root: {pack}")
+        )
+    return rows
+
+
 def _project_rows(pack: Path, entry: dict, name: str) -> list[tuple[str, str]]:
     rows = []
     project = (pack / entry["project_root"]).resolve()
@@ -460,6 +517,7 @@ def run(pack: Path, config: dict, name: str) -> list[tuple[str, str]]:
     rows.extend(_filesystem_rows(project, entry))
     rows.extend(_shared_venv_rows(pack, entry, project))
     rows.extend(_admission_rows(pack, config))
+    rows.extend(_cache_rows(pack))
     rows.extend(_parallel_rows(active_tc))
     rows.extend(_git(pack))
     return rows
