@@ -13,7 +13,8 @@ from typing import Any
 
 PARAMETER_RE = re.compile(r"<([A-Za-z0-9_]+)>")
 STEP_PREFIXES = ("Given ", "When ", "Then ", "And ")
-STRIP_EMPTY_KEYS = frozenset({"background", "parameters"})
+STRIP_EMPTY_KEYS = frozenset({"background", "parameters", "tags"})
+TAG_PREFIX = "@"
 
 
 class GherkinParseError(ValueError):
@@ -34,6 +35,20 @@ def _parse_step(line: str) -> dict[str, Any]:
     if params:
         step["parameters"] = params
     return step
+
+
+def _parse_tags(line: str, line_no: int) -> list[str]:
+    """Return tag names from one `@tag` line, without the leading `@`."""
+    tags = []
+    for token in line.split():
+        name = token[len(TAG_PREFIX) :] if token.startswith(TAG_PREFIX) else ""
+        if not name:
+            raise GherkinParseError(
+                f"line {line_no}: malformed tag {token!r} "
+                "(tags are whitespace-separated names after '@')"
+            )
+        tags.append(name)
+    return tags
 
 
 def _parse_table_row(line: str) -> list[str]:
@@ -65,23 +80,58 @@ def _strip_empty_keys(value: Any, keys: frozenset[str] = STRIP_EMPTY_KEYS) -> An
 
 
 def parse_string(source: str) -> dict[str, Any]:
-    """Parse a Gherkin feature string into the canonical IR dict."""
+    """Parse a Gherkin feature string into the canonical IR dict.
+
+    Tags are accepted only immediately before `Feature:`, `Scenario:` or
+    `Scenario Outline:` (blank lines and comments may sit in between). A tag in
+    any other position is a parsing error. Tags are emitted as a `tags` list of
+    bare names, and the key is omitted when there are none so an untagged
+    feature keeps the same IR.
+    """
     feature: dict[str, Any] = {"name": "", "scenarios": []}
     current: int | None = None
     section = "none"
     headers: list[str] | None = None
+    pending_tags: list[str] = []
+    pending_line = 0
+
+    def take_tags() -> list[str]:
+        nonlocal pending_tags, pending_line
+        tags = pending_tags
+        pending_tags = []
+        pending_line = 0
+        return tags
+
+    def refuse_tags(what: str) -> None:
+        raise GherkinParseError(f"line {pending_line}: tag cannot precede {what}")
 
     for line_index, raw in enumerate(re.split(r"\r?\n", source)):
         line_no = line_index + 1
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        if line.startswith(TAG_PREFIX):
+            pending_tags.extend(_parse_tags(line, line_no))
+            if not pending_line:
+                pending_line = line_no
+            continue
         if line.startswith("Feature:"):
+            if feature["name"]:
+                if pending_tags:
+                    refuse_tags("a second feature declaration")
+                pending_tags = []
+                pending_line = 0
+            else:
+                tags = take_tags()
+                if tags:
+                    feature["tags"] = tags
             feature["name"] = line[len("Feature:") :].strip()
             current = None
             section = "none"
             headers = None
         elif line == "Background:":
+            if pending_tags:
+                refuse_tags("Background:")
             current = None
             section = "background"
             headers = None
@@ -91,6 +141,9 @@ def parse_string(source: str) -> dict[str, Any]:
                 "steps": [],
                 "examples": [],
             }
+            tags = take_tags()
+            if tags:
+                scenario["tags"] = tags
             current = len(feature["scenarios"])
             feature["scenarios"].append(scenario)
             section = "scenario"
@@ -101,16 +154,23 @@ def parse_string(source: str) -> dict[str, Any]:
                 "steps": [],
                 "examples": [],
             }
+            tags = take_tags()
+            if tags:
+                scenario["tags"] = tags
             current = len(feature["scenarios"])
             feature["scenarios"].append(scenario)
             section = "scenario"
             headers = None
         elif line == "Examples:":
+            if pending_tags:
+                refuse_tags("Examples:")
             if current is None:
                 raise GherkinParseError(f"line {line_no}: examples outside scenario")
             section = "examples"
             headers = None
         elif line.startswith("|"):
+            if pending_tags:
+                refuse_tags("an examples table row")
             if section != "examples" or current is None:
                 continue
             cells = _parse_table_row(line)
@@ -123,6 +183,8 @@ def parse_string(source: str) -> dict[str, Any]:
                 )
             feature["scenarios"][current]["examples"].append(dict(zip(headers, cells)))
         elif line.startswith(STEP_PREFIXES):
+            if pending_tags:
+                refuse_tags("a step")
             step = _parse_step(line)
             if section == "background":
                 feature.setdefault("background", []).append(step)
@@ -135,7 +197,15 @@ def parse_string(source: str) -> dict[str, Any]:
                 raise GherkinParseError(
                     f"line {line_no}: step outside background or scenario"
                 )
+        elif pending_tags:
+            raise GherkinParseError(
+                f"line {pending_line}: tag is not followed by a feature or scenario"
+            )
 
+    if pending_tags:
+        raise GherkinParseError(
+            f"line {pending_line}: tag is not followed by a feature or scenario"
+        )
     if not feature["name"].strip():
         raise GherkinParseError("missing feature declaration")
     return feature

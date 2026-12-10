@@ -50,6 +50,14 @@ expectations.
    Under three seconds means I can afford to run it after *every* tiny step,
    which is the whole point. A non-zero exit prints the three-line `ERROR` /
    `CAUSE` / `NEXT` header; I act on `NEXT`, never on a guess.
+
+   The unit gate is marker-filtered (`-m "not real_timer and not soak"` where
+   the project defines those markers), so tests that *intentionally* wait on a
+   wall clock never slow my loop down, and smart selection still narrows the
+   trailing test path to the package I touched. I do **not** run `full` per
+   keystroke: it is the release gate, and it appends the wall-clock `timing`
+   tier whenever a `timing_trigger_paths` seam was touched. That is the
+   verifier's run, not mine.
 4. **Sculpt while it is hot.** Not a separate phase, a separate *pass* over the
    same code in the same context:
    - **CRAP ≤ 10.0** on what I touched. Split the mixed responsibility, name

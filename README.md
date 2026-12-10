@@ -69,10 +69,28 @@ twenty copies. Mutating git calls are serialized by an `fcntl` lock under
 **Admission.** `tools/slots.py` holds `fcntl` slots in two tiers: `fast`
 (default cap `6`, for `lint`, `format_check`, `unit`, `crap`, `dry`, `fast`) and
 `heavy` (default cap `2`, for `coverage`, `lcov`, `acceptance`, `full`,
-`property`, native builds). A gate that cannot get a slot waits
+`property`, `timing`, `unit_timing`, `acceptance_timing`, native builds). A gate
+that cannot get a slot waits
 `slot_wait_seconds` (default `300`) and then exits `75` with the holder set
 named. Twenty workers may be live; at most six cheap and two expensive gates
 actually burn CPU.
+
+**Worker budget.** `concurrency.pytest_workers_per_agent` is how many test
+workers one agent may use; a workbench exports the same number as
+`SWARM_WORKERS`, and that value wins if you changed it after creation. `sf gate`
+injects `-n <budget>` into the `unit`, `coverage`, `property`, and
+`unit_timing` gates only when the gate command itself names the interpreter
+that will run the suite and that interpreter can import the `xdist` plugin; a
+toolchain without the plugin stays serial instead of failing, and a wrapper such
+as `uv run` — which names no interpreter — stays serial too, because probing the
+toolchain would answer for an environment the suite never runs in. The budget is
+also exported to every gate
+subprocess, so `run_acceptance.py` forwards `-n` from the same number. Coverage
+under workers uses the test runner's own `--cov` plugin — a bare
+`coverage run -n` measures only the controller and reports 0% — with its data
+file pinned to `<ARTIFACTS>/.coverage`; the native parallel route still gets
+`--parallel-mode` plus an automatic `coverage combine` before `lcov` for
+projects that need it.
 
 **Integration is yours.** The pack never merges, rebases, or pushes for you. A
 worktree is a detached checkout, so an accepted task is still just a tree on
@@ -151,9 +169,21 @@ integrates the worktree's own commits with ordinary git.
    and in the task the planner hands to each worker.
 4. **Quality gated by names, not tools.** Roles invoke `sf gate <name>`
    (`lint`, `format_check`, `unit`, `acceptance`, `coverage`, `lcov`, `dry`,
-   `crap`, `property`, and the composite `fast` / `full`); projects configure
-   commands and toolchains in `config/pack.local.json` or `.swarmforge.json`.
-   `sf gate fast` is the in-loop gate; `sf gate full` is the release gate.
+   `crap`, `property`, the wall-clock leaves `unit_timing` / `acceptance_timing`,
+   and the composites `fast` / `full` / `timing`); projects configure commands
+   and toolchains in `config/pack.local.json` or `.swarmforge.json`.
+   `sf gate fast` is the in-loop gate — when the project configures the marker
+   filter, its unit step excludes intentionally slow `real_timer` / `soak`
+   tests from the hot loop; `sf gate full` is the release gate, and it appends
+   the configured timing leaves whenever an uncommitted git-changed path
+   matches the project's `timing_trigger_paths` (project-root-relative, exact
+   file or directory prefix). `--with-timing`
+   forces that append, and a matching trigger with no timing leaf configured
+   fails before anything runs. `sf gate timing` runs the wall-clock tier on its
+   own and writes `timing.json`; naming `timing` alongside `full` lets the
+   explicit run own the tier so it never runs twice. The `full` receipt records
+   `timing_required` and `timing_ran`. The timing tier is additive proof, never
+   a replacement for a release step.
 5. **Match ceremony to change.** One-line fixes skip planning/specs; test edits
    always pass through a fresh-context audit.
 6. **Two loops, one truth.** The merged `builder` → `verifier` loop runs the

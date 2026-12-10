@@ -15,7 +15,7 @@ that does not use Python changes its config, not the role prompts.
     python3 tools/gate.py dry --dry-run
     python3 tools/gate.py --list
 
-Two composite gates exist so an agent never has to guess the order:
+Three composite gates exist so an agent never has to guess the order:
 
 - ``fast``  — ``lint`` -> ``format_check`` -> smart-selected ``unit`` ->
   ``crap --changed`` -> ``dry --changed``.  Only the tests that plausibly
@@ -26,7 +26,29 @@ Two composite gates exist so an agent never has to guess the order:
   configured).  ``coverage`` runs ``pytest`` **once** and, when that run is not
   narrowed, also writes the ``unit`` receipt: a downstream receipt reader
   sees ``unit`` satisfied by that same single run instead of paying for a
-  second full pytest pass.
+  second full pytest pass.  ``full`` is the **release** gate; the hot loop is
+  ``fast``.
+- ``timing`` — ``unit_timing`` -> ``acceptance_timing``, the wall-clock tier.
+  A project defines only the leaves it has, so a Python project may configure
+  ``unit_timing`` alone (``pytest -m "real_timer or soak"``) and a service
+  project may configure ``acceptance_timing`` alone.  A timing run with no
+  *runnable* leaf — unconfigured, or configured but disabled by a project
+  capability — fails with the crisp header instead of running nothing.
+  ``full`` appends the configured timing leaves when a git-changed path matches
+  one of the project's ``timing_trigger_paths`` (exact file or directory
+  prefix) or when ``--with-timing`` is passed; otherwise it behaves exactly as
+  before.  Triggers are written relative to the **project root** — the same
+  base as ``unit_paths`` and ``source_roots`` — and are compared against the
+  *uncommitted* changes ``git status`` reports in the gate working tree; in a
+  subdirectory project the working-directory offset is added to those changed
+  paths before matching.  When a
+  trigger matches but the project has no runnable timing leaf, ``full`` fails
+  before running anything: an unimplemented tier must never read as a green
+  one.  If the ``timing`` gate itself is requested in the same
+  invocation, ``full`` leaves the tier to that explicit gate, so the wall-clock
+  tests never run twice.  The ``full`` receipt records ``timing_required`` and
+  ``timing_ran``; a standalone ``timing`` run writes ``timing.json``, whose
+  ``timing_ran`` records the explicit run.
 
 The gate's exit code is returned unchanged, so a caller can trust it exactly as
 it would trust the underlying tool.  Only codes the runner raises on its own are
@@ -46,9 +68,19 @@ Safety rails, all additive:
   take the ``fast`` pool, expensive ones the ``heavy`` pool; ``--dry-run``
   acquires nothing.
 - **Parallel safety** — ``pytest -n`` is injected only when the project asks
-  for workers *and* ``xdist`` is importable; a parallel run under ``coverage``
-  gets ``--parallel-mode`` plus an automatic ``coverage combine`` so 2,000
-  tests never corrupt the SQLite data file.
+  for workers *and* the gate command itself names the interpreter that will run
+  the suite, and that interpreter can import ``xdist``.  The probe is a
+  subprocess, never this module's own ``sys.path``; a wrapper such as
+  ``uv run pytest`` names no interpreter, so it stays serial — probing the
+  project toolchain would answer for an environment the command never uses, and
+  a plugin-less wrapper dies on ``unrecognized arguments``.  The effective
+  budget is exported as ``SWARM_WORKERS`` to every gate subprocess, so a runner
+  that spawns pytest itself (acceptance) spends the same budget instead of
+  guessing one.  A parallel run under ``coverage`` gets ``--parallel-mode`` plus an
+  automatic ``coverage combine`` so 2,000 tests never corrupt the SQLite data
+  file — unless coverage is measured by pytest's own ``--cov`` plugin, which
+  starts coverage in every worker and owns the data file itself (see
+  :func:`is_pytest_cov`); that command gets neither flag nor combine step.
 - **Timeouts** — ``gate_timeouts.fast`` / ``gate_timeouts.heavy`` bound every
   subprocess; a hung test can no longer wedge an agent forever.
 - **Content-addressed receipts** — each receipt records a ``tree_hash`` of the
@@ -68,7 +100,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -97,14 +128,32 @@ GENERATED_NOTE = "generated (parallel coverage)"
 DEFAULT_THRESHOLDS = {"crap": 10, "dry": 0.82, "min_lines": 4, "min_nodes": 20}
 
 # A gate that depends on an optional capability refuses to run when the project
-# disabled it, so a disabled check can never look like a passing one.
-CAPABILITY = {"dry": "duplication", "crap": "crap", "acceptance": "gherkin"}
+# disabled it, so a disabled check can never look like a passing one.  A timing
+# leaf inherits the capability of the tier it re-runs: acceptance-level timing
+# needs the same gherkin support as ``acceptance``.
+CAPABILITY = {
+    "dry": "duplication",
+    "crap": "crap",
+    "acceptance": "gherkin",
+    "acceptance_timing": "gherkin",
+}
 
 # Admission tiers. Anything the pack has never heard of — a native build, a
 # project-specific soak test — is assumed heavy: the cost of over-throttling is
 # a short wait, the cost of under-throttling is a dead box.
 FAST_TIER_GATES = frozenset({"lint", "format_check", "unit", "fast", "dry", "crap"})
-HEAVY_TIER_GATES = frozenset({"coverage", "lcov", "acceptance", "full", "property"})
+HEAVY_TIER_GATES = frozenset(
+    {
+        "coverage",
+        "lcov",
+        "acceptance",
+        "full",
+        "property",
+        "timing",
+        "unit_timing",
+        "acceptance_timing",
+    }
+)
 
 # Mirrors the schema defaults in config/pack.schema.json `gate_timeouts`.
 DEFAULT_GATE_TIMEOUTS = {"fast": 120, "heavy": 600}
@@ -128,6 +177,7 @@ COMPOSITE_STEPS: dict[str, tuple[str, ...]] = {
         "acceptance",
         "property",
     ),
+    "timing": ("unit_timing", "acceptance_timing"),
 }
 # Extra argument each composite adds to a step it inherits unchanged.
 COMPOSITE_MODIFIERS: dict[str, dict[str, str]] = {
@@ -135,7 +185,9 @@ COMPOSITE_MODIFIERS: dict[str, dict[str, str]] = {
     "full": {"crap": "--strict-changed"},
 }
 # A step that runs a subset of the suite must be visibly narrowed in its receipt.
-NARROWABLE_GATES = frozenset({"unit", "coverage", "acceptance"})
+NARROWABLE_GATES = frozenset(
+    {"unit", "coverage", "acceptance", "unit_timing", "acceptance_timing"}
+)
 
 OUTPUT_HEAD_CHARS = 1_048_576
 OUTPUT_TAIL_CHARS = 1_048_576
@@ -243,6 +295,27 @@ def _toolchain(entry: dict, config: dict | None) -> dict:
     return tc if isinstance(tc, dict) else {}
 
 
+def _toolchain_python(
+    entry: dict,
+    *,
+    config: dict | None = None,
+    project: Path | None = None,
+    artifacts: Path | None = None,
+) -> str:
+    """The interpreter this project's gates are supposed to run Python with.
+
+    The configured toolchain is authoritative; ``sys.executable`` is the
+    fallback for a project that names none. Every derived default gate and the
+    ``xdist`` probe read this one helper, so a run can never probe one
+    interpreter and execute another.
+    """
+    tc = _toolchain(entry, config)
+    raw = tc.get("python")
+    if not raw:
+        return sys.executable
+    return _expand_str(str(raw), project or PACK, artifacts or PACK, PACK)
+
+
 def _extra_args(raw) -> list[str]:
     if not raw:
         return []
@@ -264,10 +337,8 @@ def _default_gates(
     thresh = dict(DEFAULT_THRESHOLDS)
     thresh.update(thresholds or ((config or {}).get("thresholds") or {}))
     tc = _toolchain(entry, config)
-    python_exe = (
-        _expand_str(str(tc["python"]), project, resolved_artifacts, PACK)
-        if tc.get("python")
-        else sys.executable
+    python_exe = _toolchain_python(
+        entry, config=config, project=project, artifacts=resolved_artifacts
     )
     ruff_exe = (
         _expand_str(str(tc["ruff"]), project, resolved_artifacts, PACK)
@@ -392,24 +463,66 @@ def resolve(
 # pytest -n / parallel coverage
 # ---------------------------------------------------------------------------
 
-_XDIST_AVAILABLE: bool | None = None
+_XDIST_PROBE_TIMEOUT_SECONDS = 20
+_XDIST_CACHE: dict[str, bool] = {}
 
 
-def _xdist_available() -> bool:
-    """Is the ``pytest-xdist`` plugin importable? Probed once, then cached."""
-    global _XDIST_AVAILABLE
-    if _XDIST_AVAILABLE is None:
-        try:
-            _XDIST_AVAILABLE = importlib.util.find_spec("xdist") is not None
-        except (ImportError, ValueError):  # pragma: no cover - broken install
-            _XDIST_AVAILABLE = False
-    return _XDIST_AVAILABLE
+def _probe_xdist(interpreter: str) -> bool:
+    """Can *interpreter* ``import xdist``? Never raises.
+
+    The probe has to be a subprocess. ``find_spec`` would answer for *this*
+    module's environment, which is the wrong question whenever the configured
+    toolchain python is a different interpreter — and a toolchain path that is
+    missing or not executable must degrade to serial, not abort the gate.
+    """
+    try:
+        completed = subprocess.run(
+            [interpreter, "-c", "import xdist"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_XDIST_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
+def _xdist_available(interpreter: str | None = None) -> bool:
+    """Is ``pytest-xdist`` importable by *interpreter*? Probed once per path.
+
+    The answer is cached per interpreter path, so a run that probes for the
+    toolchain and again for the command's own interpreter pays one subprocess
+    at most once each.
+    """
+    resolved = str(interpreter or sys.executable)
+    cached = _XDIST_CACHE.get(resolved)
+    if cached is None:
+        cached = _probe_xdist(resolved)
+        _XDIST_CACHE[resolved] = cached
+    return cached
 
 
 def _reset_xdist_probe() -> None:
-    """Forget the cached probe (tests and long-lived processes)."""
-    global _XDIST_AVAILABLE
-    _XDIST_AVAILABLE = None
+    """Forget every cached probe (tests and long-lived processes)."""
+    _XDIST_CACHE.clear()
+
+
+_PYTHON_NAME_RE = re.compile(r"^python(\d+(\.\d+)*)?$")
+
+
+def command_python(command: Sequence[str]) -> str | None:
+    """The Python interpreter a gate command names, or ``None``.
+
+    Handles both ``/path/python3 -m pytest`` and ``python -m pytest``. A
+    wrapper such as ``uv run pytest`` names no interpreter, so the caller falls
+    back to the project's toolchain python.
+    """
+    for part in command:
+        name = Path(part).name
+        if _PYTHON_NAME_RE.match(name) or name in ("pypy", "pypy3"):
+            return part
+    return None
 
 
 def _positive_int(raw) -> int | None:
@@ -432,13 +545,53 @@ def _pytest_workers(config: dict | None) -> int:
     ``SWARM_WORKERS`` (exported per workbench by ``workbench.py``) wins, so a
     workbench created under a different concurrency setting keeps its own
     budget; then ``concurrency.pytest_workers_per_agent``; then single-threaded.
+    An explicit ``SWARM_WORKERS=0`` asks for serial, so it is honoured as one
+    worker; a value that is not a non-negative integer at all is not a budget
+    and the config decides.
     """
-    from_env = _positive_int(os.environ.get("SWARM_WORKERS", ""))
-    if from_env is not None:
-        return from_env
+    raw_env = os.environ.get("SWARM_WORKERS", "").strip()
+    if raw_env.lstrip("+").isdigit():
+        return max(1, int(raw_env))
     concurrency = (config or {}).get("concurrency")
     configured = _positive_int((concurrency or {}).get("pytest_workers_per_agent"))
     return configured if configured is not None else 1
+
+
+def _export_worker_budget(environment: dict[str, str], config: dict | None) -> None:
+    """Publish the effective worker budget to gate subprocesses as ``SWARM_WORKERS``.
+
+    A workbench already exports the variable and :func:`_pytest_workers`
+    honoured that value, so it is left exactly as it is — never silently
+    replaced with the config's number. Only an absent or unusable value is
+    filled in with the budget this invocation resolved, so a child runner that
+    starts its own pytest (``run_acceptance.py``) can forward ``-n`` from the
+    same number the gate itself uses. The child must still confirm the plugin
+    is importable before forwarding it.
+    """
+    raw = environment.get("SWARM_WORKERS", "").strip()
+    if raw.lstrip("+").isdigit():
+        # A workbench number is kept; an explicit 0 is serial, which is how a
+        # child runner must spell it (never "0 workers").
+        environment["SWARM_WORKERS"] = str(max(1, int(raw)))
+        return
+    environment["SWARM_WORKERS"] = str(_pytest_workers(config))
+
+
+def _pin_cov_plugin_data_file(
+    gates: dict, environment: dict[str, str], artifacts: Path
+) -> None:
+    """Point a ``--cov`` coverage gate at ``<ARTIFACTS>/.coverage``.
+
+    The plugin writes the data file itself, so without this the file lands in
+    the gate working directory and a later ``lcov`` gate — which reads the
+    artifacts file — can silently report stale or empty data. A project that
+    already set ``COVERAGE_FILE`` (``gate_env`` or the workbench environment)
+    keeps its own value.
+    """
+    coverage_gate = gates.get("coverage")
+    if not coverage_gate or not is_pytest_cov(coverage_gate[0]):
+        return
+    environment.setdefault("COVERAGE_FILE", str(Path(artifacts) / ".coverage"))
 
 
 def _pytest_index(command: Sequence[str]) -> int | None:
@@ -450,11 +603,40 @@ def _pytest_index(command: Sequence[str]) -> int | None:
 
 
 def _has_pytest_workers_flag(command: Sequence[str]) -> bool:
-    """True when the caller already asked for ``-n`` (any spelling pytest takes)."""
+    """True when the caller already asked for workers (any spelling pytest takes).
+
+    Both the short ``-n``/``-n4`` form and the long ``--numprocesses`` /
+    ``--numprocesses=4`` form count, so a project that chose the long flag never
+    gets a second, conflicting worker count injected beside it.
+    """
     for part in command:
         if part == "-n" or re.fullmatch(r"-n\d+", part):
             return True
+        if part == "--numprocesses" or part.startswith("--numprocesses="):
+            return True
     return False
+
+
+def pytest_marker_expression(command: Sequence[str]) -> str | None:
+    """The ``-m`` expression a pytest invocation carries, if it carries one.
+
+    The scan starts at the pytest token: ``coverage run … -m pytest`` uses
+    ``-m`` for module selection too, and that ``pytest`` is not a marker.
+    Whitespace is normalised so two spellings of the same filter compare equal.
+    """
+    index = _pytest_index(command)
+    if index is None:
+        return None
+    for position in range(index + 1, len(command)):
+        part = str(command[position])
+        if part == "-m" and position + 1 < len(command):
+            expression = str(command[position + 1])
+        elif part.startswith("-m") and len(part) > 2 and not part.startswith("--"):
+            expression = part[2:]
+        else:
+            continue
+        return " ".join(expression.split())
+    return None
 
 
 def inject_pytest_workers(
@@ -465,17 +647,39 @@ def inject_pytest_workers(
 ) -> list[str]:
     """Add ``-n <workers>`` to a pytest command when that is safe and useful.
 
-    Nothing is injected when the caller already passed ``-n``, when the project
-    asks for a single worker, when the command is not pytest, or when ``xdist``
-    is not importable — an unavailable plugin must degrade to single-threaded,
-    never to a failing gate.
+    Nothing is injected when the project asks for a single worker, when the
+    command is not pytest, when the caller already passed a worker flag (any
+    spelling), when ``xdist`` is not importable by the interpreter the command
+    names, or when the command names **no** interpreter at all.
+
+    That last rule is the important one. A wrapper such as ``uv run pytest`` or
+    ``.venv/bin/pytest`` decides its own environment, and probing the project
+    toolchain would answer for an interpreter the suite never runs in — the
+    classic failure is ``-n 4`` handed to a venv without the plugin, which dies
+    with ``unrecognized arguments`` instead of degrading. A wrapper therefore
+    stays serial unless the project names the interpreter in the gate command
+    (``<venv>/bin/python -m pytest …``) or adds the plugin to the wrapper's
+    environment. An unavailable plugin must degrade to single-threaded, never
+    to a failing gate.
+
+    *xdist_available* overrides the probe (tests, and callers that already know).
     """
     resolved = list(command)
-    available = _xdist_available() if xdist_available is None else bool(xdist_available)
-    if not available or int(workers) < 2:
+    if int(workers) < 2:
         return resolved
     index = _pytest_index(resolved)
     if index is None or _has_pytest_workers_flag(resolved):
+        return resolved
+    interpreter = command_python(resolved)
+    if xdist_available is None:
+        if interpreter is None:
+            # No interpreter named: the wrapper owns the environment, so there
+            # is nothing we can honestly probe. Serial beats a broken gate.
+            return resolved
+        available = _xdist_available(interpreter)
+    else:
+        available = bool(xdist_available)
+    if not available:
         return resolved
     return [*resolved[: index + 1], "-n", str(int(workers)), *resolved[index + 1 :]]
 
@@ -503,8 +707,26 @@ def command_is_narrowed(command: Sequence[str]) -> bool:
     return False
 
 
+def is_pytest_cov(command: Sequence[str]) -> bool:
+    """True when coverage is measured by the test runner's own ``--cov`` plugin.
+
+    That plugin starts coverage inside every worker and combines the data
+    itself, which is the only route that measures ``-n`` workers at all: a bare
+    ``coverage run … -m pytest -n N`` instruments the controller only, and the
+    workers — separate interpreters — write nothing.  A plugin-based command
+    therefore must not also get ``--parallel-mode``/``coverage combine``; doing
+    both would fork the data file out from under the plugin.
+    """
+    for part in command:
+        if part == "--cov" or part.startswith("--cov="):
+            return True
+    return False
+
+
 def is_parallel_coverage(command: Sequence[str]) -> bool:
-    """True when *command* runs pytest through coverage with ``-n`` active."""
+    """True when *command* runs pytest through ``coverage run`` with ``-n`` active."""
+    if is_pytest_cov(command):
+        return False
     return _coverage_run_index(command) is not None and _has_pytest_workers_flag(
         command
     )
@@ -513,9 +735,10 @@ def is_parallel_coverage(command: Sequence[str]) -> bool:
 def add_coverage_parallel_mode(command: Sequence[str]) -> list[str]:
     """Add ``--parallel-mode`` to a ``coverage run`` that executes pytest workers.
 
-    Only a genuinely parallel run gets the flag: a serial ``coverage run``
+    Only a genuinely parallel native run gets the flag: a serial ``coverage run``
     writes one data file directly and must not leave shards behind for a
-    ``coverage combine`` nobody will run.
+    ``coverage combine`` nobody will run, and a ``--cov``-plugin command owns
+    its own worker data (see :func:`is_pytest_cov`).
     """
     resolved = list(command)
     index = _coverage_run_index(resolved)
@@ -611,9 +834,17 @@ def select_unit_targets(
     2. the longest trailing directory chain that names a subtree under
        ``unit_root`` selects **all** tests in that subtree
        (``tests/unit/**/mqtt/**``), so ``app/mqtt/`` and
-       ``lib/mqtt/`` both land on the mqtt tests;
+       ``lib/mqtt/`` both land on the mqtt tests.  A chain is matched against
+       the part of an index entry *below* ``unit_root``, anchored on ``/``: a
+       changed path like ``deepstream/tests/acceptance/generator.py`` must not
+       match ``deepstream/tests/unit/...`` merely because ``deepstream/tests``
+       is a prefix of that entry;
     3. otherwise a ``test_*<stem>*.py`` whose name contains the module stem
        selects itself.
+
+    Every returned target is validated against the index: it is either a known
+    test file, or a directory target that is a prefix of one.  A target pytest
+    could not collect is dropped rather than invented.
 
     Returns an empty list when no narrow target is trustworthy — the caller
     must then run the full ``unit`` gate.  Deliberate fallbacks: any changed
@@ -628,6 +859,12 @@ def select_unit_targets(
         index = [item for item in index if item.startswith(root_prefix)]
     if not index:
         return []
+    # Chain matching sees only the subtree below the unit root: comparing
+    # against the whole entry would let `deepstream/tests` match
+    # `deepstream/tests/unit/...` and invent `deepstream/tests/unit/deepstream/tests`.
+    relative_index = (
+        [item[len(root_prefix) :] for item in index] if root_prefix else list(index)
+    )
 
     selected: set[str] = set()
     for raw in changed_paths:
@@ -655,7 +892,8 @@ def select_unit_targets(
                     chains.append(chain)
         matched = ""
         for chain in chains:
-            if any(f"/{chain}/" in f"/{item}" for item in index):
+            needle = f"/{chain}/"
+            if any(needle in f"/{entry}" for entry in relative_index):
                 matched = chain
                 break
         if matched:
@@ -669,7 +907,11 @@ def select_unit_targets(
                 item for item in index if _stem_matches(stem, item.rsplit("/", 1)[-1])
             )
 
-    return sorted(item for item in selected if item)
+    return sorted(
+        item
+        for item in selected
+        if item in index or any(entry.startswith(f"{item}/") for entry in index)
+    )
 
 
 def narrow_unit_command(
@@ -778,6 +1020,81 @@ def changed_paths(workdir: Path) -> ChangedPaths:
 def git_changed_paths(workdir: Path) -> list[str]:
     """Convenience wrapper: the workdir-relative changed paths only."""
     return changed_paths(workdir).paths
+
+
+def project_relative_changed_paths(project: Path, workdir: Path) -> list[str]:
+    """Changed paths reported relative to the project root, not ``gates_cwd``.
+
+    ``timing_trigger_paths`` uses the same base as ``unit_paths`` and
+    ``source_roots`` — the project root — while :func:`changed_paths` reports
+    paths relative to the gate working directory (``project / gates_cwd``).
+    Prefixing the working directory's offset makes the two comparable; with no
+    ``gates_cwd`` (the common case) the result is exactly the workdir-relative
+    list.
+    """
+    project = Path(project).resolve()
+    workdir = Path(workdir).resolve()
+    try:
+        prefix = workdir.relative_to(project).as_posix()
+    except ValueError:  # pragma: no cover - a workdir outside the project tree
+        prefix = ""
+    if prefix == ".":
+        prefix = ""
+    paths = changed_paths(workdir).paths
+    if not prefix:
+        return paths
+    return [f"{prefix}/{path}" if path else prefix for path in paths]
+
+
+# ---------------------------------------------------------------------------
+# timing tier: trigger paths
+# ---------------------------------------------------------------------------
+
+
+def timing_trigger_paths(entry: dict) -> list[str]:
+    """The project's ``timing_trigger_paths``, normalised to the project-root base.
+
+    Paths are written relative to the **project root** — the same base as
+    ``unit_paths`` and ``source_roots`` — and are compared against the
+    *uncommitted* changes ``git status`` reports in the gate working tree (the
+    changes the operator is about to review), not against committed history.
+
+    A malformed value (a number, a mapping) yields no triggers rather than a
+    crash: a config mistake must not wedge every gate in the pack.  A bare
+    string is accepted as one trigger.
+    """
+    raw = entry.get("timing_trigger_paths") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [path for path in (_norm_rel(str(item)) for item in raw) if path]
+
+
+def timing_trigger_matches(
+    changed: Sequence[str], triggers: Sequence[str]
+) -> list[str]:
+    """The changed paths that hit a trigger (exact file or directory prefix).
+
+    Both sides are project-root-relative.  A trigger names either one file
+    (``app/main.py``) or a directory (``app/pipeline/audio/playback``); the
+    directory form matches every changed path beneath it, at any depth.  Returns
+    the matching changed paths, sorted, so a receipt reader can say exactly what
+    forced the timing tier.
+    """
+    normalised = [path for path in (_norm_rel(str(item)) for item in triggers) if path]
+    if not normalised:
+        return []
+    matches: set[str] = set()
+    for raw in changed:
+        path = _norm_rel(str(raw))
+        if not path:
+            continue
+        if any(
+            path == trigger or path.startswith(f"{trigger}/") for trigger in normalised
+        ):
+            matches.add(path)
+    return sorted(matches)
 
 
 def unit_test_index(workdir: Path, unit_root: str) -> list[str]:
@@ -1092,13 +1409,17 @@ def _write_receipt(
     workdir: str = "",
     steps: list[dict] | None = None,
     alias_of: str = "",
+    timing_required: bool | None = None,
+    timing_ran: bool | None = None,
 ) -> None:
     """Write one content-addressed receipt.
 
     Keys: ``gate``, ``project``, ``command``, ``exit_code``,
     ``duration_seconds``, ``timestamp`` (all pre-existing) plus ``tree_hash``,
     ``narrowed``, ``timed_out``, ``workdir`` and, for composite runs or aliases,
-    ``steps`` and ``alias_of``.
+    ``steps`` and ``alias_of``.  A ``full`` receipt also carries
+    ``timing_required`` and ``timing_ran`` so a reader can tell why the timing
+    tier was in the plan and whether it actually executed.
     """
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1113,6 +1434,10 @@ def _write_receipt(
         "timed_out": bool(timed_out),
         "workdir": workdir,
     }
+    if timing_required is not None:
+        payload["timing_required"] = bool(timing_required)
+    if timing_ran is not None:
+        payload["timing_ran"] = bool(timing_ran)
     if steps:
         payload["steps"] = steps
     if alias_of:
@@ -1187,10 +1512,13 @@ class GateContext:
         "project_name",
         "receipt_file",
         "timeouts",
+        "timing_explicit",
+        "timing_matches",
+        "timing_required",
         "want_receipt",
+        "with_timing",
         "workdir",
         "workers",
-        "xdist",
     )
 
     def __init__(
@@ -1211,9 +1539,12 @@ class GateContext:
         want_receipt: bool = False,
         receipt_file: str = "",
         workers: int = 1,
-        xdist: bool = False,
         limits: dict | None = None,
         timeouts: dict | None = None,
+        with_timing: bool = False,
+        timing_required: bool = False,
+        timing_matches: Sequence[str] = (),
+        timing_explicit: bool = False,
     ) -> None:
         self.pack = pack
         self.project_name = project_name
@@ -1231,9 +1562,17 @@ class GateContext:
         self.want_receipt = want_receipt
         self.receipt_file = receipt_file
         self.workers = workers
-        self.xdist = xdist
         self.limits = dict(limits or {})
         self.timeouts = dict(timeouts or {})
+        #: ``--with-timing`` — force the timing tier into ``full``.
+        self.with_timing = bool(with_timing)
+        #: Whether ``full`` must include the timing tier this run.
+        self.timing_required = bool(timing_required)
+        #: The changed paths that hit ``timing_trigger_paths``.
+        self.timing_matches = list(timing_matches)
+        #: The ``timing`` gate is requested explicitly, so ``full`` must not
+        #: schedule the same tier a second time in one invocation.
+        self.timing_explicit = bool(timing_explicit)
 
 
 def _environment(
@@ -1316,12 +1655,20 @@ def make_context(
     dry_run: bool = False,
     want_receipt: bool = False,
     receipt_file: str = "",
+    with_timing: bool = False,
+    timing_explicit: bool = False,
 ) -> GateContext:
     """Resolve one run into a :class:`GateContext` (no side effects).
 
     ``project`` is the *configured* checkout.  The worktree rebase is applied
     here, so every caller — CLI and test — gets the same rule: inside a
     workbench worktree the gates run against the worktree, never the checkout.
+
+    The timing trigger is resolved here too, once: a project with no
+    ``timing_trigger_paths`` pays no ``git status`` call at all, and one that
+    has them reads the uncommitted changes in the gate working tree.  Triggers
+    are project-root-relative (the ``unit_paths`` / ``source_roots`` base), so a
+    ``gates_cwd`` project prefixes that offset before matching.
     """
     resolved_checkout = (
         Path(project)
@@ -1364,6 +1711,18 @@ def make_context(
             artifacts=resolved_artifacts,
         )
     )
+    # Every gate subprocess inherits the same budget, however `env` arrived.
+    _export_worker_budget(resolved_env, config)
+    _pin_cov_plugin_data_file(resolved_gates, resolved_env, resolved_artifacts)
+    triggers = timing_trigger_paths(entry)
+    timing_matches = (
+        timing_trigger_matches(
+            project_relative_changed_paths(resolved_project, resolved_workdir),
+            triggers,
+        )
+        if triggers
+        else []
+    )
     return GateContext(
         pack=Path(pack),
         project_name=project_name,
@@ -1380,9 +1739,12 @@ def make_context(
         want_receipt=want_receipt,
         receipt_file=receipt_file,
         workers=_pytest_workers(config),
-        xdist=_xdist_available(),
         limits=slots.limits_from_config(config),
         timeouts=gate_timeouts(config),
+        with_timing=with_timing,
+        timing_required=bool(with_timing or timing_matches),
+        timing_matches=timing_matches,
+        timing_explicit=timing_explicit,
     )
 
 
@@ -1397,9 +1759,7 @@ def _prepare_command(
         list(command), ctx.project, artifacts=ctx.artifacts, pack=ctx.pack
     )
     prepared = _inject_wb_pytest_cache(prepared, ctx.artifacts)
-    prepared = inject_pytest_workers(
-        prepared, workers=ctx.workers, xdist_available=ctx.xdist
-    )
+    prepared = inject_pytest_workers(prepared, workers=ctx.workers)
     if is_parallel_coverage(prepared):
         prepared = add_coverage_parallel_mode(prepared)
     if passthrough:
@@ -1509,6 +1869,24 @@ def coverage_covers_unit(command: Sequence[str], unit_root: str) -> bool:
     return False
 
 
+def unit_alias_is_sound(ctx: GateContext, coverage_command: Sequence[str]) -> bool:
+    """May this coverage pass stand in for the ``unit`` receipt?
+
+    A coverage pass certifies ``unit`` only when it ran at least the same tests:
+    if coverage carries a ``-m`` filter, the unit gate must carry the identical
+    expression. A coverage pass with no filter ran everything the unit gate
+    would, so it certifies any filter; a filtered coverage pass can never
+    certify a differently filtered — let alone an unfiltered — unit gate.
+    """
+    coverage_marker = pytest_marker_expression(coverage_command)
+    if coverage_marker is None:
+        return True
+    unit_entry = ctx.gates.get("unit")
+    if unit_entry is None:
+        return False
+    return pytest_marker_expression(unit_entry[0]) == coverage_marker
+
+
 def _apply_unit_selection(
     ctx: GateContext, command: Sequence[str]
 ) -> tuple[list[str], bool]:
@@ -1532,11 +1910,103 @@ def _apply_unit_selection(
     return narrow_unit_command(command, unit_root, targets), True
 
 
+def timing_leaf_gates(ctx: GateContext) -> list[str]:
+    """Every timing leaf this project configures, in the documented order."""
+    return [name for name in COMPOSITE_STEPS["timing"] if name in ctx.gates]
+
+
+def runnable_timing_leaf_gates(ctx: GateContext) -> list[str]:
+    """The configured timing leaves whose capability the project still enables."""
+    return [
+        name for name in timing_leaf_gates(ctx) if not disabled_capability(ctx, name)
+    ]
+
+
+def _timing_failure(ctx: GateContext, gate_name: str) -> tuple[str, str] | None:
+    """``(cause, next)`` when a run must refuse because no timing leaf can run.
+
+    Two runs can never be allowed to look green while running nothing: a
+    standalone ``timing`` run with no *runnable* leaf, and a ``full`` run whose
+    trigger (or ``--with-timing``) demanded the timing tier while no leaf can
+    run.  A leaf that exists in the config but is disabled by a project
+    capability (``acceptance_timing`` without ``gherkin``) is not runnable:
+    treating it as configured would leave ``full`` green with ``timing_ran``
+    false and no proof.  Every refusal happens before any subprocess starts and
+    prints the crisp ``ERROR`` / ``CAUSE`` / ``NEXT`` header instead.
+    """
+    configured = timing_leaf_gates(ctx)
+    runnable = runnable_timing_leaf_gates(ctx)
+    disabled = [
+        f"{name!r} (capability {disabled_capability(ctx, name)!r} is disabled)"
+        for name in configured
+        if name not in runnable
+    ]
+
+    def unavailable() -> str:
+        if disabled:
+            return (
+                f"no configured timing leaf is runnable for project "
+                f"{ctx.project_name!r}: " + ", ".join(disabled)
+            )
+        return (
+            f"neither 'unit_timing' nor 'acceptance_timing' is configured for "
+            f"project {ctx.project_name!r}"
+        )
+
+    def next_step_for(gate: str) -> str:
+        if disabled:
+            return (
+                "enable the disabled capability in config/pack.local.json (or "
+                "configure a timing leaf whose capability is on), then re-run: "
+                f"python3 tools/gate.py {gate}"
+            )
+        if gate == "full":
+            return (
+                "define 'unit_timing' and/or 'acceptance_timing' in "
+                "config/pack.local.json, or remove the trigger from "
+                "timing_trigger_paths; then re-run: python3 tools/gate.py full"
+            )
+        return (
+            "define 'unit_timing' (for example `python3 -m pytest -q -m "
+            '"real_timer or soak" <test-root>`) or `acceptance_timing` in '
+            "config/pack.local.json, then re-run: python3 tools/gate.py timing"
+        )
+
+    if gate_name == "timing" and not runnable:
+        return (
+            f"the timing gate has no runnable leaf: {unavailable()}",
+            next_step_for("timing"),
+        )
+    if gate_name == "full" and ctx.timing_required and not runnable:
+        reasons: list[str] = []
+        if ctx.with_timing:
+            reasons.append("`--with-timing` was requested")
+        if ctx.timing_matches:
+            reasons.append(
+                "timing_trigger_paths matched " + ", ".join(ctx.timing_matches)
+            )
+        cause = (
+            "full must run the timing tier because "
+            + " and ".join(reasons or ["timing is required"])
+            + ", but "
+            + unavailable()
+        )
+        return (cause, next_step_for("full"))
+    return None
+
+
 def plan_gate(ctx: GateContext, gate_name: str) -> list[PlannedStep]:
     """Expand *gate_name* into the ordered subprocesses it will run."""
     if gate_name in COMPOSITE_STEPS:
+        sequence = list(COMPOSITE_STEPS[gate_name])
+        if gate_name == "full" and ctx.timing_required and not ctx.timing_explicit:
+            # Append the timing tier: it is additive proof, never a replacement
+            # for any release step that was already in the plan.  When the
+            # caller also requested the explicit ``timing`` gate, that gate
+            # owns the tier, so ``full`` must not schedule it twice.
+            sequence.extend(timing_leaf_gates(ctx))
         steps: list[PlannedStep] = []
-        for sub_gate in COMPOSITE_STEPS[gate_name]:
+        for sub_gate in sequence:
             if sub_gate not in ctx.gates:
                 continue
             capability = disabled_capability(ctx, sub_gate)
@@ -1567,6 +2037,7 @@ def plan_gate(ctx: GateContext, gate_name: str) -> list[PlannedStep]:
                 and coverage_covers_unit(
                     prepared, resolve_unit_root(ctx.entry, ctx.workdir, prepared)
                 )
+                and unit_alias_is_sound(ctx, prepared)
             ):
                 # One pytest pass satisfies both gates: never run it twice.
                 receipt_names = ((sub_gate, ""), ("unit", sub_gate))
@@ -1733,6 +2204,22 @@ def _write_step_receipts(
 
 def run_gate(ctx: GateContext, gate_name: str) -> int:
     """Plan, execute, and receipt one gate. Returns its exit code."""
+    timing_failure = _timing_failure(ctx, gate_name)
+    if timing_failure:
+        cause, next_step = timing_failure
+        sys.stderr.write(
+            format_failure_header(
+                gate_name=gate_name,
+                exit_code=EXIT_USAGE,
+                duration_seconds=0.0,
+                workdir=ctx.workdir,
+                cause=cause,
+                next_step=next_step,
+            )
+        )
+        sys.stderr.flush()
+        return EXIT_USAGE
+
     steps = plan_gate(ctx, gate_name)
     if not steps:
         print(
@@ -1741,6 +2228,27 @@ def run_gate(ctx: GateContext, gate_name: str) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+
+    if gate_name == "full" and ctx.timing_required:
+        appended = [
+            step.gate for step in steps if step.gate in COMPOSITE_STEPS["timing"]
+        ]
+        if appended:
+            why = (
+                "--with-timing"
+                if ctx.with_timing
+                else "timing_trigger_paths: " + ", ".join(ctx.timing_matches)
+            )
+            print(
+                f"gate=full timing=required ({why}); appended: {', '.join(appended)}",
+                file=sys.stderr,
+            )
+        elif ctx.timing_explicit:
+            print(
+                "gate=full timing=deferred "
+                "(the explicit 'timing' gate runs the tier once)",
+                file=sys.stderr,
+            )
 
     # Announce the plan once, before anything can scroll it away. `--dry-run`
     # stops here; a real run continues into the validation + execution below.
@@ -1841,6 +2349,9 @@ def run_gate(ctx: GateContext, gate_name: str) -> int:
         # A composite has no single command: record the ordered step names, and
         # the full `steps` list below carries each real command line.
         summary_command = [f"<composite:{gate_name}>", *[s.gate for s in steps]]
+        timing_leaves = set(COMPOSITE_STEPS["timing"])
+        timing_ran = any(record["gate"] in timing_leaves for record in records)
+        full_receipt = gate_name == "full"
         _write_receipt(
             receipt_path(ctx, gate_name, gate_name),
             project_name=ctx.project_name,
@@ -1854,6 +2365,8 @@ def run_gate(ctx: GateContext, gate_name: str) -> int:
             timed_out=timed_out,
             workdir=str(ctx.workdir),
             steps=records,
+            timing_required=ctx.timing_required if full_receipt else None,
+            timing_ran=timing_ran if full_receipt or gate_name == "timing" else None,
         )
 
     if exit_code != 0:
@@ -1943,6 +2456,11 @@ def main(argv: list[str] | None = None) -> int:
         help="write JSON receipt under artifacts/receipts",
     )
     parser.add_argument("--receipt-file", default="", help="explicit JSON receipt path")
+    parser.add_argument(
+        "--with-timing",
+        action="store_true",
+        help="force the timing tier into the full gate plan",
+    )
     args = parser.parse_args(cli_args)
 
     try:
@@ -1968,10 +2486,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.list or not args.gates:
         print("\n".join(gate_names(gates)))
         return 0
+    if args.with_timing and "full" not in args.gates:
+        print(
+            "gate: --with-timing only applies to the 'full' composite gate",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     if len(args.gates) > 1 and passthrough:
         print("gate: '--' passthrough requires a single gate", file=sys.stderr)
         return EXIT_USAGE
 
+    timing_explicit = "timing" in args.gates
     ctx = make_context(
         PACK,
         name,
@@ -1984,6 +2509,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=bool(args.dry_run),
         want_receipt=bool(args.receipt or args.receipt_file or _wb_active()),
         receipt_file=args.receipt_file,
+        with_timing=bool(args.with_timing),
+        timing_explicit=timing_explicit,
     )
 
     for gate_name in args.gates:

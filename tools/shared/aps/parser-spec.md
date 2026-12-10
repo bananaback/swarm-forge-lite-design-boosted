@@ -46,6 +46,13 @@ Scenario Outline: <scenario name>
 Examples:
 ```
 
+Supported tag lines:
+
+```gherkin
+@tag
+@tag1 @tag2
+```
+
 Supported step keywords:
 
 ```text
@@ -58,7 +65,6 @@ And
 Unsupported syntax includes:
 
 ```text
-tags
 rules
 localized keywords
 escaped pipes
@@ -95,6 +101,38 @@ A missing feature declaration is a parsing error.
 New feature files should contain exactly one feature declaration. If multiple
 feature declarations are encountered, an implementation must either reject the
 file or consistently use one documented behavior.
+
+## Tag Rules
+
+A tag line starts with `@` and holds one or more whitespace-separated tag names:
+
+```gherkin
+@real_timer
+@soak @slow
+```
+
+Rules:
+
+1. A tag line is accepted only immediately before `Feature:`, `Scenario:` or
+   `Scenario Outline:`. Blank lines and comment lines may sit between the tag
+   line and the declaration it names.
+2. Tags before `Feature:` belong to the feature. Tags before a `Scenario:` or
+   `Scenario Outline:` belong to that scenario.
+3. A tag name is the text after `@`; the stored value never includes the `@`.
+4. `@` with no name after it, or a whitespace-separated token that does not
+   start with `@` on a tag line, is a parsing error.
+5. A tag before `Background:`, `Examples:`, an examples table row, or a step is
+   a parsing error. A tag with no following declaration is also a parsing
+   error.
+6. Tag order is preserved. Repeated tag names are preserved as repeated
+   entries.
+7. Tags are not inherited: a scenario carries only its own tags, and a feature
+   carries only the tags written above its own declaration.
+8. When no tag names a feature or scenario, the `tags` key is omitted from the
+   JSON IR for that object.
+
+The tag vocabulary is not constrained by the parser. Consumers decide which
+tags they honour; an unknown tag is carried through unchanged.
 
 ## Background Rules
 
@@ -262,7 +300,10 @@ Optional fields:
 
 ```text
 background  array of step objects; omit or use [] when absent
+tags        array of strings; omit when the feature carries no tags
 ```
+
+The `tags` values are bare tag names (no `@`), in source order.
 
 ### Scenario Object
 
@@ -281,6 +322,14 @@ name      string
 steps     array of step objects
 examples  array of objects whose keys and values are strings
 ```
+
+Optional fields:
+
+```text
+tags      array of strings; omit when the scenario carries no tags
+```
+
+The `tags` values are bare tag names (no `@`), in source order.
 
 If `examples` is empty, the runtime must execute the scenario once with an
 empty example object.
@@ -338,3 +387,9 @@ dates, commands, messages, or enums.
    header.
 6. Parser preserves scenario, step, and example row order.
 7. Parser records parameters from step text in appearance order.
+8. Parser accepts tag lines immediately before `Feature:`, `Scenario:`, and
+   `Scenario Outline:`, stores them as bare names, and preserves their order.
+9. Parser omits `tags` for an untagged feature or scenario, leaving that IR
+   byte-identical to the untagged parser output.
+10. Parser rejects a tag in any position other than immediately before a
+    feature or scenario declaration.

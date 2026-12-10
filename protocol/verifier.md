@@ -97,7 +97,54 @@ it exactly as far as that code. Specific exits mean specific things:
 | `0` | green | record the verdict |
 | `124` | a subprocess hit `gate_timeouts` | reject: receipt carries `timed_out: true` |
 | `75` | no admission slot came free | wait and re-run: no receipt was written, nothing ran |
+| `1` | usage/config error, or a required timing tier with no runnable leaf | fail the task with the header's `NEXT`; nothing ran |
 | anything else | the named step failed | reject with that step's `ERROR` / `CAUSE` / `NEXT` |
+
+**The timing tier joins `full` by rule, not by memory.** When any changed path
+hits one of the project's `timing_trigger_paths` (an exact file or a directory
+prefix — assignment, session/command workers, playback, supervision,
+`app/main.py` in this project), `full` appends the configured timing leaves:
+`unit_timing` (the `real_timer` / `soak` marker subset) and/or
+`acceptance_timing`. Triggers are written **relative to the project root** —
+the same base as `unit_paths` and `source_roots` — so a project whose gates run
+in a subdirectory must write that subdirectory prefix too, not just the
+working-directory spelling. They are matched against the **uncommitted**
+changes `git status` reports in the gate working tree: the proof follows the
+tree the operator is about to review, never stale committed history.
+`--with-timing` forces the same append when the change is plausible but does
+not match a trigger. Either way there is no separate command to remember — but
+I read the result instead of assuming it:
+
+| `full` receipt field | What it tells me |
+|---|---|
+| `timing_required` | the trigger matched or `--with-timing` was passed |
+| `timing_ran` | the timing steps actually executed before the run finished |
+
+`timing_required: true` with `timing_ran: false` has two readings, and the
+steps list tells them apart: either an earlier release step failed before the
+tier (a red gate: reject on that step), or the explicit `timing` gate in the
+same invocation owns the tier and its own `timing.json` carries the proof (a
+green run, provided that receipt exists and passed). When a trigger matches but
+the project has no runnable timing leaf — none configured, or every configured
+leaf disabled by a project capability — `full` exits `1` **before** running
+anything: a tier the project never implemented can never read as a green one. To exercise the wall-clock proof on its own (after a fix, or against
+a worktree that only needs the slow tests) I run the standalone composite:
+
+```sh
+PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate timing
+```
+
+It expands to `unit_timing` → `acceptance_timing`, runs only the leaves the
+project defines and still enables, writes `artifacts/receipts/timing.json`
+(plus one receipt per leaf), and fails with the crisp header when no leaf is
+runnable (unconfigured, or disabled by a capability). This is additive proof:
+the timing tier never replaces the release steps above it.
+
+When the same invocation names both gates (`sf gate full timing`), `full` does
+not schedule the tier a second time — the explicit `timing` run owns it. Read
+the two receipts together: `timing.json` carries `timing_ran: true` for that
+explicit run, while `full.json` says `timing_ran: false` because its own plan
+excluded the tier (its `timing_required` still records the trigger or flag).
 
 ## Step 4 — Verdict
 The verdict is evidence, not a vibe. I state it in my report and write the
@@ -106,7 +153,8 @@ The gate receipts in the same directory are the record I point at:
 
 | Artifact | What it proves |
 |---|---|
-| `artifacts/receipts/full.json` | the release gate ran, with `tree_hash`, `narrowed`, `timed_out`, `workdir` |
+| `artifacts/receipts/full.json` | the release gate ran, with `tree_hash`, `narrowed`, `timed_out`, `workdir`, plus `timing_required` / `timing_ran` |
+| `artifacts/receipts/<gate>.json` | that leaf gate passed; `timing.json` (and `unit_timing.json` / `acceptance_timing.json`) holds the wall-clock proof |
 | `artifacts/<task>-review.md` | every finding, one line each, `path:line` |
 
 Nothing else reads my verdict: the operator does, and the operator is the one

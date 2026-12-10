@@ -70,6 +70,16 @@ collide in one tree:
   up to `slot_wait_seconds` (default `300`) before exiting `75` with the holder
   set named. Twenty workers may be live while six cheap gates and two expensive
   gates actually run.
+- **One worker budget.** `concurrency.pytest_workers_per_agent` is the test
+  worker budget for `unit`, `coverage`, `property`, and `unit_timing`; the
+  workbench exports it as `SWARM_WORKERS` and that value wins. Injection
+  happens only when the gate command names the interpreter running the suite
+  and that interpreter can import the `xdist` plugin; a wrapper command that
+  names none stays serial. The same budget is handed to `run_acceptance.py` so
+  acceptance parallelises from one knob instead of its own. Coverage under
+  workers is
+  measured by the test runner's own `--cov` plugin: a bare native
+  `coverage run -n` sees only the controller process and reports 0%.
 - **Integration is the operator's step.** The pack never merges. A worktree is a
   detached checkout, so nothing lands until the operator takes the accepted tree
   and integrates it with ordinary git — a commit on a branch, a patch, a

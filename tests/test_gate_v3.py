@@ -2,10 +2,10 @@
 
 Every behaviour the upgrade plan promised for `tools/gate.py` is pinned here
 against real subprocesses, real git repositories and real `fcntl` slot
-contention. Nothing is mocked that can be exercised for real; the two
-deliberate exceptions are the `xdist` probe (the plugin may legitimately be
-absent, so the probe is monkeypatched to prove both branches) and the slot
-timeout (the pool is genuinely exhausted by a nested acquisition).
+contention. Nothing is mocked that can be exercised for real: the `xdist`
+probe runs a temporary fake interpreter that really does (or does not) provide
+a fake `xdist` module, so neither branch depends on the host toolchain; the
+slot timeout is genuine too (the pool is exhausted by a nested acquisition).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -53,7 +54,13 @@ def gate_fixture():
 @pytest.fixture(autouse=True)
 def _isolate_workbench_env(monkeypatch):
     """A developer's workbench env must never decide what a test asserts."""
-    for key in ("SWARM_WB", "SWARM_ARTIFACTS_DIR", "SWARM_WORKERS", "PACK_PROJECT"):
+    for key in (
+        "SWARM_WB",
+        "SWARM_ARTIFACTS_DIR",
+        "SWARM_WORKERS",
+        "PACK_PROJECT",
+        "COVERAGE_FILE",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -270,6 +277,9 @@ def test_gates_cwd_is_appended_inside_the_worktree(tmp_path, monkeypatch):
         ("acceptance", "heavy"),
         ("full", "heavy"),
         ("property", "heavy"),
+        ("timing", "heavy"),
+        ("unit_timing", "heavy"),
+        ("acceptance_timing", "heavy"),
         ("native_build", "heavy"),
         ("totally_unknown", "heavy"),
     ],
@@ -368,26 +378,136 @@ def test_the_slot_names_the_gate_and_workbench_it_serves(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_xdist_probe_is_cached_and_monkeypatchable(gate, monkeypatch):
-    calls: list[str] = []
+def _fake_python(tmp_path: Path, *, has_xdist: bool, log: Path | None = None) -> Path:
+    """An executable stand-in for a Python interpreter, with or without `xdist`.
 
-    def fake_find_spec(name, *args, **kwargs):
-        calls.append(name)
-        return object() if name == "xdist" else None
-
-    monkeypatch.setattr(gate.importlib.util, "find_spec", fake_find_spec)
-
-    assert gate._xdist_available() is True
-    assert gate._xdist_available() is True
-    assert calls == ["xdist"], "the probe must be cached after the first call"
-
-
-def test_pytest_workers_injected_when_xdist_is_importable(gate, monkeypatch):
-    monkeypatch.setattr(
-        gate.importlib.util, "find_spec", lambda name, *a, **k: object()
+    It really runs an interpreter, but with ``-S`` (no site-packages) and a
+    synthetic ``PYTHONPATH`` that either holds a fake ``xdist`` module or does
+    not. ``import xdist`` is therefore decided by this throwaway tree, never by
+    the host venv — neither branch can pass by accident on the dev machine.
+    """
+    site = tmp_path / ("site-xdist" if has_xdist else "site-plain")
+    site.mkdir(parents=True, exist_ok=True)
+    if has_xdist:
+        (site / "xdist.py").write_text("__version__ = '0.0-fake'\n", encoding="utf-8")
+    # Named `python3` on purpose: the gate recognises an interpreter by name, so
+    # the fake must look like one for the injection path to probe it at all.
+    script = tmp_path / ("bin-xdist" if has_xdist else "bin-plain") / "python3"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    log_line = f"echo probe >> {shlex.quote(str(log))}\n" if log is not None else ""
+    script.write_text(
+        "#!/bin/sh\n"
+        f"{log_line}"
+        f"PYTHONPATH={shlex.quote(str(site))} "
+        f'exec {shlex.quote(sys.executable)} -S "$@"\n',
+        encoding="utf-8",
     )
-    gate._reset_xdist_probe()
+    script.chmod(0o755)
+    return script
 
+
+def _pack_with_toolchain_python(
+    tmp_path: Path,
+    gates: dict[str, list[str]],
+    python: Path,
+    *,
+    workers: int = 4,
+    **entry_extra,
+) -> Pack:
+    """A throwaway pack whose configured toolchain python is *python*."""
+    pack = Pack(tmp_path, gates, toolchain="local", **entry_extra)
+    pack.config["toolchains"] = {"local": {"python": str(python)}}
+    pack.config["concurrency"] = {"pytest_workers_per_agent": workers}
+    pack.write()
+    return pack
+
+
+def test_the_xdist_probe_asks_the_interpreter_it_is_given(tmp_path, gate):
+    with_plugin = _fake_python(tmp_path, has_xdist=True)
+    without_plugin = _fake_python(tmp_path, has_xdist=False)
+
+    assert gate._xdist_available(str(with_plugin)) is True
+    assert gate._xdist_available(str(without_plugin)) is False
+
+
+def test_the_xdist_probe_is_cached_per_interpreter_and_resettable(tmp_path, gate):
+    log = tmp_path / "probe.log"
+    fake = _fake_python(tmp_path, has_xdist=True, log=log)
+
+    assert gate._xdist_available(str(fake)) is True
+    assert gate._xdist_available(str(fake)) is True
+    probes = log.read_text(encoding="utf-8").count("probe")
+    assert probes == 1, "the probe must be cached after the first call"
+
+    gate._reset_xdist_probe()
+    assert gate._xdist_available(str(fake)) is True
+    assert log.read_text(encoding="utf-8").count("probe") == 2
+
+
+def test_a_missing_interpreter_degrades_to_serial(tmp_path, gate):
+    missing = tmp_path / "gone" / "python3"
+    command = [str(missing), "-m", "pytest", "-q", "tests/unit"]
+
+    assert gate._xdist_available(str(missing)) is False
+    assert gate.inject_pytest_workers(command, workers=4) == command
+
+
+def test_pytest_workers_are_injected_for_the_commands_own_interpreter(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    command = [str(fake), "-m", "pytest", "-q", "tests/unit"]
+
+    assert gate.inject_pytest_workers(command, workers=3) == [
+        str(fake),
+        "-m",
+        "pytest",
+        "-n",
+        "3",
+        "-q",
+        "tests/unit",
+    ]
+
+
+def test_an_interpreter_without_xdist_stays_serial(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=False)
+    command = [str(fake), "-m", "pytest", "-q", "tests/unit"]
+
+    assert gate.inject_pytest_workers(command, workers=4) == command
+
+
+def test_a_wrapper_command_gets_no_workers(tmp_path, gate):
+    """`uv run pytest` names no interpreter, so there is nothing honest to probe.
+
+    The wrapper may run a venv without the plugin; injecting `-n` there would
+    turn a passing gate into `unrecognized arguments`. Serial is the only safe
+    default — the project must name the interpreter if it wants workers.
+    """
+    _fake_python(tmp_path, has_xdist=True)  # toolchain has the plugin...
+    for command in (
+        ["uv", "run", "pytest", "-q", "tests/unit"],
+        [".venv/bin/pytest", "-q", "tests/unit"],
+    ):
+        # ...but a wrapper command must not borrow that answer.
+        assert gate.inject_pytest_workers(command, workers=4) == command
+
+    assert gate._XDIST_CACHE == {}, "a wrapper command must not even probe"
+
+
+def test_an_explicit_interpreter_still_gets_workers(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    command = [str(fake), "-m", "pytest", "-q", "tests/unit"]
+
+    assert gate.inject_pytest_workers(command, workers=2) == [
+        str(fake),
+        "-m",
+        "pytest",
+        "-n",
+        "2",
+        "-q",
+        "tests/unit",
+    ]
+
+
+def test_pytest_workers_injected_when_xdist_is_importable(gate):
     command = gate.inject_pytest_workers(
         [sys.executable, "-m", "pytest", "-q", "tests/unit"],
         workers=3,
@@ -414,7 +534,12 @@ def test_no_workers_injected_when_xdist_is_missing(gate):
 
 
 def test_a_user_supplied_n_is_never_duplicated(gate):
-    for preset in (["-n", "2"], ["-n2"]):
+    for preset in (
+        ["-n", "2"],
+        ["-n2"],
+        ["--numprocesses", "2"],
+        ["--numprocesses=2"],
+    ):
         command = [sys.executable, "-m", "pytest", *preset, "tests/unit"]
 
         result = gate.inject_pytest_workers(command, workers=4, xdist_available=True)
@@ -452,6 +577,148 @@ def test_the_workbench_worker_budget_wins_over_the_config(gate, monkeypatch):
 
     monkeypatch.setenv("SWARM_WORKERS", "")
     assert gate._pytest_workers({"concurrency": {"pytest_workers_per_agent": 2}}) == 2
+
+
+def _marked(python: Path, marker: str, path: str) -> list[str]:
+    return [str(python), "-m", "pytest", "-q", "-m", marker, path]
+
+
+@pytest.mark.parametrize("name", ["unit", "coverage", "property", "unit_timing"])
+def test_every_pytest_gate_gets_the_worker_budget(tmp_path, gate, name):
+    """The four pytest gates must each end up with exactly one `-n 4`."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    commands = {
+        "unit": _marked(fake, "not real_timer and not soak", "tests/unit"),
+        "coverage": [
+            str(fake),
+            "-m",
+            "coverage",
+            "run",
+            "--branch",
+            "--data-file",
+            str(tmp_path / "art" / ".coverage"),
+            "-m",
+            "pytest",
+            "-q",
+            "-m",
+            "not real_timer and not soak",
+            "tests/unit",
+        ],
+        "property": [str(fake), "-m", "pytest", "-q", "tests/property"],
+        "unit_timing": _marked(fake, "real_timer or soak", "tests/unit"),
+    }
+    pack = _pack_with_toolchain_python(tmp_path, {name: commands[name]}, fake)
+
+    command = gate.plan_gate(pack.context(gate), name)[0].command
+
+    assert command.count("-n") == 1
+    assert command[command.index("-n") + 1] == "4"
+
+
+def test_marker_filters_stay_before_the_test_path(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": _marked(fake, "not real_timer and not soak", "tests/unit")},
+        fake,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    assert command.index("not real_timer and not soak") < command.index("tests/unit")
+
+
+def test_a_missing_toolchain_python_degrades_instead_of_crashing(tmp_path, gate):
+    missing = tmp_path / "gone" / "python3"
+    pack = _pack_with_toolchain_python(tmp_path, {}, missing)
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    assert "-n" not in command, "no plugin means serial, never a failing gate"
+
+
+def test_a_user_supplied_n_is_never_duplicated_in_a_planned_gate(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "-n2", "-q", "tests/unit"]},
+        fake,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    assert command.count("-n2") == 1
+    assert "-n" not in command
+
+
+def test_the_worker_budget_is_exported_to_gate_subprocesses(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(tmp_path, {}, fake, workers=4)
+
+    ctx = pack.context(gate)
+
+    assert ctx.env["SWARM_WORKERS"] == "4"
+
+
+def test_a_workbench_worker_budget_is_never_overwritten(tmp_path, gate, monkeypatch):
+    monkeypatch.setenv("SWARM_WORKERS", "5")
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "-q", "tests/unit"]},
+        fake,
+        workers=4,
+    )
+
+    ctx = pack.context(gate)
+    command = gate.plan_gate(ctx, "unit")[0].command
+
+    assert ctx.env["SWARM_WORKERS"] == "5"
+    assert command[command.index("-n") + 1] == "5"
+
+
+def test_an_unusable_worker_budget_is_replaced_by_the_effective_one(
+    tmp_path, gate, monkeypatch
+):
+    monkeypatch.setenv("SWARM_WORKERS", "lots")
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "-q", "tests/unit"]},
+        fake,
+        workers=4,
+    )
+
+    ctx = pack.context(gate)
+    command = gate.plan_gate(ctx, "unit")[0].command
+
+    assert ctx.env["SWARM_WORKERS"] == "4"
+    assert command[command.index("-n") + 1] == "4"
+
+
+def test_the_acceptance_gate_delegates_workers_through_the_environment(tmp_path, gate):
+    """Acceptance is not pytest: the runner forwards `-n` from SWARM_WORKERS."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {
+            "acceptance": [
+                str(fake),
+                "deepstream/tests/acceptance/run_acceptance.py",
+                "-m",
+                "not real_timer and not soak",
+            ]
+        },
+        fake,
+        workers=4,
+    )
+
+    ctx = pack.context(gate)
+    command = gate.plan_gate(ctx, "acceptance")[0].command
+
+    assert "-n" not in command
+    assert ctx.env["SWARM_WORKERS"] == "4"
+    assert command[-2:] == ["-m", "not real_timer and not soak"]
 
 
 def test_parallel_coverage_is_detected_and_made_safe(gate):
@@ -505,25 +772,279 @@ def test_serial_coverage_keeps_the_data_file_alone(gate):
     assert "--parallel-mode" not in gate.add_coverage_parallel_mode(command)
 
 
-def test_the_full_composite_combines_coverage_before_lcov(gate, tmp_path, monkeypatch):
+def test_parallel_coverage_is_combined_before_lcov(tmp_path, gate):
     """A parallel coverage pass must be combined before `coverage lcov` reads it."""
-    pack = Pack(tmp_path, {}, source_roots=["app"])
-    pack.config["concurrency"] = {"pytest_workers_per_agent": 2}
-    pack.write()
-    monkeypatch.setenv("PACK_PROJECT", "demo")
-    monkeypatch.setattr(gate, "_xdist_available", lambda: True)
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(tmp_path, {}, fake, workers=2)
 
-    ctx = pack.context(gate)
-    steps = gate.plan_gate(ctx, "full")
+    steps = gate.plan_gate(pack.context(gate), "full")
     coverage_steps = [step for step in steps if step.gate == "coverage"]
 
     assert [step.auxiliary for step in coverage_steps] == [False, True]
-    assert "--parallel-mode" in coverage_steps[0].command
+    run_command = coverage_steps[0].command
+    assert run_command.count("-n") == 1
+    assert run_command[run_command.index("-n") + 1] == "2"
+    assert "--parallel-mode" in run_command
+    # --parallel-mode is a `coverage run` option, so it precedes `-m pytest`.
+    assert run_command.index("--parallel-mode") < run_command.index("pytest")
     assert coverage_steps[1].command[-3:] == [
         "combine",
         "--data-file",
         str(pack.root / "tmp" / "artifacts" / ".coverage"),
     ]
+    # The combine owns the very next step, and lcov comes after both.
+    order = [step.gate for step in steps]
+    coverage_at = order.index("coverage")
+    assert order[coverage_at + 1] == "coverage"
+    assert order.index("lcov") > coverage_at + 1
+
+
+def test_serial_coverage_gets_no_parallel_mode_or_combine(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(tmp_path, {}, fake, workers=1)
+
+    steps = gate.plan_gate(pack.context(gate), "coverage")
+
+    assert len(steps) == 1
+    assert "--parallel-mode" not in steps[0].command
+
+
+def _cov_plugin_command(python: Path, *, unit_root: str = "tests/unit") -> list[str]:
+    """A `--cov` plugin coverage command: the runner measures its own workers."""
+    return [
+        str(python),
+        "-m",
+        "pytest",
+        "-q",
+        "-m",
+        "not real_timer and not soak",
+        "--cov=app",
+        "--cov-branch",
+        "--cov-report=",
+        unit_root,
+    ]
+
+
+def test_a_cov_plugin_command_is_recognised_and_never_made_parallel(gate):
+    for flag in ("--cov=app", "--cov"):
+        command = [sys.executable, "-m", "pytest", "-n", "4", flag, "tests/unit"]
+        assert gate.is_pytest_cov(command) is True
+        assert gate.is_parallel_coverage(command) is False
+
+
+def test_a_cov_plugin_coverage_gets_workers_but_no_parallel_mode(tmp_path, gate):
+    """The plugin starts coverage in every worker; the gate must not fork it."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path, {"coverage": _cov_plugin_command(fake)}, fake
+    )
+
+    steps = gate.plan_gate(pack.context(gate), "coverage")
+
+    assert len(steps) == 1, "a --cov command needs no `coverage combine` step"
+    command = steps[0].command
+    assert command.count("-n") == 1
+    assert command[command.index("-n") + 1] == "4"
+    assert "--parallel-mode" not in command
+    assert "combine" not in command
+
+
+_ALIGNED_MARKER = "not real_timer and not soak"
+
+
+def _native_coverage_command(
+    python: Path, *, marker: str | None, unit_root: str = "tests/unit"
+) -> list[str]:
+    command = [
+        str(python),
+        "-m",
+        "coverage",
+        "run",
+        "--branch",
+        "--data-file",
+        "art/.coverage",
+        "-m",
+        "pytest",
+        "-q",
+    ]
+    if marker is not None:
+        command += ["-m", marker]
+    return [*command, unit_root]
+
+
+def _cov_plugin_coverage_command(
+    python: Path, *, marker: str | None, unit_root: str = "tests/unit"
+) -> list[str]:
+    command = [str(python), "-m", "pytest", "-q"]
+    if marker is not None:
+        command += ["-m", marker]
+    return [*command, "--cov=app", "--cov-branch", "--cov-report=", unit_root]
+
+
+def test_a_cov_plugin_coverage_still_earns_the_unit_alias(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {
+            "unit": _marked(fake, _ALIGNED_MARKER, "tests/unit"),
+            "coverage": _cov_plugin_command(fake),
+        },
+        fake,
+    )
+
+    steps = gate.plan_gate(pack.context(gate), "full")
+    coverage_steps = [step for step in steps if step.gate == "coverage"]
+
+    assert len(coverage_steps) == 1
+    assert coverage_steps[0].receipt_names == (("coverage", ""), ("unit", "coverage"))
+
+
+@pytest.mark.parametrize("shape", ["native", "cov-plugin"])
+def test_a_stricter_coverage_filter_never_earns_the_unit_alias(tmp_path, gate, shape):
+    """A narrower coverage pass must not certify a broader unit run."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    build = (
+        _native_coverage_command if shape == "native" else _cov_plugin_coverage_command
+    )
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {
+            "unit": _marked(fake, _ALIGNED_MARKER, "tests/unit"),
+            "coverage": build(fake, marker="not soak"),
+        },
+        fake,
+    )
+
+    steps = gate.plan_gate(pack.context(gate), "full")
+    coverage_steps = [step for step in steps if step.gate == "coverage"]
+
+    assert coverage_steps[0].receipt_names == (("coverage", ""),)
+
+
+@pytest.mark.parametrize("shape", ["native", "cov-plugin"])
+def test_a_coverage_pass_without_a_filter_still_earns_the_unit_alias(
+    tmp_path, gate, shape
+):
+    """An unfiltered coverage pass ran every test the unit gate would."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    build = (
+        _native_coverage_command if shape == "native" else _cov_plugin_coverage_command
+    )
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {
+            "unit": _marked(fake, _ALIGNED_MARKER, "tests/unit"),
+            "coverage": build(fake, marker=None),
+        },
+        fake,
+    )
+
+    steps = gate.plan_gate(pack.context(gate), "full")
+    coverage_steps = [step for step in steps if step.gate == "coverage"]
+
+    assert coverage_steps[0].receipt_names == (("coverage", ""), ("unit", "coverage"))
+
+
+def test_gate_env_expands_the_artifacts_token(tmp_path, gate):
+    """`COVERAGE_FILE` must point where the LCOV gate reads the data file."""
+    pack = Pack(tmp_path, {}, gate_env={"COVERAGE_FILE": "<ARTIFACTS>/.coverage"})
+
+    ctx = pack.context(gate)
+
+    assert ctx.env["COVERAGE_FILE"] == str(
+        pack.root / "tmp" / "artifacts" / ".coverage"
+    )
+    assert ctx.env["SWARM_WORKERS"] == "1"
+
+
+def test_a_cov_plugin_coverage_pins_the_data_file_for_lcov(tmp_path, gate):
+    """Without this the plugin's data file would land in the gate workdir."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path, {"coverage": _cov_plugin_command(fake)}, fake
+    )
+
+    ctx = pack.context(gate)
+
+    assert ctx.env["COVERAGE_FILE"] == str(
+        pack.root / "tmp" / "artifacts" / ".coverage"
+    )
+
+
+def test_a_project_coverage_file_is_respected(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"coverage": _cov_plugin_command(fake)},
+        fake,
+        gate_env={"COVERAGE_FILE": "<ARTIFACTS>/custom.coverage"},
+    )
+
+    ctx = pack.context(gate)
+
+    assert ctx.env["COVERAGE_FILE"] == str(
+        pack.root / "tmp" / "artifacts" / "custom.coverage"
+    )
+
+
+def test_a_native_coverage_gate_does_not_pin_coverage_file(tmp_path, gate):
+    """Native `coverage run` carries `--data-file`; no env override is added."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(tmp_path, {}, fake, workers=1)
+
+    ctx = pack.context(gate)
+
+    assert "COVERAGE_FILE" not in ctx.env
+
+
+def test_a_wrapper_gate_stays_serial(tmp_path, gate):
+    """A control-server-style `uv run` gate must never get `-n` (its venv may
+    lack the plugin, and `-n` there is a hard pytest usage error)."""
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": ["uv", "run", "pytest", "-q", "tests/unit"]},
+        fake,
+        workers=4,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    assert command == ["uv", "run", "pytest", "-q", "tests/unit"]
+    assert gate._XDIST_CACHE == {}, "a wrapper gate must not probe anything"
+
+
+def test_a_planned_gate_honours_the_long_worker_flag(tmp_path, gate):
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "--numprocesses=2", "-q", "tests/unit"]},
+        fake,
+    )
+
+    command = gate.plan_gate(pack.context(gate), "unit")[0].command
+
+    assert command.count("--numprocesses=2") == 1
+    assert "-n" not in command
+
+
+def test_a_zero_worker_budget_asks_for_serial(tmp_path, gate, monkeypatch):
+    """`SWARM_WORKERS=0` is an explicit serial request, not "use the config"."""
+    monkeypatch.setenv("SWARM_WORKERS", "0")
+    fake = _fake_python(tmp_path, has_xdist=True)
+    pack = _pack_with_toolchain_python(
+        tmp_path,
+        {"unit": [str(fake), "-m", "pytest", "-q", "tests/unit"]},
+        fake,
+        workers=4,
+    )
+
+    ctx = pack.context(gate)
+    command = gate.plan_gate(ctx, "unit")[0].command
+
+    assert gate._pytest_workers({"concurrency": {"pytest_workers_per_agent": 4}}) == 1
+    assert "-n" not in command
+    assert ctx.env["SWARM_WORKERS"] == "1"
 
 
 def test_parallel_coverage_combine_really_works_on_disk(tmp_path, gate):
@@ -1481,3 +2002,862 @@ def test_a_second_run_rewrites_the_receipt_with_a_fresh_timestamp(
 
     capsys.readouterr()
     assert first != second
+
+
+# ---------------------------------------------------------------------------
+# 10. the timing tier
+# ---------------------------------------------------------------------------
+
+
+def _fake_pytest_with_marker(
+    tmp_path: Path, name: str, marker: str, unit_root: str = "tests/unit"
+) -> list[str]:
+    """A fake pytest command whose marker filter sits *before* the test path."""
+    base = _fake_pytest(tmp_path, name, unit_root)
+    return [*base[:-1], "-m", marker, base[-1]]
+
+
+def _full_gates(tmp_path: Path) -> dict[str, list[str]]:
+    """Every release step, with a fake pytest standing in for coverage."""
+    return {
+        "lint": _echo("lint"),
+        "format_check": _echo("format_check"),
+        "coverage": _fake_pytest(tmp_path, "coverage"),
+        "lcov": _echo("lcov"),
+        "crap": _echo("crap"),
+        "dry": _echo("dry"),
+        "acceptance": _echo("acceptance"),
+    }
+
+
+def _ready_repo(pack: Pack, files: dict[str, str]) -> None:
+    """Commit a baseline tree so later writes show up as git-changed paths."""
+    for rel, text in files.items():
+        path = pack.project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    _init_repo(pack.project)
+    _commit_all(pack.project)
+
+
+def test_timing_expands_in_the_documented_order(gate, tmp_path, monkeypatch):
+    pack = Pack(
+        tmp_path,
+        {
+            "unit_timing": _echo("unit_timing"),
+            "acceptance_timing": _echo("acceptance_timing"),
+        },
+    )
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+    steps = gate.plan_gate(ctx, "timing")
+
+    assert [step.gate for step in steps] == ["unit_timing", "acceptance_timing"]
+    assert [step.tier for step in steps] == ["heavy", "heavy"]
+
+
+def test_timing_runs_only_the_leaves_the_project_defines(gate, tmp_path, monkeypatch):
+    pack = Pack(tmp_path, {"unit_timing": _echo("unit_timing")})
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+
+    assert [step.gate for step in gate.plan_gate(ctx, "timing")] == ["unit_timing"]
+
+
+def test_a_timing_run_with_no_leaf_gate_fails_crisply(tmp_path, capsys):
+    pack = Pack(tmp_path, {"probe": _echo("probe")})
+    module = _gate_module()
+
+    assert pack.run(module, ["timing"]) == 1
+    err = capsys.readouterr().err
+    assert re.search(r"^ERROR \[gate=timing\] exit=1 ", err, re.MULTILINE), err
+    causes = [line for line in err.splitlines() if line.startswith("CAUSE: ")]
+    nexts = [line for line in err.splitlines() if line.startswith("NEXT: ")]
+    assert len(causes) == 1 and "the timing gate has no runnable leaf" in causes[0]
+    assert len(nexts) == 1 and "unit_timing" in nexts[0]
+
+
+def test_a_timing_dry_run_with_no_leaf_gate_also_fails(tmp_path, capsys):
+    """A plan that would run nothing must not exit 0 just because it is a plan."""
+    pack = Pack(tmp_path, {"probe": _echo("probe")})
+    module = _gate_module()
+
+    assert pack.run(module, ["timing", "--dry-run"]) == 1
+    assert "ERROR [gate=timing] exit=1" in capsys.readouterr().err
+
+
+def test_a_standalone_timing_run_writes_timing_json(tmp_path, capsys):
+    pack = Pack(
+        tmp_path,
+        {
+            "unit_timing": _echo("unit_timing"),
+            "acceptance_timing": _echo("acceptance_timing"),
+        },
+    )
+    module = _gate_module()
+
+    assert pack.run(module, ["timing", "--receipt"]) == 0
+
+    out = capsys.readouterr().out
+    assert "step unit_timing" in out and "step acceptance_timing" in out
+    payload = _receipt(pack, "timing")
+    assert payload["exit_code"] == 0
+    assert [step["gate"] for step in payload["steps"]] == [
+        "unit_timing",
+        "acceptance_timing",
+    ]
+    assert "timing_required" not in payload
+    assert payload["timing_ran"] is True
+    assert _receipt(pack, "unit_timing")["exit_code"] == 0
+    assert _receipt(pack, "acceptance_timing")["exit_code"] == 0
+
+
+def test_timing_trigger_matches_files_and_directory_prefixes(gate):
+    triggers = ["app/main.py", "app/pipeline/audio/playback"]
+
+    changed = [
+        "app/main.py",
+        "app/main.pyc",
+        "app/pipeline/audio/playback/worker.py",
+        "app/pipeline/audio/playback/deep/nested.py",
+        "app/pipeline/audio/playback2/worker.py",
+        "app/other.py",
+    ]
+
+    assert gate.timing_trigger_matches(changed, triggers) == [
+        "app/main.py",
+        "app/pipeline/audio/playback/deep/nested.py",
+        "app/pipeline/audio/playback/worker.py",
+    ]
+
+
+def test_timing_trigger_paths_are_normalised_and_tolerant(gate):
+    entry = {
+        "timing_trigger_paths": [
+            "./app/main.py/",
+            " app/pipeline/ ",
+            "app//audio",
+        ]
+    }
+    assert gate.timing_trigger_paths(entry) == [
+        "app/main.py",
+        "app/pipeline",
+        "app/audio",
+    ]
+    assert gate.timing_trigger_paths({"timing_trigger_paths": "app/main.py"}) == [
+        "app/main.py"
+    ]
+    assert gate.timing_trigger_paths({"timing_trigger_paths": 5}) == []
+    assert gate.timing_trigger_matches(["app/main.py"], []) == []
+
+
+def test_full_keeps_its_order_and_appends_timing_last(gate, tmp_path, monkeypatch):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n", "app/other.py": "y = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+
+    assert [step.gate for step in gate.plan_gate(ctx, "full")] == [
+        "lint",
+        "format_check",
+        "coverage",
+        "lcov",
+        "crap",
+        "dry",
+        "acceptance",
+        "unit_timing",
+    ]
+    assert ctx.timing_required is True
+    assert ctx.timing_matches == ["app/main.py"]
+
+
+def test_a_trigger_match_appends_the_timing_tier_and_receipts_it(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n", "app/other.py": "y = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 0
+
+    captured = capsys.readouterr()
+    assert "step unit_timing" in captured.out
+    assert "timing=required" in captured.err
+    payload = _receipt(pack, "full")
+    assert payload["timing_required"] is True
+    assert payload["timing_ran"] is True
+    assert [step["gate"] for step in payload["steps"]][-1] == "unit_timing"
+    assert _receipt(pack, "unit_timing")["exit_code"] == 0
+    assert _receipt(pack, "unit_timing")["tree_hash"] == payload["tree_hash"]
+
+
+def test_a_full_run_without_a_trigger_match_does_not_append_timing(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n", "app/other.py": "y = 1\n"})
+    (pack.project / "app" / "other.py").write_text("y = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 0
+
+    captured = capsys.readouterr()
+    assert "step unit_timing" not in captured.out
+    assert "timing=required" not in captured.err
+    payload = _receipt(pack, "full")
+    assert payload["timing_required"] is False
+    assert payload["timing_ran"] is False
+    assert "unit_timing" not in [step["gate"] for step in payload["steps"]]
+    assert not (pack.receipts / "unit_timing.json").exists()
+
+
+def test_a_directory_trigger_match_appends_timing(tmp_path, monkeypatch, capsys):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/pipeline/audio/playback"],
+    )
+    _ready_repo(
+        pack,
+        {
+            "app/pipeline/audio/playback/worker.py": "x = 1\n",
+            "app/pipeline/audio/playback2/worker.py": "y = 1\n",
+        },
+    )
+    (pack.project / "app" / "pipeline" / "audio" / "playback" / "worker.py").write_text(
+        "x = 2\n", encoding="utf-8"
+    )
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 0
+
+    captured = capsys.readouterr()
+    assert "step unit_timing" in captured.out
+    payload = _receipt(pack, "full")
+    assert payload["timing_required"] is True
+    assert payload["timing_ran"] is True
+
+
+def test_full_dry_run_prints_the_appended_timing_step(tmp_path, monkeypatch, capsys):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--dry-run"]) == 0
+
+    err = capsys.readouterr().err
+    assert "gate=full timing=required" in err
+    assert "step=unit_timing tier=heavy" in err
+    assert "command: " in err
+    assert not (pack.receipts / "full.json").exists()
+
+
+def test_with_timing_forces_the_tier_without_a_trigger_match(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+    )
+    _ready_repo(pack, {"app/other.py": "y = 1\n"})
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--with-timing", "--receipt"]) == 0
+
+    captured = capsys.readouterr()
+    assert "step unit_timing" in captured.out
+    assert "timing=required (--with-timing)" in captured.err
+    payload = _receipt(pack, "full")
+    assert payload["timing_required"] is True
+    assert payload["timing_ran"] is True
+
+
+def test_a_matched_trigger_without_a_timing_gate_fails_before_running(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        _full_gates(tmp_path),
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 1
+
+    captured = capsys.readouterr()
+    err = captured.err
+    assert re.search(r"^ERROR \[gate=full\] exit=1 ", err, re.MULTILINE), err
+    causes = [line for line in err.splitlines() if line.startswith("CAUSE: ")]
+    nexts = [line for line in err.splitlines() if line.startswith("NEXT: ")]
+    assert len(causes) == 1
+    assert "timing_trigger_paths matched app/main.py" in causes[0]
+    assert len(nexts) == 1 and "unit_timing" in nexts[0]
+    assert "step=" not in err, "nothing may run before the timing refusal"
+    assert captured.out == ""
+    assert not (pack.receipts / "full.json").exists()
+    assert not (pack.receipts / "lint.json").exists()
+
+
+def test_with_timing_without_a_timing_gate_fails_before_running(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(tmp_path, _full_gates(tmp_path))
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--with-timing", "--receipt"]) == 1
+
+    captured = capsys.readouterr()
+    assert re.search(r"^ERROR \[gate=full\] exit=1 ", captured.err, re.MULTILINE)
+    assert "`--with-timing` was requested" in captured.err
+    assert captured.out == ""
+    assert not (pack.receipts / "full.json").exists()
+
+
+def test_with_timing_is_rejected_outside_the_full_gate(tmp_path, capsys):
+    pack = Pack(tmp_path, {"unit": _echo("unit")})
+    module = _gate_module()
+
+    assert pack.run(module, ["unit", "--with-timing"]) == 1
+
+    assert "--with-timing only applies to the 'full'" in capsys.readouterr().err
+
+
+def test_a_marker_filtered_unit_gate_still_narrows_to_the_changed_package(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {
+            "lint": _echo("lint"),
+            "format_check": _echo("format_check"),
+            "unit": _fake_pytest_with_marker(
+                tmp_path, "unit", "not real_timer and not soak"
+            ),
+            "crap": _echo("crap"),
+            "dry": _echo("dry"),
+        },
+    )
+    _ready_repo(
+        pack,
+        {
+            "app/mqtt/client.py": "x = 1\n",
+            "tests/unit/mqtt/test_client.py": "def test_ok():\n    assert True\n",
+            "tests/unit/audio/test_output.py": "def test_ok():\n    assert True\n",
+        },
+    )
+    (pack.project / "app" / "mqtt" / "client.py").write_text(
+        "x = 2\n", encoding="utf-8"
+    )
+    module = _gate_module()
+
+    assert pack.run(module, ["fast", "--receipt"]) == 0
+
+    capsys.readouterr()
+    unit = _receipt(pack, "unit")
+    command = unit["command"]
+    assert unit["narrowed"] is True
+    assert command[-1] == "tests/unit/mqtt"
+    marker_at = command.index("-m")
+    assert command[marker_at + 1] == "not real_timer and not soak"
+    assert marker_at < command.index("tests/unit/mqtt")
+
+
+def test_a_marker_filtered_coverage_still_earns_the_unit_alias(gate, tmp_path):
+    pack = Pack(
+        tmp_path,
+        {
+            "lint": _echo("lint"),
+            "format_check": _echo("format_check"),
+            "coverage": [
+                sys.executable,
+                "-m",
+                "coverage",
+                "run",
+                "--branch",
+                "--source=app",
+                "--data-file",
+                "<ARTIFACTS>/.coverage",
+                "-m",
+                "pytest",
+                "-q",
+                "-m",
+                "not real_timer and not soak",
+                "tests/unit",
+            ],
+            "lcov": _echo("lcov"),
+            "crap": _echo("crap"),
+            "dry": _echo("dry"),
+            "acceptance": _echo("acceptance"),
+            # The unit gate must carry the same filter for the alias to be
+            # sound: a filtered coverage pass cannot certify some other run.
+            "unit": [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-m",
+                "not real_timer and not soak",
+                "tests/unit",
+            ],
+        },
+    )
+
+    ctx = pack.context(gate, gates=pack.gates())
+    steps = gate.plan_gate(ctx, "full")
+    coverage = next(step for step in steps if step.gate == "coverage")
+
+    assert coverage.command[-1] == "tests/unit"
+    pytest_at = coverage.command.index("pytest")
+    marker_at = coverage.command.index("-m", pytest_at)
+    assert coverage.command[marker_at + 1] == "not real_timer and not soak"
+    assert coverage.receipt_names == (("coverage", ""), ("unit", "coverage"))
+
+
+def test_the_schema_accepts_the_timing_trigger_paths_field():
+    sys.path.insert(0, str(PACK / "tools" / "shared"))
+    import packschema
+
+    schema = packschema.load(PACK)
+    config = {
+        "default_project": "demo",
+        "projects": {
+            "demo": {
+                "project_root": "../proj",
+                "source_roots": ["app"],
+                "timing_trigger_paths": [
+                    "app/main.py",
+                    "app/pipeline/audio/playback",
+                ],
+            }
+        },
+    }
+
+    errors, warnings = packschema.validate(config, schema)
+    assert errors == []
+    assert warnings == []
+
+    config["projects"]["demo"]["timing_trigger_paths"] = "app/main.py"
+    errors, _ = packschema.validate(config, schema)
+    assert any("timing_trigger_paths" in problem for problem in errors), errors
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["full", "timing"],
+        ["timing", "full"],
+        ["full", "timing", "--with-timing"],
+    ],
+)
+def test_full_and_timing_together_run_the_tier_once(
+    argv, tmp_path, monkeypatch, capsys
+):
+    """`full timing` must schedule the wall-clock tier once, not twice."""
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, [*argv, "--receipt"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.count("step unit_timing") == 1
+    assert "timing=deferred" in captured.err
+    full = _receipt(pack, "full")
+    assert "unit_timing" not in [step["gate"] for step in full["steps"]]
+    assert full["timing_required"] is True
+    assert full["timing_ran"] is False
+    timing = _receipt(pack, "timing")
+    assert [step["gate"] for step in timing["steps"]] == ["unit_timing"]
+    assert timing["timing_ran"] is True
+    assert _receipt(pack, "unit_timing")["exit_code"] == 0
+
+
+@pytest.mark.parametrize("argv", [["full", "timing"], ["timing", "full"]])
+def test_full_and_timing_dry_run_lists_the_tier_once(argv, tmp_path, capsys):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, [*argv, "--dry-run"]) == 0
+
+    err = capsys.readouterr().err
+    assert err.count("step=unit_timing") == 1
+    assert "timing=deferred" in err
+    assert not (pack.receipts / "full.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# 5b. smart selection must never invent a target outside the unit root
+# ---------------------------------------------------------------------------
+
+
+DEEPSTREAM_UNIT_FILES = [
+    "deepstream/tests/unit/app/pipeline/integration/test_command_worker.py",
+    "deepstream/tests/unit/app/pipeline/integration/test_session_queue.py",
+    "deepstream/tests/unit/app/pipeline/audio/playback/test_playback_worker.py",
+    "deepstream/tests/unit/app/test_the_pipeline_runtime_retires_a_build.py",
+    "deepstream/tests/unit/tools/test_latency_dashboard.py",
+]
+
+
+def test_changed_acceptance_and_feature_paths_never_invent_a_unit_target(gate):
+    """`deepstream/tests` is a prefix of every unit entry; it is not a target."""
+    assert (
+        gate.select_unit_targets(
+            [
+                "deepstream/tests/acceptance/generator.py",
+                "deepstream/tests/features/app_integration.feature",
+            ],
+            unit_root="deepstream/tests/unit",
+            known_test_files=DEEPSTREAM_UNIT_FILES,
+        )
+        == []
+    )
+
+
+def test_a_chain_matches_only_the_part_of_an_entry_below_the_unit_root(gate):
+    assert gate.select_unit_targets(
+        ["deepstream/app/pipeline/integration/core/command_worker.py"],
+        unit_root="deepstream/tests/unit",
+        known_test_files=DEEPSTREAM_UNIT_FILES,
+    ) == ["deepstream/tests/unit/app/pipeline/integration"]
+
+
+def test_an_invented_target_is_dropped_instead_of_returned(gate):
+    """A chain that names no real subtree would collect nothing; drop it."""
+    assert (
+        gate.select_unit_targets(
+            ["lib/mqtt/client.py"],
+            unit_root="tests/unit",
+            known_test_files=["tests/unit/app/mqtt/test_client.py"],
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        ["app/mqtt/client.py"],
+        ["app/audio/output/speaker.py"],
+        ["app/helpers.py"],
+        ["lib/mqtt/client.py"],
+        ["tests/acceptance/generator.py"],
+        ["tests/features/app_integration.feature"],
+        ["docs/readme.md"],
+        ["tests/unit/mqtt/test_client.py"],
+        ["app/mqtt/client.py", "docs/readme.md", "tests/acceptance/generator.py"],
+    ],
+)
+def test_every_selected_target_exists_in_the_known_test_index(gate, changed):
+    targets = gate.select_unit_targets(
+        changed, unit_root="tests/unit", known_test_files=UNIT_FILES
+    )
+
+    for target in targets:
+        assert target in UNIT_FILES or any(
+            item.startswith(f"{target}/") for item in UNIT_FILES
+        ), f"{target} is neither a known test file nor a directory prefix of one"
+
+
+def test_fast_falls_back_to_the_full_unit_gate_when_only_outside_paths_changed(
+    tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {
+            "lint": _echo("lint"),
+            "format_check": _echo("format_check"),
+            "unit": _fake_pytest(tmp_path, "unit"),
+            "crap": _echo("crap"),
+            "dry": _echo("dry"),
+        },
+    )
+    _ready_repo(
+        pack,
+        {
+            "app/main.py": "x = 1\n",
+            "tests/unit/app/test_ok.py": "def test_ok():\n    assert True\n",
+            "tests/acceptance/generator.py": "def generate():\n    return 1\n",
+            "tests/features/app_integration.feature": "Feature: x\n",
+        },
+    )
+    (pack.project / "tests" / "acceptance" / "generator.py").write_text(
+        "def generate():\n    return 2\n", encoding="utf-8"
+    )
+    (pack.project / "tests" / "features" / "app_integration.feature").write_text(
+        "Feature: y\n", encoding="utf-8"
+    )
+    module = _gate_module()
+
+    assert pack.run(module, ["fast", "--receipt"]) == 0
+
+    capsys.readouterr()
+    unit = _receipt(pack, "unit")
+    assert unit["narrowed"] is False
+    assert unit["command"][-1] == "tests/unit"
+
+
+# ---------------------------------------------------------------------------
+# 10b. timing trigger base: project-root-relative, gates_cwd aware
+# ---------------------------------------------------------------------------
+
+
+def test_project_relative_changed_paths_adds_the_gates_cwd_offset(gate, tmp_path):
+    repo = _init_repo(tmp_path / "repo")
+    (repo / "svc" / "app").mkdir(parents=True)
+    (repo / "svc" / "app" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    _commit_all(repo)
+    (repo / "svc" / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+
+    assert gate.project_relative_changed_paths(repo / "svc", repo / "svc") == [
+        "app/main.py"
+    ]
+    assert gate.project_relative_changed_paths(repo, repo / "svc") == [
+        "svc/app/main.py"
+    ]
+    assert gate.project_relative_changed_paths(repo, repo) == ["svc/app/main.py"]
+
+
+def test_a_project_relative_trigger_matches_in_a_gates_cwd_project(
+    gate, tmp_path, monkeypatch, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        gates_cwd="svc",
+        timing_trigger_paths=["svc/app/main.py"],
+    )
+    _ready_repo(pack, {"svc/app/main.py": "x = 1\n", "svc/app/other.py": "y = 1\n"})
+    (pack.project / "svc" / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+
+    assert ctx.workdir == (pack.project / "svc").resolve()
+    assert ctx.timing_matches == ["svc/app/main.py"]
+    assert gate.plan_gate(ctx, "full")[-1].gate == "unit_timing"
+
+    module = _gate_module()
+    assert pack.run(module, ["full", "--receipt"]) == 0
+    capsys.readouterr()
+    full = _receipt(pack, "full")
+    assert full["timing_required"] is True
+    assert full["timing_ran"] is True
+    assert _receipt(pack, "unit_timing")["exit_code"] == 0
+
+
+def test_a_trigger_without_the_gates_cwd_prefix_does_not_match(
+    gate, tmp_path, monkeypatch, capsys
+):
+    """The workdir spelling of a project-root trigger is only an ordinary name."""
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        gates_cwd="svc",
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"svc/app/main.py": "x = 1\n"})
+    (pack.project / "svc" / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+
+    assert ctx.timing_matches == []
+    assert ctx.timing_required is False
+    assert "unit_timing" not in [step.gate for step in gate.plan_gate(ctx, "full")]
+
+    module = _gate_module()
+    assert pack.run(module, ["full", "--receipt"]) == 0
+    capsys.readouterr()
+    full = _receipt(pack, "full")
+    assert full["timing_required"] is False
+    assert full["timing_ran"] is False
+    assert not (pack.receipts / "unit_timing.json").exists()
+
+
+def test_without_gates_cwd_the_trigger_base_stays_project_relative(
+    gate, tmp_path, monkeypatch
+):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "unit_timing": _echo("unit_timing")},
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+
+    assert ctx.workdir == pack.project.resolve()
+    assert ctx.timing_matches == ["app/main.py"]
+    assert gate.plan_gate(ctx, "full")[-1].gate == "unit_timing"
+
+
+# ---------------------------------------------------------------------------
+# 10c. capability-disabled timing leaves are not runnable proof
+# ---------------------------------------------------------------------------
+
+
+def test_a_timing_leaf_disabled_by_capability_is_not_runnable(tmp_path, capsys):
+    pack = Pack(
+        tmp_path,
+        {"acceptance_timing": _echo("acceptance_timing")},
+        capabilities={"gherkin": False},
+    )
+    module = _gate_module()
+
+    assert pack.run(module, ["timing"]) == 1
+
+    err = capsys.readouterr().err
+    assert re.search(r"^ERROR \[gate=timing\] exit=1 ", err, re.MULTILINE), err
+    causes = [line for line in err.splitlines() if line.startswith("CAUSE: ")]
+    nexts = [line for line in err.splitlines() if line.startswith("NEXT: ")]
+    assert len(causes) == 1
+    assert "no runnable leaf" in causes[0]
+    assert "'acceptance_timing'" in causes[0]
+    assert "'gherkin'" in causes[0]
+    assert len(nexts) == 1 and "enable the disabled capability" in nexts[0]
+
+
+def test_full_fails_when_every_timing_leaf_is_capability_disabled(tmp_path, capsys):
+    pack = Pack(
+        tmp_path,
+        {**_full_gates(tmp_path), "acceptance_timing": _echo("acceptance_timing")},
+        timing_trigger_paths=["app/main.py"],
+        capabilities={"gherkin": False},
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 1
+
+    captured = capsys.readouterr()
+    assert re.search(r"^ERROR \[gate=full\] exit=1 ", captured.err, re.MULTILINE)
+    assert "no configured timing leaf is runnable" in captured.err
+    assert "'acceptance_timing'" in captured.err
+    assert captured.out == ""
+    assert not (pack.receipts / "full.json").exists()
+
+
+def test_full_runs_the_runnable_timing_leaf_and_skips_the_disabled_one(
+    tmp_path, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {
+            **_full_gates(tmp_path),
+            "unit_timing": _echo("unit_timing"),
+            "acceptance_timing": _echo("acceptance_timing"),
+        },
+        timing_trigger_paths=["app/main.py"],
+        capabilities={"gherkin": False},
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 0
+
+    captured = capsys.readouterr()
+    assert "skipping 'acceptance_timing'" in captured.err
+    assert "step unit_timing" in captured.out
+    full = _receipt(pack, "full")
+    assert full["timing_required"] is True
+    assert full["timing_ran"] is True
+    assert "acceptance_timing" not in [step["gate"] for step in full["steps"]]
+    assert _receipt(pack, "unit_timing")["exit_code"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 10d. verifier-requested receipt shapes
+# ---------------------------------------------------------------------------
+
+
+def test_timing_composite_runs_an_acceptance_timing_leaf_only(
+    gate, tmp_path, monkeypatch, capsys
+):
+    pack = Pack(tmp_path, {"acceptance_timing": _echo("acceptance_timing")})
+    monkeypatch.setenv("PACK_PROJECT", "demo")
+
+    ctx = pack.context(gate, gates=pack.gates())
+    assert [step.gate for step in gate.plan_gate(ctx, "timing")] == [
+        "acceptance_timing"
+    ]
+
+    module = _gate_module()
+    assert pack.run(module, ["timing", "--receipt"]) == 0
+
+    out = capsys.readouterr().out
+    assert "step acceptance_timing" in out
+    payload = _receipt(pack, "timing")
+    assert [step["gate"] for step in payload["steps"]] == ["acceptance_timing"]
+    assert payload["timing_ran"] is True
+    assert _receipt(pack, "acceptance_timing")["exit_code"] == 0
+
+
+def test_full_receipt_says_required_but_not_ran_when_an_earlier_step_fails(
+    tmp_path, capsys
+):
+    pack = Pack(
+        tmp_path,
+        {
+            **_full_gates(tmp_path),
+            "unit_timing": _echo("unit_timing"),
+            "lint": [
+                sys.executable,
+                "-c",
+                "import sys; print('ruff: boom', file=sys.stderr); sys.exit(9)",
+            ],
+        },
+        timing_trigger_paths=["app/main.py"],
+    )
+    _ready_repo(pack, {"app/main.py": "x = 1\n"})
+    (pack.project / "app" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    module = _gate_module()
+
+    assert pack.run(module, ["full", "--receipt"]) == 9
+
+    captured = capsys.readouterr()
+    assert re.search(r"^ERROR \[gate=full\] exit=9 ", captured.err, re.MULTILINE)
+    full = _receipt(pack, "full")
+    assert full["timing_required"] is True
+    assert full["timing_ran"] is False
+    assert [step["gate"] for step in full["steps"]] == ["lint"]
+    assert not (pack.receipts / "unit_timing.json").exists()

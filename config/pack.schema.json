@@ -170,6 +170,13 @@
               "type": "string"
             }
           },
+          "timing_trigger_paths": {
+            "description": "Project-root-relative paths (the unit_paths/source_roots base). A changed path that equals a trigger, or sits beneath a directory trigger, makes `full` append the configured timing tier. Changes are read from uncommitted `git status` in the gate working tree; in a gates_cwd project the working directory offset is added before matching.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "unit_paths": {
             "type": "string"
           },

@@ -148,21 +148,45 @@ python3 $PACK/tools/sf.py gate unit -- -k test_example
 python3 $PACK/tools/sf.py gate --list
 ```
 
-Two composite gates exist so no agent has to guess the order:
+Three composite gates exist so no agent has to guess the order:
 
 - **`fast`** — lint → format check → smart-selected unit → `crap --changed` →
   `dry --changed`, under three seconds. The unit step maps git-changed paths to
   the tests that plausibly cover them and falls back to the full unit gate when
-  nothing matches.
+  nothing matches. A project that marker-filters its unit command
+  (`-m "not real_timer and not soak"`) keeps those slow tests out of this loop;
+  the marker flag sits before the trailing test path, so smart narrowing still
+  works.
 - **`full`** — lint → format check → coverage (one test run) → LCOV →
   `crap --strict-changed` → `dry` → acceptance (→ `property` when configured).
-  When the coverage run is not narrowed it also writes the `unit` receipt, so a
-  downstream reviewer sees `unit` satisfied from that same single pass.
+  When the coverage run is not narrowed — and its marker filter matches the
+  unit gate's, or it has none — it also writes the `unit` receipt, so a
+  downstream reviewer sees `unit` satisfied from that same single pass. A
+  narrower coverage filter never certifies a broader unit run. The
+  release gate also appends the configured timing tier when a git-changed path
+  matches one of the project's `timing_trigger_paths` (exact file or directory
+  prefix), or when `--with-timing` is passed.
+- **`timing`** — `unit_timing` → `acceptance_timing`, the wall-clock tier.
+  Only the leaves a project defines *and still enables* run; with no runnable
+  leaf (unconfigured, or disabled by a project capability) the gate exits `1`
+  with the failure header instead of running nothing. A trigger match with no
+  runnable timing leaf makes `full` fail before any step starts. Triggers are
+  written **relative to the project root** — the same base as `unit_paths` and
+  `source_roots`, so a `gates_cwd` project writes the working-directory prefix
+  too — and are matched against the **uncommitted** changes `git status`
+  reports in the gate working tree. When `timing` is requested in the same
+  invocation, `full` leaves the tier to that explicit gate so it runs once;
+  `--dry-run` prints the appended (or deferred) steps; the `full` receipt
+  records `timing_required` and `timing_ran`, and a standalone run writes
+  `timing.json` whose `timing_ran` is true.
 
 Gate contracts:
 
 - `lint` / `format_check`: configured project linter and formatter checks.
 - `unit` / `acceptance`: project unit and generated acceptance runners.
+- `unit_timing` / `acceptance_timing`: the wall-clock subset (`real_timer` /
+  `soak` markers, slow acceptance seams) — optional leaves of the `timing`
+  composite, never part of the in-loop `fast` gate.
 - `coverage` + `lcov`: coverage with `--branch`, exported as LCOV (`DA` +
   `BRDA`) into the active artifacts directory.
 - `crap`: pure-Python AST analyzer (`tools/metrics/crap.py`) scoring **function
@@ -185,17 +209,44 @@ Safety rails on every gate:
   never in the main checkout.
 - **Admission.** Every subprocess takes a pool slot; `--dry-run` prints the plan
   and acquires nothing.
-- **Parallel safety.** A parallel-worker flag is injected only when the project
-  asks for workers *and* the parallel plugin is importable; a parallel run under
-  coverage adds `--parallel-mode` and an automatic merge step before LCOV, so a
-  large suite never corrupts the data file.
+- **Parallel safety.** A worker-count flag (`-n <budget>`) is injected only
+  when the project asks for workers *and* the gate command itself names the
+  interpreter that will run the suite, and that interpreter can import the
+  `xdist` plugin. The probe is a subprocess (never this module's own
+  `sys.path`), cached per interpreter path; a missing interpreter or one
+  without the plugin degrades to serial instead of failing the gate, and a
+  user-supplied `-n` (or `--numprocesses`) is never duplicated. **A wrapper
+  command stays serial**: `uv run`, `poetry run`, or a virtualenv entry point
+  names no interpreter, so probing the project toolchain would answer for an
+  environment the suite never runs in — a plugin-less wrapper then dies on
+  `unrecognized arguments` instead of degrading. A project that wants workers
+  through a wrapper must name the interpreter in the gate command or add the
+  plugin to the wrapper's environment. `SWARM_WORKERS=0` is an explicit serial
+  request. The resolved budget is exported to every gate subprocess as
+  `SWARM_WORKERS` — never silently replacing one a workbench already set — so a
+  runner that starts its own test process (acceptance) forwards `-n` from the
+  same number. A parallel native `coverage run` adds `--parallel-mode` and an
+  automatic `coverage combine` before LCOV, so a large suite never corrupts the
+  data file.
+- **Coverage under workers.** A bare `coverage run … -n N` measures only the
+  controller process: the workers are separate interpreters that never start
+  coverage, so the suite can pass while the combined data reports 0% and the
+  LCOV gate sees nothing but zero-hit lines. The route that works is the test
+  runner's own `--cov` plugin: every worker starts coverage, the plugin writes
+  the one data file itself, and the gate adds neither `--parallel-mode` nor a
+  combine step for such a command. The gate pins the data file to
+  `<ARTIFACTS>/.coverage` (unless the project sets `gate_env.COVERAGE_FILE`
+  itself) so the LCOV gate cannot silently read a stale file from the working
+  directory. The native parallel route stays supported for projects whose
+  coverage tooling really does measure subprocesses.
 - **Timeouts.** `gate_timeouts.fast` / `gate_timeouts.heavy` bound every
   subprocess.
 - **Content-addressed receipts.** Each receipt records `tree_hash`, `narrowed`,
   `timed_out`, and `workdir` next to the exit code and timestamps, so a receipt
   from before a later edit is detectable and a narrowed run cannot pretend to
-  certify the full suite. The verifier and the operator are the ones who check
-  them.
+  certify the full suite. A `full` receipt also records `timing_required` and
+  `timing_ran`; a standalone `timing` run writes `timing.json`. The verifier and
+  the operator are the ones who check them.
 - **Three exit codes are the runner's own:** `124` subprocess timeout (receipt
   carries `timed_out: true`), `75` admission-slot timeout (no receipt, nothing
   ran), `1` usage/config error.
