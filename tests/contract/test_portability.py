@@ -23,6 +23,7 @@ TOOLS = sorted(
         *(PACK / "tools" / "native").glob("*.py"),
         PACK / "tools" / "shared" / "packconfig.py",
         PACK / "tools" / "shared" / "packschema.py",
+        PACK / "tools" / "shared" / "runtimeenv.py",
     ]
 )
 LOCAL = (

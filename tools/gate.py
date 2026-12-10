@@ -54,9 +54,10 @@ The gate's exit code is returned unchanged, so a caller can trust it exactly as
 it would trust the underlying tool.  Only codes the runner raises on its own are
 its own: ``124`` (subprocess timeout, receipt carries ``timed_out: true``),
 ``75`` (admission-slot timeout — no receipt is written, nothing ran), ``1``
-(usage/config error) and ``126``/``127`` (the command could not be executed: not
-executable / not found).  A composite gate stops at the first failing step and
-returns that step's exit code.
+(usage/config error), ``126``/``127`` (the command could not be executed: not
+executable / not found) and ``2`` (a coverage step exited 0 but recorded no
+executed line — see the coverage integrity guard below).  A composite gate
+stops at the first failing step and returns that step's exit code.
 
 Safety rails, all additive:
 
@@ -111,6 +112,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -125,6 +127,7 @@ for _candidate in (_TOOLS_DIR / "shared", _TOOLS_DIR):
         sys.path.insert(0, str(_candidate))
 
 import packconfig
+import runtimeenv
 import slots
 
 PACK_TOKEN = "<PACK>"
@@ -166,6 +169,10 @@ HEAVY_TIER_GATES = frozenset(
 DEFAULT_GATE_TIMEOUTS = {"fast": 120, "heavy": 600}
 
 EXIT_USAGE = 1
+# A coverage run that recorded nothing belongs to the same "the artefact is not
+# trustworthy" family as a `dry`/`crap` threshold breach, which both exit 2;
+# reusing the code keeps the family readable and leaves 1 to usage errors.
+EXIT_COVERAGE_EMPTY = 2
 EXIT_ADMISSION_TIMEOUT = 75
 EXIT_TIMEOUT = 124
 EXIT_NOT_FOUND = 127
@@ -824,6 +831,187 @@ def coverage_combine_command(command: Sequence[str], data_file: Path) -> list[st
     return [*prefix, "combine", "--data-file", str(data_file)]
 
 
+# ---------------------------------------------------------------------------
+# coverage integrity guard
+# ---------------------------------------------------------------------------
+#
+# A coverage run that collects nothing still exits 0, and the CRAP metric then
+# scores every source line as untested *and* maximally complex — hundreds of
+# points of failure instead of one honest error.  A successful coverage step is
+# therefore checked by two independent signals, and either one fails the gate:
+# the tool says so out loud, or the data file it wrote holds no executed line.
+#
+# The report is checked where it is written instead: the ``lcov`` step fails
+# closed when the ``lcov.info`` it has just produced records zero hits, which is
+# the same lie in the artefact CRAP actually scores.  Reading the report at the
+# coverage step would instead judge the current run by whatever an earlier one
+# left behind — a stale all-zero report would fail a perfectly healthy run.
+
+#: The literal coverage prints (stderr) when it collected no data at all.
+COVERAGE_EMPTY_MARKER = "No data was collected"
+#: Prefix of every cause this guard reports, so :func:`next_action` can
+#: recognise its own advice instead of guessing from the shared exit code 2.
+COVERAGE_EMPTY_CAUSE = "coverage recorded no executed lines"
+#: The same failure, seen in the report the ``lcov`` step exports.
+LCOV_EMPTY_CAUSE = "lcov report recorded no executed lines"
+#: The steps whose successful exit is checked for a silent empty measurement.
+INTEGRITY_GUARDED_STEPS = ("coverage", "lcov")
+
+
+def _coverage_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of *table*, or an empty set when it does not exist."""
+    try:
+        rows = connection.execute(f"pragma table_info({table})").fetchall()
+    except sqlite3.DatabaseError:
+        return set()
+    return {str(row[1]) for row in rows}
+
+
+def coverage_executed_lines(data_file: Path) -> int | None:
+    """Executed lines recorded in a coverage SQLite data file, or ``None``.
+
+    Coverage writes one byte per measured line into ``line_bits`` (a non-zero
+    byte means "executed"), so counting non-zero bytes counts executed lines.
+    A branch-coverage run keeps **no** ``line_bits`` rows at all: its executed
+    lines live in ``arc`` as positive ``fromno`` values, which mean exactly the
+    same thing and are counted the same way.  Anything this reader does not
+    recognise — a future schema, a file that is not SQLite, a vanished artefact
+    — returns ``None``: "signal unavailable" is honest, while a guessed zero
+    would fail a gate that may be perfectly healthy.
+    """
+    path = Path(data_file).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except (OSError, sqlite3.Error):
+        return None
+    try:
+        bit_columns = _coverage_columns(connection, "line_bits")
+        executed = 0
+        if "numbits" in bit_columns:
+            for (blob,) in connection.execute("select numbits from line_bits"):
+                if isinstance(blob, (bytes, bytearray)):
+                    executed += sum(1 for byte in blob if byte)
+        arc_columns = _coverage_columns(connection, "arc")
+        if executed == 0 and "fromno" in arc_columns:
+            for (fromno,) in connection.execute("select fromno from arc"):
+                if isinstance(fromno, int) and fromno > 0:
+                    executed += 1
+        if executed == 0 and not bit_columns and not arc_columns:
+            return None
+        return executed
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        connection.close()
+
+
+def lcov_hit_lines(lcov_file: Path) -> int | None:
+    """``DA`` records with a non-zero hit count in an LCOV report, or ``None``.
+
+    ``None`` when the file is absent or carries no ``DA`` record at all — a
+    report that proves nothing must not be read as "zero executed lines".
+    A populated report returns a positive number; an all-zero one returns 0.
+    """
+    path = Path(lcov_file).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    records = 0
+    hit_lines = 0
+    for line in text.splitlines():
+        if not line.startswith("DA:"):
+            continue
+        _lineno, _comma, raw_hits = line[3:].partition(",")
+        try:
+            hits = int(raw_hits.strip())
+        except ValueError:
+            continue
+        records += 1
+        if hits > 0:
+            hit_lines += 1
+    return hit_lines if records else None
+
+
+def coverage_lcov_file(ctx: GateContext) -> Path | None:
+    """The ``lcov.info`` this project's ``lcov`` gate writes, if it has one.
+
+    ``None`` when the project configures no ``lcov`` gate: then no report is
+    part of the contract and an old file on disk is not evidence either way.
+    The path honours the gate's own ``-o`` argument (tokens expanded, since
+    ``ctx.gates`` holds the command as configured) and falls back to the
+    default layout every generated ``lcov`` gate uses.
+    """
+    configured = ctx.gates.get("lcov")
+    if not configured:
+        return None
+    command, _origin = configured
+    expanded = _expand(
+        list(command), ctx.project, artifacts=ctx.artifacts, pack=ctx.pack
+    )
+    for index, part in enumerate(expanded):
+        if part == "-o" and index + 1 < len(expanded):
+            return Path(expanded[index + 1])
+    return Path(ctx.artifacts) / "target" / "coverage" / "python" / "lcov.info"
+
+
+def coverage_integrity_cause(
+    ctx: GateContext,
+    step: PlannedStep,
+    stdout_text: str,
+    stderr_text: str,
+) -> str:
+    """Why a coverage step that exited 0 cannot be trusted, or ``''``.
+
+    Two signals, either one fatal: coverage itself announced that it collected
+    nothing, or the data file it wrote records no executed line.  Only the data
+    file is read here — it belongs to *this* run.  The ``lcov`` report is judged
+    by :func:`lcov_integrity_cause` at the step that produces it, so a report
+    left over from an earlier run can never fail a healthy coverage step.  A
+    missing or unreadable artefact is "signal unavailable", never a failure on
+    its own: a parallel run writes shards and combines them in a later step,
+    which this guard then checks.
+    """
+    if COVERAGE_EMPTY_MARKER in stdout_text or COVERAGE_EMPTY_MARKER in stderr_text:
+        return (
+            f"{COVERAGE_EMPTY_CAUSE}: the step printed "
+            f"{COVERAGE_EMPTY_MARKER!r} (nothing was collected)"
+        )
+    override = str(ctx.env.get("COVERAGE_FILE") or "").strip()
+    data_file = (
+        Path(override).expanduser()
+        if override
+        else coverage_data_file(step.command, ctx.artifacts)
+    )
+    executed = coverage_executed_lines(data_file)
+    if executed == 0:
+        return f"{COVERAGE_EMPTY_CAUSE}: {data_file} records no executed line"
+    return ""
+
+
+def lcov_integrity_cause(ctx: GateContext) -> str:
+    """Why a successful ``lcov`` step still proves nothing, or ``''``.
+
+    The report is read immediately after the step that writes it, so it is this
+    run's own output — which is exactly the guarantee the coverage-step version
+    could not make, because ``lcov`` runs after ``coverage`` and a stale report
+    sat there in the meantime.  Zero hits for every ``DA`` record means the
+    export recorded no executed line and ``crap`` would score the whole tree as
+    untested.  A report carrying no ``DA`` record at all proves nothing, and is
+    not evidence either way.
+    """
+    lcov_file = coverage_lcov_file(ctx)
+    if lcov_file is None:
+        return ""
+    if lcov_hit_lines(lcov_file) != 0:
+        return ""
+    return f"{LCOV_EMPTY_CAUSE}: every DA record in {lcov_file} reports 0 hits"
+
+
 def _inject_pack_pytest_cache(
     command: list[str], cache_dir: Path | None = None
 ) -> list[str]:
@@ -1424,6 +1612,22 @@ def next_action(
             "install the missing executable or fix the project toolchain config; "
             "`python3 tools/doctor.py` lists what is unavailable"
         )
+    if cause.startswith(COVERAGE_EMPTY_CAUSE):
+        # Not the generic coverage hint: nothing failed under coverage, it
+        # simply never ran the suite, and CRAP would score the silence.
+        return (
+            "make the coverage invocation collect tests: the test path, the "
+            "`-m` filter and `--cov`/`--source` must all name real code; then "
+            "re-run: python3 tools/gate.py coverage"
+        )
+    if cause.startswith(LCOV_EMPTY_CAUSE):
+        # The run happened; the export it left behind records no hit, so the
+        # metrics would score the whole tree as untested.
+        return (
+            "make the coverage run produce hits before exporting LCOV: check "
+            "the `-m` filter and the `--cov`/`--source` target, then re-run: "
+            "python3 tools/gate.py coverage lcov"
+        )
     lowered = cause.lower()
     if "coverage" in lowered and "missing" in lowered:
         return (
@@ -1649,13 +1853,30 @@ def _environment(
     artifacts: Path | None = None,
     pack: Path | None = None,
 ) -> dict[str, str]:
+    """The environment every gate subprocess runs with.
+
+    ``project`` is the tree the gate will actually run in: ``make_context`` has
+    already applied the worktree rebase, so it is pinned as the entry's root in
+    the no-worktree case instead of being re-derived (a second rebase would be
+    wrong for a path that is already worktree-anchored).  The tree-identity
+    variables come from :func:`runtimeenv.runtime_env`, the builder
+    ``workbench.py`` also calls, so a gate subprocess learns the same worktree
+    its workbench exports.  Everything else here is this runner's own extra:
+    artefacts, caches, toolchain and PYTHONPATH.
+    """
     base_pack = Path(pack) if pack is not None else PACK
     resolved_artifacts = artifacts or packconfig.artifacts_dir(
         base_pack, entry, project
     )
     cache_root = pack_cache_root(base_pack)
     environment = dict(os.environ)
-    environment["PACK_PROJECT"] = name
+    worktree = active_worktree(base_pack)
+    identity_entry = (
+        entry if worktree is not None else {**entry, "project_root": str(project)}
+    )
+    environment.update(
+        runtimeenv.runtime_env(base_pack, name, identity_entry, worktree=worktree)
+    )
     environment["SWARM_ARTIFACTS_DIR"] = str(resolved_artifacts)
     environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     # Every fallback cache lives in the pack, so a tool run from the workspace
@@ -2408,6 +2629,18 @@ def run_gate(ctx: GateContext, gate_name: str) -> int:
             print(f"gate: admission control failed: {error}", file=sys.stderr)
             return EXIT_ADMISSION_TIMEOUT
         _replay(out, err)
+        integrity_cause = ""
+        if code == 0 and step.gate in INTEGRITY_GUARDED_STEPS:
+            # Fail closed here, before the receipt is written: a green receipt
+            # for a run that executed nothing is exactly the lie that surfaces
+            # later as hundreds of phantom CRAP points.
+            integrity_cause = (
+                coverage_integrity_cause(ctx, step, out, err)
+                if step.gate == "coverage"
+                else lcov_integrity_cause(ctx)
+            )
+            if integrity_cause:
+                code = EXIT_COVERAGE_EMPTY
         records.append(
             {
                 "gate": step.gate,
@@ -2444,7 +2677,7 @@ def run_gate(ctx: GateContext, gate_name: str) -> int:
             )
         if code != 0:
             exit_code, timed_out, failing_step = code, step_timed_out, step
-            failing_cause = summarize_cause(
+            failing_cause = integrity_cause or summarize_cause(
                 timed_out=step_timed_out,
                 timeout_seconds=ctx.timeouts.get(step.tier),
                 exit_code=code,

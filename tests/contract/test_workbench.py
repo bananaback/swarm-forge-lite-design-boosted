@@ -43,6 +43,7 @@ def _make_pack(
     concurrency: dict | None = None,
     toolchains: dict | None = None,
     project_toolchain: str = "default",
+    gates: dict | None = None,
 ) -> tuple[Path, Path]:
     pack = tmp_path / "pack"
     proj = tmp_path / "proj"
@@ -71,6 +72,7 @@ def _make_pack(
                 "lint_paths": ".",
                 "artifacts_root": "<PACK>/tmp/demo",
                 "toolchain": project_toolchain,
+                "gates": gates or {},
             }
         },
     }
@@ -236,6 +238,25 @@ def test_concurrency_cap_enforced_and_clean_all_removes_every_workbench(
     assert wb.main(["create", "wb-3"]) == 0
 
 
+def _pytest_cov_available() -> bool:
+    """Can the gate's interpreter start coverage inside every xdist worker?
+
+    A bare ``coverage run --parallel-mode -m pytest -n N`` instruments only the
+    controller process: the workers are separate interpreters that never start
+    coverage, so ``coverage combine`` leaves a data file with zero executed
+    lines and CRAP then scores the whole app as untested.  The runner's own
+    ``--cov`` plugin is the documented working route for ``-n`` runs, but it is
+    an optional project dependency, so the fixture below falls back to a
+    genuinely serial ``coverage run`` (one worker, controller traces the tests).
+    """
+    completed = subprocess.run(
+        [sys.executable, "-c", "import pytest_cov"],
+        capture_output=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
 def test_parallel_three_workbenches_zero_collisions(tmp_path, monkeypatch):
     ruff_bin = _find_ruff()
     tc: dict[str, object] = {"python": sys.executable}
@@ -243,11 +264,47 @@ def test_parallel_three_workbenches_zero_collisions(tmp_path, monkeypatch):
         tc["ruff"] = ruff_bin
         tc["extra_path"] = [str(Path(ruff_bin).parent)]
 
+    # Coverage must really collect: the fixture used to inherit the generated
+    # parallel-coverage gate, which records nothing under xdist and asserted a
+    # green gate over a 0%-coverage run.  Pick the route the plugin supports,
+    # and the worker count that goes with it.
+    plugin_route = _pytest_cov_available()
+    coverage_gate = (
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--cov=<PROJECT>/app",
+            "--cov-branch",
+            "--cov-report=",
+            "tests/unit",
+        ]
+        if plugin_route
+        else [
+            sys.executable,
+            "-m",
+            "coverage",
+            "run",
+            "--branch",
+            "--source=<PROJECT>/app",
+            "--data-file",
+            "<ARTIFACTS>/.coverage",
+            "-m",
+            "pytest",
+            "-q",
+            "tests/unit",
+        ]
+    )
     pack, proj = _make_pack(
         tmp_path,
-        concurrency={"max_agents": 3, "pytest_workers_per_agent": 2},
+        concurrency={
+            "max_agents": 3,
+            "pytest_workers_per_agent": 2 if plugin_route else 1,
+        },
         toolchains={"py": tc},
         project_toolchain="py",
+        gates={"coverage": coverage_gate},
     )
     wb = _workbench_module()
     monkeypatch.setattr(wb, "PACK", pack)

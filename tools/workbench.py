@@ -63,6 +63,7 @@ if str(PACK / "tools") not in sys.path:
     sys.path.insert(0, str(PACK / "tools"))
 
 import packconfig
+import runtimeenv
 import slots as slots_tool
 
 DEFAULT_MAX_AGENTS = 3
@@ -861,6 +862,10 @@ def resolve_env_map(
     The four buckets are exported as ``SWARM_GATES_DIR``, ``SWARM_REPORTS_DIR``,
     ``SWARM_LOGS_DIR``, and ``SWARM_SCRATCH_DIR``; ``SWARM_ARTIFACTS_DIR`` stays
     an alias for ``gates/`` so every existing gate keeps writing receipts there.
+    The tree identity (``PACK_PROJECT``, ``SWARM_WORKTREE``, ``SWARM_WORKDIR``)
+    comes from :func:`runtimeenv.runtime_env`, the same builder ``gate.py``
+    calls, so a subprocess cannot inherit a different idea of which tree it
+    runs in.
     Every cache points into ``<PACK>/tmp/.cache`` (pytest per workbench through
     ``PYTEST_ADDOPTS``, uv/ccache shared, ruff per workbench), so no gate ever
     leaves ``.pytest_cache``/``.ruff_cache``/``.coverage`` in a checkout.
@@ -881,8 +886,7 @@ def resolve_env_map(
             cfg = {}
     projects = cfg.get("projects") or {}
     entry = projects.get(project_name, {}) if project_name else {}
-    raw_root = entry.get("project_root")
-    project_root = (pack / str(raw_root)).resolve() if raw_root else pack.resolve()
+    project_root = runtimeenv.resolve_project_root(pack, entry)
     toolchains = cfg.get("toolchains") or {}
     tc = toolchains.get(tc_name)
     tc = dict(tc) if isinstance(tc, dict) else {}
@@ -895,16 +899,12 @@ def resolve_env_map(
         "SWARM_LOGS_DIR": str((wdir / LOGS).resolve()),
         "SWARM_SCRATCH_DIR": str(scratch),
     }
-    if project_name:
-        env["PACK_PROJECT"] = project_name
-
+    # One builder for the tree identity, shared with `gate.py`: a vanished
+    # worktree degrades to the checkout rather than exporting a dead path.
     worktree_path = _active_worktree_path(pack, meta)
-    if worktree_path is not None:
-        env["SWARM_WORKTREE"] = str(worktree_path)
-        # Gates and agents read SWARM_WORKDIR: the tree to edit and run in.
-        env["SWARM_WORKDIR"] = str(worktree_path)
-    else:
-        env["SWARM_WORKDIR"] = str(project_root)
+    env.update(
+        runtimeenv.runtime_env(pack, project_name, entry, worktree=worktree_path)
+    )
 
     shared_venv = _shared_venv(entry, pack, project_root, gates)
     if shared_venv is not None:
