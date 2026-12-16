@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Sequence
 
 LOCAL_NAME = "pack.local.json"
 LEGACY_NAME = "pack.json"
@@ -32,6 +33,16 @@ INSTALL_HINT = (
     "(or python3 tools/install.py / @INSTALL.md)"
 )
 _TOP_LAYER_KEYS = ("thresholds", "toolchains", "concurrency")
+DEFAULT_SIDECAR_FORBIDDEN_PATHS = (
+    "design/",
+    "docs/specs/",
+    "tests/features/",
+    "AGENTS.md",
+    "PROJECT.md",
+    ".swarmforge.json",
+    ".swarmforge/",
+)
+DEFAULT_SIDECAR_FORBIDDEN_SUFFIXES = (".feature",)
 
 
 class ConfigError(RuntimeError):
@@ -183,6 +194,87 @@ def _redirect_wb_artifacts(pack: Path, data: dict) -> dict:
     return data
 
 
+def is_sidecar(entry: dict) -> bool:
+    """True when the entry points at a sidecar vault through ``sidecar_root``."""
+    return bool(str(entry.get("sidecar_root") or "").strip())
+
+
+def sidecar_dir(pack: Path, entry: dict) -> Path | None:
+    """Resolve ``sidecar_root`` to an absolute path, or None when unset."""
+    raw = str(entry.get("sidecar_root") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    return (pack / path).resolve()
+
+
+def sidecar_forbidden_paths(entry: dict) -> list[str]:
+    """The entry's forbidden sidecar paths, falling back to the pack defaults."""
+    configured = entry.get("sidecar_forbidden_paths")
+    if isinstance(configured, list):
+        return [str(p) for p in configured if str(p).strip()]
+    return list(DEFAULT_SIDECAR_FORBIDDEN_PATHS)
+
+
+def _normalize_path(value: str) -> str:
+    normalized = value.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def find_sidecar_leaks(paths: Sequence[str], entry: dict) -> list[str]:
+    """Return sorted unique paths that leak into the sidecar's forbidden areas."""
+    forbidden = []
+    for raw in sidecar_forbidden_paths(entry):
+        rule = _normalize_path(raw).rstrip("/")
+        if rule:
+            forbidden.append(rule)
+    suffixes = tuple(s.lower() for s in DEFAULT_SIDECAR_FORBIDDEN_SUFFIXES)
+    leaks: set[str] = set()
+    for raw in paths:
+        normalized = _normalize_path(str(raw))
+        if not normalized:
+            continue
+        lower = normalized.lower()
+        if lower.endswith(suffixes) or any(
+            normalized == rule or normalized.startswith(rule + "/")
+            for rule in forbidden
+        ):
+            leaks.add(normalized)
+    return sorted(leaks)
+
+
+def _apply_sidecar_defaults(pack: Path, data: dict) -> dict:
+    """Point a sidecar's unset paths at its vault; leave other entries untouched."""
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        return data
+    for entry in projects.values():
+        if not isinstance(entry, dict) or not is_sidecar(entry):
+            continue
+        vault = sidecar_dir(pack, entry)
+        if vault is None:
+            continue
+        entry["sidecar_root"] = str(vault)
+        defaults = {
+            "docs_root": str(vault / "docs"),
+            "design_root": str(vault / "design"),
+            "policy_file": str(vault / "design" / "policy.json"),
+            "features": str(vault / "features"),
+            "baseline_file": str(vault / "baseline.json"),
+        }
+        for key, default in defaults.items():
+            current = entry.get(key)
+            if key not in entry or (
+                isinstance(current, str) and not current.strip()
+            ):
+                entry[key] = default
+    return data
+
+
 def load(pack: Path, override: str | None = None) -> dict:
     """Read, layer, validate the shape, and expand one config file."""
     path = config_path(pack, override)
@@ -190,6 +282,7 @@ def load(pack: Path, override: str | None = None) -> dict:
     data = expand(data, pack)
     data = _layer_configs(pack, data)
     data = expand(data, pack)
+    data = _apply_sidecar_defaults(pack, data)
     return _redirect_wb_artifacts(pack, data)
 
 
@@ -210,7 +303,7 @@ def _cwd_candidates(
         "features",
     ):
         value = entry.get(key)
-        if value and value != ".":
+        if value and value != "." and not Path(str(value)).is_absolute():
             candidates.append(((proj_root / str(value)).resolve(), 2))
     for key in ("source_roots", "test_paths"):
         for value in entry.get(key) or []:

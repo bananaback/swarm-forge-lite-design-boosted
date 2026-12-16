@@ -302,6 +302,15 @@
           "policy_file": {
             "type": "string"
           },
+          "sidecar_root": {
+            "type": "string"
+          },
+          "sidecar_forbidden_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "worktree_mode": {
             "type": "boolean"
           },
