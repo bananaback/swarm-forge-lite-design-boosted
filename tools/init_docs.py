@@ -58,7 +58,120 @@ if str(PACK / "tools" / "shared") not in sys.path:
 
 import packconfig
 
-TEMPLATES = PACK / "templates" / "project"
+_BUILTIN_PROJECT_TEMPLATE = """# {{PROJECT_NAME}} — Project Record
+
+> Tracked environment and architecture record for this repository.
+> Replace every `<placeholder>` with a verified fact. Delete sections that do not
+> apply rather than leaving them blank.
+
+## What This Is
+
+<One paragraph: what the system does, who operates it, what a correct run looks
+like. Name the runtime it deploys to.>
+
+## Layout
+
+| Area | Path | Notes |
+|---|---|---|
+| Source | `<source_roots>` | |
+| Unit / property tests | `<unit_paths>` | |
+| Behavioural specs | `<features>` | Gherkin `.feature` |
+| Structural specs | `<docs_root>/specs/` | `NN-*.md` |
+| Design data | `<design_root>/` | `policy.json`, `runtime.json`, overlays |
+| Scratch | pack `tmp/<project>/` | never committed |
+
+## Host and Toolchains
+
+- **Operating system / arch:** `<os-arch>`
+- **Python:** `<python-path>` (interpreter the gates use)
+- **Formatters and linters:** `<ruff config path, or "defaults">` — run plain
+  `ruff check` with no extra flags
+- **Native toolchain (if any):** `<compiler / cmake / CUDA / TensorRT versions>`
+- **GPU / edge target (if any):** `<device and constraints>`
+
+## Branches and Promotion
+
+Promotion is **fast-forward only**, in this order:
+
+```
+<working branch>  ->  <integration branch>  ->  <demo/live branch>
+```
+
+- Work happens on the working branch.
+- The demo branch moves only when the operator explicitly asks for a sync.
+- `pull.ff = only` and `merge.ff = only` are set, so a non-fast-forward
+  promotion fails loudly instead of creating a merge commit.
+
+## Remotes and Deployment
+
+| Target | Host | Path | Notes |
+|---|---|---|---|
+| `<>` | `<>` | `<>` | `<deployed by git pull on the device>` |
+
+- Deploy by pulling on the target, not by writing through a mount.
+- Large assets (weights, engines, recordings) are **not** in git. They live on
+  the device and are provisioned out of band.
+
+## Constraints and Invariants
+
+- `<lint/format rules, test commands, protected paths, out-of-scope trees>`
+- `<anything a new agent would otherwise learn by breaking>`
+
+## Known Debt
+
+- `<pre-existing failures or accepted gaps, each with the reason>`
+
+## History
+
+- `<dated decisions that changed how the repository works>`
+"""
+
+_BUILTIN_TEMPLATES = {"PROJECT.md": _BUILTIN_PROJECT_TEMPLATE}
+
+
+class _InlineTemplate:
+    """In-memory template used when an ignored template file is absent."""
+
+    def __init__(self, name: str, text: str):
+        self.name = name
+        self.text = text
+
+    def is_file(self) -> bool:
+        return True
+
+    def read_text(self, encoding: str = "utf-8") -> str:
+        return self.text
+
+    def __str__(self) -> str:
+        return f"<builtin:{self.name}>"
+
+    def __fspath__(self) -> str:
+        return str(self)
+
+
+class _TemplateRoot:
+    """Template directory that falls back to built-in text for ignored files."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def __truediv__(self, name: str):
+        candidate = self.root / name
+        if candidate.is_file():
+            return candidate
+        fallback = _BUILTIN_TEMPLATES.get(name)
+        if fallback is not None:
+            return _InlineTemplate(name, fallback)
+        return candidate
+
+    def __str__(self) -> str:
+        return str(self.root)
+
+    def __fspath__(self) -> str:
+        return str(self.root)
+
+
+TEMPLATES = _TemplateRoot(PACK / "templates" / "project")
 # The whole point: the standard two, nothing invented.
 DOCS = ("AGENTS.md", "PROJECT.md")
 
@@ -215,6 +328,24 @@ def main(argv: list[str] | None = None) -> int:
     except InitDocsError as error:
         print(f"init-docs: {error}", file=sys.stderr)
         return 1
+    entry = (config.get("projects") or {}).get(name)
+    if isinstance(entry, dict) and not args.force:
+        sidecar_root = str(entry.get("sidecar_root") or "").strip()
+        configured_root = entry.get("project_root")
+        if sidecar_root and configured_root:
+            repo_root = (PACK / str(configured_root)).resolve()
+            resolved_target = project_root.resolve()
+            inside_repo = (
+                resolved_target == repo_root or repo_root in resolved_target.parents
+            )
+            if inside_repo:
+                print(
+                    f"init-docs: refused — project '{name}' is in sidecar mode "
+                    f"(sidecar_root={sidecar_root}); do not leak AGENTS.md/PROJECT.md "
+                    "into the target repo (pass --force to override)",
+                    file=sys.stderr,
+                )
+                return 1
     if not project_root.is_dir():
         print(f"init-docs: project root not found: {project_root}", file=sys.stderr)
         return 1

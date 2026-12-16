@@ -2091,6 +2091,11 @@ def main(argv: list[str] | None = None) -> int:
         "--dry-run", action="store_true", help="print the plan and write nothing"
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="allow writing into a sidecar-mode project repo",
+    )
+    parser.add_argument(
         "--include-standalone-gate",
         action="store_true",
         help="also write scripts/quality_gate.py, the dependency-free gate",
@@ -2109,6 +2114,19 @@ def main(argv: list[str] | None = None) -> int:
     except packconfig.ConfigError as error:
         print(f"export-contract: {error}", file=sys.stderr)
         return 1
+
+    sidecar_root = str(entry.get("sidecar_root") or "").strip()
+    if sidecar_root and not args.force:
+        project = (PACK / str(entry["project_root"])).resolve()
+        if target == project or project in target.parents:
+            print(
+                f"export-contract: refused — project '{name}' is in sidecar mode "
+                f"(sidecar_root={sidecar_root}); do not export "
+                "AGENTS.md/Makefile/CODEOWNERS/hooks into the sidecar-mode repo "
+                "(pass --force to override)",
+                file=sys.stderr,
+            )
+            return 1
 
     facts = build_facts(
         name,

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Install this pack for one project: inspect, ask, apply (with optional scaffold).
 
-    python3 tools/install.py inspect --root ../myproj
-    python3 tools/install.py apply --answers tmp/install-answers.json [--scaffold] [--dry-run]
+    python3 tools/install.py inspect --root ../myproj [--sidecar [PATH]]
+    python3 tools/install.py apply --answers tmp/install-answers.json [--scaffold] [--dry-run] [--sidecar [PATH]]
+    python3 tools/install.py apply --root ../myproj --name myproj [--sidecar [PATH]]
 
 `inspect` writes a brief: workspace mode (`existing`, `multi_project`, or
 `greenfield`), layout facts, guesses, missing answers, and detected Python /
@@ -383,6 +384,7 @@ def detect(root: Path) -> dict:
         "certainties": certainties,
         "questions": questions,
         "tooling": tooling,
+        "recommended_sidecar": f"<PACK>/local/vault/{name}",
     }
     if workspace_mode == "greenfield":
         report["recommended_scaffold"] = _recommended_scaffold(name, top)
@@ -554,6 +556,25 @@ def _scaffold_dir(path: Path, *, dry_run: bool, actions: list[str]) -> None:
         path.mkdir(parents=True, exist_ok=True)
 
 
+def _spec_document(subsystem_label: str, *, name: str, pkg_rel: str, first_pkg: str) -> str:
+    return (
+        f"# {subsystem_label}\n\n"
+        "## Responsibility\n"
+        f"Owns the `{subsystem_label}` module boundaries for `{name}`.\n\n"
+        "## Structure\n"
+        f"Minimal package layout under `{pkg_rel}/{first_pkg}/`.\n\n"
+        "## Classes\n"
+        "| Class | What it does |\n"
+        "|---|---|\n\n"
+        "## Flow\n"
+        "Domain logic executes inside pure core modules behind explicit adapter seams.\n\n"
+        "## Design rules\n"
+        "- Keep pure core independent of concrete I/O adapters.\n\n"
+        "## Rejected\n"
+        "- None recorded yet.\n"
+    )
+
+
 def _apply_scaffold(project: Path, *, name: str, entry: dict, dry_run: bool) -> list[str]:
     actions: list[str] = []
     _scaffold_dir(project, dry_run=dry_run, actions=actions)
@@ -592,21 +613,8 @@ def _apply_scaffold(project: Path, *, name: str, entry: dict, dry_run: bool) -> 
     docs_rel = str(entry.get("docs_root") or "docs")
     specs = entry.get("specs") or {"01-core.md": first_pkg}
     for spec_name, subsystem_label in specs.items():
-        spec_text = (
-            f"# {subsystem_label}\n\n"
-            "## Responsibility\n"
-            f"Owns the `{subsystem_label}` module boundaries for `{name}`.\n\n"
-            "## Structure\n"
-            f"Minimal package layout under `{pkg_rel}/{first_pkg}/`.\n\n"
-            "## Classes\n"
-            "| Class | What it does |\n"
-            "|---|---|\n\n"
-            "## Flow\n"
-            "Domain logic executes inside pure core modules behind explicit adapter seams.\n\n"
-            "## Design rules\n"
-            "- Keep pure core independent of concrete I/O adapters.\n\n"
-            "## Rejected\n"
-            "- None recorded yet.\n"
+        spec_text = _spec_document(
+            subsystem_label, name=name, pkg_rel=pkg_rel, first_pkg=first_pkg
         )
         _scaffold_file(
             project / docs_rel / "specs" / spec_name,
@@ -635,6 +643,122 @@ def _apply_scaffold(project: Path, *, name: str, entry: dict, dry_run: bool) -> 
     return actions
 
 
+_SIDECAR_RUNNER = '''#!/usr/bin/env python3
+"""Worktree-aware acceptance runner for a sidecar project vault.
+
+Runs the project's own acceptance script from ``SWARM_WORKDIR`` (falling back
+to the current directory) and keeps generated artifacts under
+``SWARM_ARTIFACTS_DIR`` when one is provided.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    workdir = Path(os.environ.get("SWARM_WORKDIR") or os.getcwd()).expanduser().resolve()
+    artifacts = os.environ.get("SWARM_ARTIFACTS_DIR", "").strip()
+    if artifacts:
+        Path(artifacts).expanduser().resolve().mkdir(parents=True, exist_ok=True)
+    runner = workdir / "tests" / "acceptance" / "run_acceptance.py"
+    if not runner.is_file():
+        print(f"acceptance: no runner at {runner}", file=sys.stderr)
+        return 1
+    env = dict(os.environ)
+    env["SWARM_WORKDIR"] = str(workdir)
+    if artifacts:
+        env["SWARM_ARTIFACTS_DIR"] = str(Path(artifacts).expanduser().resolve())
+    return subprocess.call([sys.executable, str(runner)], cwd=str(workdir), env=env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _resolve_sidecar_path(pack: Path, name: str, candidate: object) -> tuple[str, Path]:
+    """Return ``(portable_config_value, resolved_directory)`` for a sidecar."""
+    text = str(candidate).strip()
+    if text.lower() == "auto":
+        raw = f"<PACK>/local/vault/{name}"
+        return raw, (pack / "local" / "vault" / name).resolve()
+    expanded = os.path.expanduser(text.replace("<PACK>", str(pack)))
+    path = Path(expanded)
+    if not path.is_absolute():
+        path = pack / path
+    resolved = path.resolve()
+    pack_resolved = pack.resolve()
+    try:
+        rel = resolved.relative_to(pack_resolved)
+    except ValueError:
+        raw = str(resolved)
+    else:
+        raw = f"<PACK>/{rel.as_posix()}" if rel.parts else "<PACK>"
+    return raw, resolved
+
+
+def _prepare_sidecar(
+    sidecar_dir: Path,
+    *,
+    name: str,
+    entry: dict,
+    scaffold: bool,
+    dry_run: bool,
+) -> list[str]:
+    """Create the sidecar vault skeleton; never touches the project checkout."""
+    actions: list[str] = []
+    specs_dir = sidecar_dir / "docs" / "specs"
+    features_dir = sidecar_dir / "features"
+    acceptance_dir = sidecar_dir / "acceptance"
+    for directory in (specs_dir, features_dir, acceptance_dir):
+        if directory.exists():
+            continue
+        actions.append(f"mkdir: {directory}")
+        if not dry_run:
+            directory.mkdir(parents=True, exist_ok=True)
+    runner = acceptance_dir / "run_acceptance.py"
+    if runner.exists():
+        actions.append(f"kept: {runner}")
+    else:
+        actions.append(f"write: {runner}")
+        if not dry_run:
+            acceptance_dir.mkdir(parents=True, exist_ok=True)
+            runner.write_text(_SIDECAR_RUNNER, encoding="utf-8")
+            runner.chmod(0o755)
+    if scaffold:
+        src_roots = list(entry.get("source_roots") or ["src"])
+        pkg_rel = "src" if src_roots[0] == "." else str(src_roots[0])
+        subsystems = entry.get("subsystems") or [
+            {"number": "01", "label": "core", "packages": ["core"]}
+        ]
+        first_pkg = "core"
+        if isinstance(subsystems[0], dict) and subsystems[0].get("packages"):
+            first_pkg = str(subsystems[0]["packages"][0])
+        specs = entry.get("specs") or {"01-core.md": first_pkg}
+        for spec_name, subsystem_label in specs.items():
+            destination = specs_dir / spec_name
+            if destination.exists():
+                actions.append(f"kept: {destination}")
+                continue
+            actions.append(f"write: {destination}")
+            if not dry_run:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(
+                    _spec_document(
+                        subsystem_label,
+                        name=name,
+                        pkg_rel=pkg_rel,
+                        first_pkg=first_pkg,
+                    ),
+                    encoding="utf-8",
+                )
+    return actions
+
+
 def apply_answers(
     pack: Path,
     answers: dict,
@@ -649,6 +773,25 @@ def apply_answers(
         raise ValueError("answers need `name` and `root`")
     use_scaffold = bool(scaffold or answers.get("scaffold", False))
     project = Path(root).expanduser().resolve()
+    sidecar_flag = answers.get("sidecar")
+    sidecar_ans = answers.get("sidecar_root")
+    sidecar_active = bool(sidecar_flag or sidecar_ans)
+    sidecar_raw = ""
+    sidecar_dir: Path | None = None
+    if sidecar_active:
+        if sidecar_flag is True or sidecar_ans == "auto":
+            sidecar_raw, sidecar_dir = _resolve_sidecar_path(pack, str(name), "auto")
+        elif isinstance(sidecar_flag, str) and sidecar_flag.strip().lower() == "auto":
+            sidecar_raw, sidecar_dir = _resolve_sidecar_path(pack, str(name), "auto")
+        else:
+            candidate = (
+                sidecar_flag
+                if sidecar_flag not in (None, "", False)
+                else sidecar_ans
+            )
+            sidecar_raw, sidecar_dir = _resolve_sidecar_path(
+                pack, str(name), candidate
+            )
 
     config_file = pack / "config" / "pack.local.json"
     if config_file.is_file():
@@ -660,7 +803,15 @@ def apply_answers(
             "projects": {},
         }
 
-    reserved = {"name", "root", "toolchains", "remotes", "scaffold"}
+    reserved = {
+        "name",
+        "root",
+        "toolchains",
+        "remotes",
+        "scaffold",
+        "sidecar",
+        "sidecar_root",
+    }
     entry = {key: value for key, value in answers.items() if key not in reserved}
     if use_scaffold and not entry.get("source_roots"):
         entry["source_roots"] = ["src"]
@@ -676,8 +827,38 @@ def apply_answers(
         entry.setdefault(
             "subsystems", [{"number": "01", "label": "core", "packages": ["core"]}]
         )
+        if not sidecar_active:
+            actions.extend(
+                _apply_scaffold(project, name=name, entry=entry, dry_run=dry_run)
+            )
+    if sidecar_active and sidecar_dir is not None:
+        entry["sidecar_root"] = sidecar_raw
+        entry["docs_root"] = f"{sidecar_raw}/docs"
+        entry["design_root"] = f"{sidecar_raw}/design"
+        entry["policy_file"] = f"{sidecar_raw}/design/policy.json"
+        entry["features"] = f"{sidecar_raw}/features"
+        entry["baseline_file"] = f"{sidecar_raw}/baseline.json"
+        gates = entry.get("gates")
+        has_acceptance = isinstance(gates, dict) and bool(gates.get("acceptance"))
+        if not has_acceptance and not entry.get("acceptance_command"):
+            if not isinstance(gates, dict):
+                gates = {}
+                entry["gates"] = gates
+            gates["acceptance"] = [
+                "python3",
+                f"{sidecar_raw}/acceptance/run_acceptance.py",
+            ]
+            entry["acceptance_command"] = (
+                f"python3 {sidecar_raw}/acceptance/run_acceptance.py"
+            )
         actions.extend(
-            _apply_scaffold(project, name=name, entry=entry, dry_run=dry_run)
+            _prepare_sidecar(
+                sidecar_dir,
+                name=str(name),
+                entry=entry,
+                scaffold=use_scaffold,
+                dry_run=dry_run,
+            )
         )
 
     config["projects"][name] = entry
@@ -689,7 +870,11 @@ def apply_answers(
 
     design_root = entry.get("design_root")
     if design_root:
-        target = project / design_root
+        target = (
+            sidecar_dir / "design"
+            if sidecar_active and sidecar_dir is not None
+            else project / design_root
+        )
         for filename in DESIGN_FILES:
             destination = target / filename
             if destination.exists():
@@ -744,20 +929,45 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--root", required=True)
     inspect.add_argument("--name", default="")
     inspect.add_argument("--json", action="store_true")
+    inspect.add_argument(
+        "--sidecar",
+        nargs="?",
+        const="auto",
+        default="",
+        help="record a sidecar vault recommendation (default: <PACK>/local/vault/<name>)",
+    )
     apply = commands.add_parser("apply", help="install from an answers file")
-    apply.add_argument("--answers", required=True)
+    apply.add_argument("--answers", default="")
+    apply.add_argument("--root", default="", help="project root (alternative to --answers)")
+    apply.add_argument("--name", default="", help="project name (alternative to --answers)")
     apply.add_argument(
         "--scaffold",
         action="store_true",
         help="create missing starter src/, tests/, docs/specs/, and pyproject.toml for a greenfield project",
     )
     apply.add_argument("--dry-run", action="store_true")
+    apply.add_argument(
+        "--sidecar",
+        nargs="?",
+        const="auto",
+        default="",
+        help="keep docs/design/features in a sidecar vault instead of the project repo",
+    )
     args = parser.parse_args(argv)
 
     if args.command == "inspect":
         report = detect(Path(args.root))
         if args.name:
             report["name"] = args.name
+        report["recommended_sidecar"] = f"<PACK>/local/vault/{report['name']}"
+        if args.sidecar:
+            if args.sidecar != "auto":
+                report["recommended_sidecar"] = args.sidecar
+            target_skeleton = report.get("recommended_scaffold")
+            if isinstance(target_skeleton, dict):
+                target_skeleton["sidecar_root"] = report["recommended_sidecar"]
+            else:
+                report["entry"]["sidecar_root"] = report["recommended_sidecar"]
         text = brief(report)
         scratch = PACK / "tmp"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -766,7 +976,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        answers = json.loads(Path(args.answers).read_text(encoding="utf-8"))
+        if args.answers:
+            answers = json.loads(Path(args.answers).read_text(encoding="utf-8"))
+            if not isinstance(answers, dict):
+                raise ValueError("answers file must contain a JSON object")
+        else:
+            if not args.root:
+                raise ValueError(
+                    "answers need `name` and `root` (pass --answers or --root)"
+                )
+            answers = {}
+        if args.root:
+            answers["root"] = args.root
+        if args.name:
+            answers["name"] = args.name
+        if args.sidecar:
+            answers["sidecar"] = args.sidecar
         for action in apply_answers(
             PACK, answers, dry_run=args.dry_run, scaffold=args.scaffold
         ):
