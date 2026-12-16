@@ -33,15 +33,30 @@ def _cache_pct(usage: dict) -> str:
     return f"{(cached / total) * 100.0:.1f}%"
 
 
+def _extract_text(ev: dict) -> str:
+    for key in ("text", "delta", "reasoning_content", "content"):
+        val = ev.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
 def format_event(ev: dict, worker: str) -> str | None:
-    """Format one parsed NDJSON event for live terminal/log inspection."""
+    """Format one parsed NDJSON event for live terminal/log inspection.
+
+    Thinking/reasoning and visible output blocks are always emitted in full
+    so the coordinator never misses model reasoning.
+    """
     kind = ev.get("type")
     if kind == "session":
         return f"[{worker}][session] {ev.get('sessionId')} cwd={ev.get('cwd')}"
-    if kind == "thinking":
+    if kind in ("thinking", "reasoning", "thinking_delta", "reasoning_content"):
+        body = _extract_text(ev)
+        if kind.endswith("_delta"):
+            return f"[{worker}][thinking] {body}"
         return (
             f"\n[{worker}] --- THINKING ---\n"
-            f"{ev.get('text', '')}\n"
+            f"{body}\n"
             f"[{worker}] --- END THINKING ---"
         )
     if kind == "tool_call":
@@ -50,10 +65,13 @@ def format_event(ev: dict, worker: str) -> str | None:
     if kind == "tool_result":
         res = _truncate((ev.get("result") or "").replace("\n", " "))
         return f"[{worker}][tool_result] status={ev.get('status')} {res}"
-    if kind == "text":
+    if kind in ("text", "text_delta"):
+        body = _extract_text(ev)
+        if kind == "text_delta":
+            return f"[{worker}][output] {body}"
         return (
             f"\n[{worker}] --- OUTPUT ---\n"
-            f"{ev.get('text', '')}\n"
+            f"{body}\n"
             f"[{worker}] --- END OUTPUT ---"
         )
     if kind == "status" and ev.get("phase") == "step_end" and ev.get("usage"):

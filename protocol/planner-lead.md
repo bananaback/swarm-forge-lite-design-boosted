@@ -59,6 +59,13 @@ When the operator sends the standard trigger:
 
 ## Wave 0 — Design & Interface Lock
 
+0. **Project mode preflight & mindful scanning.** Before planning or editing:
+   - Run `python3 tools/sf.py install inspect --root <PROJECT> --json` (O(1) shallow probe over known paths) and follow `recommended_mode`:
+     - `in-repo`: target repo already hosts SwarmForge artifacts (`design/`, `docs/specs/`, `*.feature`) and no sidecar exists; maintain them in-repo.
+     - `hybrid`: both in-repo artifacts and `<PACK>/local/vault/<project>` exist; maintain both deliberately and run `sf vault sync --diff` before changes so they never drift apart.
+     - `sidecar`: SwarmForge artifacts are absent in `<PROJECT>`; treat it as a restricted/shared repo, keep everything stealth underground inside `<PACK>/local/vault/<project>`, and enforce `sf vault audit`.
+   - **Mindful scoped path-finding:** scope searches to `git ls-files`, `git grep`, or declared `source_roots` / `test_paths`. Never run unbounded recursive walks (`find`, `ls -R`, unscoped globs) that stall in `node_modules`, `.venv`, `build`, `dist`, `target`, `.cache`, or heavy data directories.
+
 1. **Preflight.** Run `sf preflight`; fix every failure before a worker exists. It
    checks upstream drift (`design/`, `docs/specs/`, `tests/features/`), base health
    (Dependency Rule violations and cycles), and storage (worktrees on FUSE/SSHFS,

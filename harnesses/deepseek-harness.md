@@ -1,9 +1,13 @@
 # DeepSeek Harness (`dsh`) Coordinator Guide
 
-Read this file before dispatching any DeepSeek headless agent or worker team. It
-captures the exact profile, cache plugin, model ID, effort overlays, and
-streaming invocation conventions so a fresh session can orchestrate `dsh` cleanly
-without quota waste or guesswork.
+Read this **optional** guide **only if you are an external coordinator running
+outside `dsh`** and dispatching DeepSeek headless worker processes. (If you are
+already running inside `dsh` itself, skip this file.) Core SwarmForge gates and
+tests never depend on `harnesses/`.
+
+This captures the exact profile, cache plugin, model ID, effort overlays, and
+streaming conventions so a fresh external session can orchestrate a `dsh` team
+cleanly with full reasoning/output visibility and zero quota waste.
 
 ## 1. Hard Model, Profile & Quota Rules
 
@@ -108,19 +112,24 @@ Verify:
 ## 3. Effort Overlays (`low` vs `high`)
 
 Keep `~/.dsh/profiles/headless/cordis.patch.yml` at `low` by default, and select
-effort per dispatch with `--patch`:
+effort per dispatch with `--patch`. **All DeepSeek variants support full
+reasoning visibility** — any missing reasoning output comes purely from tooling
+or stream configuration (`--json`, `python3 -u`, `compat.thinkingFormat: openai`),
+never from a model-level cap. Every dispatch MUST stream full thinking plus
+visible output with zero truncation so the coordinator can see everything:
 
 | Task type | Overlay flag | Behavior |
 |---|---|---|
-| Trivial lookup / health check / simple format check | `--patch <PACK>/harnesses/patches/dsh-low-effort.patch.yml` (or omit `--patch`) | Lowest latency & reasoning tokens. Note: at `low`, DeepSeek V4.1 Flash may omit explicit `thinking` blocks on trivial 1-step prompts. |
-| Coding, refactoring, bug investigation, deployments, docs/test authoring | `--patch <PACK>/harnesses/patches/dsh-high-effort.patch.yml` | Emits full `thinking` trace before tool calls and final answers; far higher correctness on multi-step work. |
+| Trivial lookup / health check / simple format check | `--patch <PACK>/harnesses/patches/dsh-low-effort.patch.yml` (or omit `--patch`) | Lower reasoning token budget; full thinking + visible output events are still emitted via `--json` + `compat.thinkingFormat: openai`. |
+| Coding, refactoring, bug investigation, deployments, docs/test authoring | `--patch <PACK>/harnesses/patches/dsh-high-effort.patch.yml` | Full high-effort reasoning trace before tool calls and final answers; higher correctness on multi-step work. |
 
 ## 4. Live Streaming Commands (Thinking + Visible Output + Usage)
 
 Always pass `--json` and pipe through `<PACK>/harnesses/scripts/format_dsh_stream.py`
-with unbuffered Python (`python3 -u`) so thinking blocks, tool calls/results,
-visible output, and token/cache usage stream live to terminal and `.log` while
-preserving the raw `.jsonl` event stream.
+with unbuffered Python (`python3 -u`) so **all** thinking/reasoning blocks, tool
+calls/results, visible output, and token/cache usage print in full in real time
+on terminal and `.log` (while saving the raw `.jsonl` event stream). Nothing
+about model thinking or visible output should be hidden or truncated.
 
 ### Single Worker (High Effort — Coding / Deploy)
 
@@ -218,6 +227,6 @@ When splitting independent tasks across `N` DeepSeek workers:
 
 - **Bash heredoc + piped formatter = `EPIPE` (exit 141):** NEVER pipe `dsh ... | python3 -u - <<'PY'` (the heredoc steals `python3`'s stdin, closing the pipe and crashing `tee`/`dsh`). Always invoke `<PACK>/harnesses/scripts/format_dsh_stream.py` as a file path.
 - **Buffered pipe hides live thinking:** ALWAYS pass `-u` to `python3 -u ...format_dsh_stream.py` so `thinking` and `text` chunks appear immediately instead of buffering until exit.
-- **No `thinking` block on trivial `low` prompts:** at `reasoningEffort: low`, trivial arithmetic or single-line lookups may emit zero `thinking` events. Use `dsh-high-effort.patch.yml` whenever you want guaranteed reasoning visibility.
+- **Hidden reasoning is a tooling/config bug, never "normal":** all DeepSeek variants support reasoning visibility. If thinking blocks disappear, check that `--json` is passed, `compat.thinkingFormat: openai` is set in `cordis.patch.yml`, and `python3 -u ...format_dsh_stream.py` is unbuffered.
 - **`web` profile hangs/fails headlessly:** always pass `--profile headless`.
 - **`dsh-opencode-wire` missing in `bundles` vs `dependencies`:** both entries in `~/.dsh/profiles/headless/package.json` are required for the plugin to mount.

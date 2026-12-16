@@ -50,9 +50,13 @@ the task directly:
 5. Resolve project config from `config/pack.local.json` with `SWARM_CONFIG`,
    project-root `.swarmforge.json` layering, and a read-only legacy
    `config/pack.json` fallback. Never edit the tracked legacy file.
-6. If dispatching external CLI workers, read [harnesses/README.md](harnesses/README.md)
-   and the matching runner guide under `harnesses/` for profile, caching, and
-   stream-observability setup.
+6. If you are an external coordinator dispatching CLI workers outside the target
+   harness, read [harnesses/README.md](harnesses/README.md) (optional guide layer;
+   core SwarmForge never depends on it).
+7. On an unfamiliar repository, run `python3 tools/sf.py install inspect --root <PROJECT> --json`
+   first: the O(1) probe checks only top-level artifact paths and recommends
+   `in-repo` (artifacts present), `hybrid` (maintain both repo and vault), or
+   `sidecar` (artifacts absent — stay stealth underground in `<PACK>/local/vault/<project>`).
 
 ## Architecture & Dual Modes
 

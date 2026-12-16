@@ -353,3 +353,54 @@ def test_export_contract_refuses_sidecar_repo_without_force(
     assert module.main(["--project", "demo", "--force"]) == 0
     assert (project / "AGENTS.md").is_file()
     assert (project / "Makefile").is_file()
+
+
+def test_detect_artifact_mode_classifies_in_repo_hybrid_and_sidecar_without_walking_heavy_dirs(
+    tmp_path, monkeypatch
+):
+    install = _module("install_mode_preflight", PACK / "tools" / "install.py")
+    preflight = _module("preflight_skip_dirs", PACK / "tools" / "preflight.py")
+    pack = _install_pack(tmp_path)
+    monkeypatch.setattr(install, "PACK", pack)
+
+    # 1) Restricted repo: absent artifacts even when node_modules holds decoys
+    restricted = tmp_path / "restricted-app"
+    _write(restricted / "src" / "app.py", "def run():\n    return 1\n")
+    _write(
+        restricted / "node_modules" / "pkg" / "design" / "policy.json",
+        "{}",
+    )
+    _write(
+        restricted / ".venv" / "lib" / "docs" / "specs" / "01-fake.md",
+        "# fake\n",
+    )
+    report_sidecar = install.detect(restricted)
+    assert report_sidecar["recommended_mode"] == "sidecar"
+    assert report_sidecar["detected_in_repo_artifacts"] == []
+    assert report_sidecar["sidecar_vault_exists"] is False
+
+    # Non-git fallback in preflight._repo_files skips heavy vendor/cache dirs
+    scanned = preflight._repo_files(restricted)
+    assert scanned == ["src/app.py"]
+
+    # 2) Repo carrying SwarmForge artifacts with no sidecar vault -> in-repo
+    in_repo = tmp_path / "mature-app"
+    _write(in_repo / "app" / "core.py", "class Core:\n    pass\n")
+    _write(in_repo / "design" / "policy.json", "{}")
+    _write(in_repo / "tests" / "features" / "flow.feature", "Feature: flow\n")
+    report_in_repo = install.detect(in_repo)
+    assert report_in_repo["recommended_mode"] == "in-repo"
+    assert "design/policy.json" in report_in_repo["detected_in_repo_artifacts"]
+    assert "tests/features/*.feature" in report_in_repo["detected_in_repo_artifacts"]
+    assert report_in_repo["sidecar_vault_exists"] is False
+
+    # 3) Both in-repo artifacts and local vault present -> hybrid
+    _write(
+        pack / "local" / "vault" / "mature-app" / "docs" / "specs" / "01-core.md",
+        "# core\n",
+    )
+    report_hybrid = install.detect(in_repo)
+    assert report_hybrid["recommended_mode"] == "hybrid"
+    assert report_hybrid["sidecar_vault_exists"] is True
+    assert "recommended_mode: `hybrid`" in install.brief(report_hybrid)
+

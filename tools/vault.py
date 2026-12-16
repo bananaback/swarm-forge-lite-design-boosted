@@ -53,7 +53,27 @@ DEFAULT_SIDECAR_FORBIDDEN_PATHS = (
     ".swarmforge.json",
     ".swarmforge/",
 )
-_WALK_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules"})
+_WALK_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        ".venvs",
+        "node_modules",
+        "__pycache__",
+        "build",
+        "dist",
+        "target",
+        ".next",
+        ".nuxt",
+        ".cache",
+        "vendor",
+        ".tox",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+)
 
 _DESIGN_STUBS = {
     "overlay.json": {

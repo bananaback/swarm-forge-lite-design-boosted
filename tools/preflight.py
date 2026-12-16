@@ -624,6 +624,29 @@ def _is_sidecar_leak(path: str, patterns: list[str]) -> bool:
     return False
 
 
+_WALK_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        ".venvs",
+        "node_modules",
+        "__pycache__",
+        "build",
+        "dist",
+        "target",
+        ".next",
+        ".nuxt",
+        ".cache",
+        "vendor",
+        ".tox",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+)
+
+
 def _repo_files(root: Path) -> list[str]:
     root = root.resolve()
     files: set[str] = set()
@@ -671,7 +694,7 @@ def _repo_files(root: Path) -> list[str]:
                     files.add(rel)
     else:
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d != ".git"]
+            dirnames[:] = [d for d in dirnames if d not in _WALK_SKIP_DIRS]
             for filename in filenames:
                 path = Path(dirpath) / filename
                 try:

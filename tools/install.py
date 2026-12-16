@@ -311,6 +311,77 @@ def _recommended_scaffold(name: str, top: Path) -> dict:
     }
 
 
+def _has_dir_with_suffix(directory: Path, suffix: str) -> bool:
+    """Return True if ``directory`` directly contains at least one file with ``suffix``."""
+    if not directory.is_dir():
+        return False
+    try:
+        return any(
+            entry.is_file() and entry.name.endswith(suffix)
+            for entry in directory.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def detect_artifact_mode(top: Path, pack: Path, name: str) -> dict:
+    """Shallow O(1) mode classifier (in-repo / hybrid / sidecar).
+
+    Probes only known top-level SwarmForge paths; never walks subtrees like
+    ``node_modules`` or ``.venv``.
+    """
+    detected: list[str] = []
+    if top.is_dir():
+        for rel in (
+            "design/policy.json",
+            "design/overlay.json",
+            "design/runtime.json",
+            ".swarmforge.json",
+        ):
+            if (top / rel).is_file():
+                detected.append(rel)
+        if _has_dir_with_suffix(top / "docs" / "specs", ".md"):
+            detected.append("docs/specs/*.md")
+        if _has_dir_with_suffix(top / "tests" / "features", ".feature"):
+            detected.append("tests/features/*.feature")
+
+    vault = (Path(pack) / "local" / "vault" / name) if name else None
+    sidecar_exists = bool(
+        vault is not None
+        and vault.is_dir()
+        and any(
+            (vault / rel).exists()
+            for rel in ("design", "docs/specs", "features", "sync.json")
+        )
+    )
+
+    if detected and sidecar_exists:
+        recommended_mode = "hybrid"
+        mode_reason = (
+            "repo carries SwarmForge artifacts and a sidecar vault exists; "
+            "maintain both intentionally without drift"
+        )
+    elif detected:
+        recommended_mode = "in-repo"
+        mode_reason = (
+            "repo already carries SwarmForge artifacts and no sidecar vault exists; "
+            "maintain in-repo"
+        )
+    else:
+        recommended_mode = "sidecar"
+        mode_reason = (
+            "SwarmForge artifacts are absent from repo; keep design/specs/features "
+            "stealth in the sidecar vault under local/vault/<project>"
+        )
+
+    return {
+        "detected_in_repo_artifacts": detected,
+        "sidecar_vault_exists": sidecar_exists,
+        "recommended_mode": recommended_mode,
+        "mode_reason": mode_reason,
+    }
+
+
 def detect(root: Path) -> dict:
     """Facts, guesses, tooling, workspace mode, and gaps for one path; never writes."""
     root = root.resolve()
@@ -374,6 +445,7 @@ def detect(root: Path) -> dict:
 
     name = top.name.lower()
     tooling = detect_tooling(top)
+    artifact_mode = detect_artifact_mode(top, PACK, name)
     report = {
         "name": name,
         "root": str(top),
@@ -385,6 +457,7 @@ def detect(root: Path) -> dict:
         "questions": questions,
         "tooling": tooling,
         "recommended_sidecar": f"<PACK>/local/vault/{name}",
+        **artifact_mode,
     }
     if workspace_mode == "greenfield":
         report["recommended_scaffold"] = _recommended_scaffold(name, top)
@@ -443,6 +516,13 @@ def brief(report: dict) -> str:
             lines.append(f"| native_tools | {nat_status} |")
 
     lines += [
+        "",
+        "## Mode recommendation",
+        "",
+        f"- recommended_mode: `{report.get('recommended_mode', 'sidecar')}` "
+        f"({report.get('mode_reason', '-')})",
+        f"- sidecar_vault_exists: `{'yes' if report.get('sidecar_vault_exists') else 'no'}`",
+        f"- detected_in_repo_artifacts: `{', '.join(report.get('detected_in_repo_artifacts') or []) or 'none'}`",
         "",
         "## Questions",
         "",
@@ -959,6 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
         report = detect(Path(args.root))
         if args.name:
             report["name"] = args.name
+            report.update(detect_artifact_mode(Path(report["root"]), PACK, args.name))
         report["recommended_sidecar"] = f"<PACK>/local/vault/{report['name']}"
         if args.sidecar:
             if args.sidecar != "auto":
