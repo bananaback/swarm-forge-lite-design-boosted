@@ -20,6 +20,10 @@ python3 tools/sf.py preflight [--project <p>] [--worktrees N] [--allow-fuse] [--
 python3 tools/sf.py init-docs [--project <p>] [--target <dir>] [--only AGENTS.md|PROJECT.md] [--force] [--dry-run] [--json]
 python3 tools/sf.py wb <command...>
 python3 tools/sf.py brief <role> [--project <p>] [--wb <wb-id>] [--json]
+python3 tools/sf.py capacity [--project <p>] [--json]
+python3 tools/sf.py queue <init|load|add|claim|complete|land|requeue|fail|status|clean> ...
+python3 tools/sf.py integrate <init|commit-wb|train|status|clean> ...
+python3 tools/sf.py run [--project <p>] [--json]
 python3 tools/sf.py native <check|audit|parse|abi|soak|run|arch> ...
 python3 tools/sf.py remote <list|probe|exec> ...
 python3 tools/sf.py export-contract [--project <p>] [--target <dir>] [--dry-run] [--include-standalone-gate] [--owner <handle>] [--json]
@@ -74,7 +78,9 @@ Keys that the parallel-work design added, all validated by
 
 | Key | Level | Meaning |
 |---|---|---|
-| `admission` | top | `max_fast_gates` (default `6`), `max_heavy_gates` (default `2`), `slot_wait_seconds` (default `300`) |
+| `admission` | top | `max_fast_gates` (default `6`), `max_heavy_gates` (default `2`), `slot_wait_seconds` (default `300`), `weighted` (default `false`), `max_weight`, `memory_floor_mb` (default `1500`) |
+| `concurrency` | top | `max_agents` (integer or `"auto"`), `pytest_workers_per_agent`, `max_worktrees` (default `32`), `agent_ram_mb` (default `350`), `hard_max_agents` (default `64`) |
+| `supervisor` | top | `worker_command` / `reconciler_command` (string or argv array), `batch_size`, `task_timeout_seconds`, `merge_gate` |
 | `gate_timeouts` | top | per-subprocess budget: `fast` (default `120`), `heavy` (default `600`) |
 | `policy_file` | project | declarative dependency/layer policy JSON; defaults to `<design_root>/policy.json` |
 | `worktree_mode` | project | `true` gives each workbench an ephemeral worktree under `<PACK PARENT>/.wt-<wb-id>` |
@@ -83,9 +89,8 @@ Keys that the parallel-work design added, all validated by
 | `protected_paths` | project | paths a worker never edits (`design/`, `docs/specs/`, `tests/features/`, `CODEOWNERS`, `AGENTS.md`, `Makefile`, `.pre-commit-config.yaml` by default); the planner hands out scopes that exclude them and the verifier reports any edit as a finding |
 | `cpp_roots` | project | C/C++ source and include roots for the native architecture gate |
 
-`toolchains` and `thresholds` (`crap`, `dry`, `min_lines`, `min_nodes`) plus
-`concurrency` (`max_agents`, `pytest_workers_per_agent`) also live in
-`config/pack.schema.json`.
+`toolchains` and `thresholds` (`crap`, `dry`, `min_lines`, `min_nodes`) also
+live in `config/pack.schema.json`.
 
 ## Worktrees, Admission Slots & Briefs
 
@@ -156,14 +161,83 @@ warns when a legacy `.pytest_cache`, `.ruff_cache`, `.coverage`, `.metrics`,
 crap, dry) or `heavy` (coverage, lcov, acceptance, full, property, native); the
 limits come from `config["admission"]`. A gate that cannot get a slot waits
 `slot_wait_seconds` and then exits `75` with the active holders named (`pid`,
-workbench, gate, `started_at`). `slot_status` inspects the pool.
+workbench, gate, `started_at`). `slot_status` inspects the pool. When
+`admission.weighted` is true, `acquire_weighted_slot` caps the summed gate
+weight at `max_weight` and refuses new holders while available memory is below
+`memory_floor_mb`; `weighted_status` reports pressure and holders.
 
-**Integration is the operator's step.** The pack does not merge. A worktree is a
-detached checkout, so the accepted tree still has to be committed and merged by
-the operator with ordinary git — a branch, a patch, a cherry-pick, or a
-fast-forward. The review that authorizes it is the verifier's report plus the
-gate receipts: each accepted task reports the worktree path, the files reviewed,
-and every command with its exit status.
+**Integration is the operator's final merge.** The OCC merge train
+(`sf integrate`) commits accepted workbench trees and batches them onto the
+staging branch `swarm/<goal-id>`, never touching `main`, and the operator merges
+that staging branch with ordinary git once the train is green. The review that
+authorizes the merge is the verifier's report plus the gate receipts: each
+accepted task reports the worktree path, the files reviewed, and every command
+with its exit status.
+
+## High-Concurrency v4 (`capacity`, `queue`, `integrate`, `run`)
+
+```sh
+python3 $PACK/tools/sf.py capacity [--project <p>] [--json]
+python3 $PACK/tools/sf.py queue init <goal-id> [--project <p>] [--base-ref <ref>]
+python3 $PACK/tools/sf.py queue load <goal-id> <tasks.json|-> [--json]
+python3 $PACK/tools/sf.py queue add <goal-id> --task-id <id> --title <t> --depends-on <id> [--write-scope <path>] [--test-scope <path>]
+python3 $PACK/tools/sf.py queue claim <goal-id> [--worker <w>] [--json]
+python3 $PACK/tools/sf.py queue complete <goal-id> <task-id> [--commit-sha <sha>] [--wb-id <wb>]
+python3 $PACK/tools/sf.py queue land <goal-id> <task-id> [--landed-sha <sha>]
+python3 $PACK/tools/sf.py queue requeue|fail <goal-id> <task-id> [--reason <text>]
+python3 $PACK/tools/sf.py queue status <goal-id> [--json]
+python3 $PACK/tools/sf.py integrate init <goal-id> [--project <p>] [--base-ref <ref>]
+python3 $PACK/tools/sf.py integrate commit-wb <wb-id> [--message <m>] [--require-receipt <gate>] [--clean-wb]
+python3 $PACK/tools/sf.py integrate train <goal-id> [--batch-size N] [--gate <g>] [--dry-run]
+python3 $PACK/tools/sf.py integrate status|clean <goal-id>
+python3 $PACK/tools/sf.py run [--project <p>] [--json]
+```
+
+**Adaptive pool (`capacity`).** `sf capacity` is read-only and pure stdlib. It
+measures live available memory (cgroup-aware, falling back to
+`/proc/meminfo` and `sysconf`), free disk for worktrees, and CPU count, then
+reports the tightest ceiling with `limiting_factor`. It honors
+`concurrency.max_agents` (integer or `"auto"`), `max_worktrees`,
+`agent_ram_mb`, `hard_max_agents`, and `admission.memory_floor_mb`, and derives
+`recommended_pytest_workers` for the pool. `--json` emits the full structured
+result; text mode prints one `key: value` line per field.
+
+**Split control plane and data plane (`queue`, `run`).**
+`tools/task_queue.py` backs `sf queue` with a POSIX atomic work-stealing DAG
+under `<PACK>/tmp/queue/<goal-id>/`. A worker claims a ready task by atomically
+renaming `ready/<task-id>.json` to `active/<task-id>.json`; a lost race simply
+tries the next ready task, and every state update is written to a sibling temp
+file and installed with `os.replace`. Claims take the deepest critical-path task
+first. Tasks move `pending -> ready -> active -> merge_queue -> landed` (or
+`failed` / `requeue`), with optional `--commit-sha`, `--wb-id`, and attempts.
+`tools/supervisor.py` backs `sf run`: a deterministic supervisor loop over a
+goal DAG that dispatches the configured `supervisor.worker_command` /
+`reconciler_command`, enforces `task_timeout_seconds`, and honors
+`max_agents` / `batch_size`.
+
+**OCC batched merge train (`integrate`).** `sf integrate init` creates the
+staging branch `swarm/<goal-id>` and its isolated integration worktree
+`<PACK PARENT>/.wt-int-<goal-id>`. `commit-wb` commits a workbench's changes
+(optionally requiring a matching gate receipt via `--require-receipt`) and
+`train` cherry-picks a batch onto the staging branch, running the configured
+gate once per batch. When a batch fails only in combination (a semantic write
+skew), binary-search bisect delta debugging isolates the first culprit in
+`O(log K)` gate runs, records it as rejected, and re-applies the maximal green
+subset. Cherry-pick conflicts are aborted, recorded, and skipped without
+stopping the rest of the batch. `main` is never modified; the operator merges
+`swarm/<goal-id>` once at the end.
+
+**Tiered verification and swarm mode.** `sf gate verify-task` is the per-task
+pre-commit tier: `lint` -> `format_check` -> smart-selected `unit` ->
+`crap --changed` -> `dry --changed`, and with `--tag <tag>` it appends the
+configured `acceptance` gate while exporting `SWARM_ACCEPTANCE_TAG=<tag>`. The
+expensive `sf gate full` runs once per integrated batch on `swarm/<goal-id>`,
+or standalone when verifying the final branch. With `SWARM_SWARM_MODE=1` and no
+explicit `SWARM_WORKERS`, per-agent test workers flatten to one per gate so
+parallelism is spent at the agent level. `tools/arch/cache.py` keeps a
+content-addressed per-file AST cache under `<PACK>/tmp/.cache/arch/`
+(`SWARM_ARCH_CACHE_DIR` overrides the location), so repeated `arch check` scans
+across worktrees skip unchanged files while sharing one cache safely.
 
 Workbenches (`tmp/wb/`) and worktrees (`<PACK PARENT>/.wt-<wb-id>`) are
 ephemeral hot working state. When `SWARM_WB=<wb-id>` (or `SWARM_ARTIFACTS_DIR`)

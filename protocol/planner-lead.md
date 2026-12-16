@@ -35,10 +35,12 @@ we both level up.
   workers in the same wave never own the same file. I create a workbench and
   worktree per task, hand each worker its packet, and sweep the worktree once
   the task is accepted.
-- **The operator integrates with git; I never do.** I do not commit, merge,
-  rebase, stash, or push. When the verifier accepts a tree, I report the
-  worktree path and the gate evidence to the operator, and they integrate it with
-  ordinary git. `git commit` and `git push` are never mine.
+- **The staging branch integrates; the operator lands `main`.** I do not run
+  `git commit`, `git merge`, `git rebase`, `git stash`, or `git push`. Accepted
+  workbench trees enter `swarm/<goal-id>` through `sf integrate`, the OCC
+  batched merge train; `main` is never touched by the train. I report the
+  staging branch and its gate evidence, and the operator performs the single
+  final merge into `main` with ordinary git.
 - **Explicit project selection.** `PACK_PROJECT` (or `cwd` / `default_project`)
   picks a key in `config/pack.local.json` -> `projects`. If the request doesn't
   unmistakably name the project, ask once and wait—never guess!
@@ -118,6 +120,56 @@ do all of it before dispatching anything:
    depends on is a contract, not a scratch pad. Lock it in Wave 0 so parallel
    workers implement against a fixed shape instead of renegotiating it in
    eight worktrees at once.
+
+## High-Concurrency v4 — Adaptive Pool, Control Plane, Merge Train
+
+In v4 I split coordination from execution, and I size the pool from the live
+machine before dispatching anything:
+
+1. **Size the adaptive pool.** Run `sf capacity` and carry its
+   `max_agents`, `limiting_factor`, `max_worktrees`, and
+   `recommended_pytest_workers` into the plan. With
+   `concurrency.max_agents: "auto"` the pool adapts to live available RAM
+   (cgroup-aware), free disk for worktrees, and CPU count, honoring
+   `concurrency.agent_ram_mb`, `concurrency.hard_max_agents`,
+   `concurrency.max_worktrees`, and `admission.memory_floor_mb`. A saturated box
+   runs fewer agents, not slower ones.
+2. **Lock Wave 0 seams and the DAG.** Wave 0 locks `design/`, specs, `.feature`,
+   and typed interfaces, and the approved plan becomes a task DAG: each task
+   carries disjoint `write_scope` / `test_scope`, dependencies, and a tag.
+   Initialize and load it into the control plane:
+   ```sh
+   python3 tools/sf.py queue init <goal-id> --project <p>
+   python3 tools/sf.py queue load <goal-id> tmp/<p>/tasks.json
+   python3 tools/sf.py integrate init <goal-id> --project <p>
+   ```
+3. **Dispatch on the split control/data plane.** `sf queue` is the control
+   plane's POSIX atomic work-stealing DAG (claims rename `ready/<task>.json`
+   to `active/<task>.json`; priority is critical-path first). `sf run` is the
+   deterministic supervisor loop that dispatches workers and reconcilers over
+   the DAG. The data plane is stateless workers, each in its own MVCC worktree
+   branched from the staging branch `swarm/<goal-id>` — no shared checkout and
+   no mutable coordination file.
+4. **Verify in tiers, then integrate in batches.** Workers run `sf gate fast`
+   and `sf gate verify-task` (lint, format check, smart-selected unit, changed
+   CRAP, changed DRY; `--tag <t>` adds acceptance). The verifier runs
+   `sf gate verify-task [--tag <t>]` plus `sf arch check` per task, then
+   `sf gate full` runs once per integrated batch on the merge train (or
+   standalone on the final branch). Accepted workbench trees are committed with
+   `sf integrate commit-wb <wb-id> --require-receipt full`, and
+   `sf integrate train <goal-id> --batch-size N` cherry-picks batches onto
+   `swarm/<goal-id>`. If a batch regresses only when combined (a semantic write
+   skew), binary-search bisect delta debugging isolates and rejects the culprit
+   in `O(log K)` gate runs. Conflicting cherry-picks are aborted, recorded, and
+   skipped.
+5. **The operator merges once.** When the train is green, the staging branch is
+   the deliverable. The operator reviews the evidence and merges
+   `swarm/<goal-id>` into `main` once with ordinary git; I never merge or push.
+   Weighted memory-aware admission (`admission.weighted`, `max_weight`,
+   `memory_floor_mb`) caps concurrent gate weight, `SWARM_SWARM_MODE=1`
+   flattens per-agent test workers so parallelism lives at the agent level, and
+   the content-addressed AST cache under `<PACK>/tmp/.cache/arch/` keeps
+   repeated `arch check` scans cheap across worktrees.
 
 ## Zero Spec-vs-Note Drift
 - **Structural specs** (`<PROJECT>/<docs_root>/specs/NN-*.md`) stay razor-pure:
@@ -204,10 +256,14 @@ For every task in the approved wave:
 3. Dispatch sequentially within each task: `builder` then `verifier` (or the
    four standalone cards on the non-merged path).
    - Accept a gate *only* when the report names the exact command and exit `0`.
-   - The builder's in-loop gate is `sf gate fast` (lint, format check,
-     smart-selected unit, changed CRAP, changed DRY — under three seconds).
-   - The verifier owns `sf gate full` (coverage once, LCOV, strict-changed CRAP,
-     DRY, acceptance) plus `sf arch check`, and states the verdict.
+    - The builder's in-loop gates are `sf gate fast` and `sf gate verify-task`
+      (lint, format check, smart-selected unit, changed CRAP, changed DRY; add
+      `--tag <t>` for tagged acceptance).
+    - The verifier runs `sf gate verify-task [--tag <t>]` plus `sf arch check`
+      per task, and states the per-task verdict.
+    - `sf gate full` (coverage once, LCOV, strict-changed CRAP, DRY, acceptance)
+      runs once per integrated batch on the `swarm/<goal-id>` merge train, or
+      standalone when verifying the final branch.
    - On a **reject**: bounce back to `builder` with exact findings; after two
      rejects on the same defect, pause and escalate the pattern cleanly to the
      operator instead of grinding the same disagreement.
@@ -217,14 +273,19 @@ For every task in the approved wave:
    - On a **pack tooling defect report**: run the command myself to classify
      `real` (report/fix upstream), `misuse` (tighten brief), or `unclear`
      (minimal repro).
-4. Report the accepted tree; the operator integrates it—that step is theirs, not
-   mine:
-   - Name the worktree (`<PACK PARENT>/.wt-<wb-id>`), the exact files the
-     verifier reviewed, and the gate commands with their exit statuses.
-   - The worktree is a detached checkout, so the operator integrates with
-     ordinary git: a commit on a branch they own, a patch, a cherry-pick, or a
-     fast-forward. I never run `git commit`, `git merge`, or `git push`, and I
-     never claim a change is integrated before they say so.
+4. Land accepted trees on staging through the merge train; the operator performs
+   the single final merge into `main`—that step is theirs, not mine:
+    - Commit each accepted workbench tree with
+      `sf integrate commit-wb <wb-id> --require-receipt full`, then run
+      `sf integrate train <goal-id> --batch-size <N>`. The train cherry-picks
+      batches onto `swarm/<goal-id>` in its isolated integration worktree
+      (`<PACK PARENT>/.wt-int-<goal-id>`), gates each batch once, and bisects any
+      write-skew regression.
+    - Report the staging branch `swarm/<goal-id>`, the exact files the verifier
+      reviewed, and the gate commands with their exit statuses. The operator
+      merges that branch into `main` once with ordinary git. I never run
+      `git commit`, `git merge`, or `git push`, and I never claim a change is
+      integrated before they say so.
    - A gate receipt whose `tree_hash` no longer matches the tree is stale, and I
      treat the acceptance as void: re-run the gate instead of weakening the
      proof.

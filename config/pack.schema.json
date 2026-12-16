@@ -131,12 +131,62 @@
       "type": "object",
       "properties": {
         "max_agents": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "string"
+          ],
           "minimum": 1
         },
         "pytest_workers_per_agent": {
           "type": "integer",
           "minimum": 1
+        },
+        "max_worktrees": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "agent_ram_mb": {
+          "type": "integer",
+          "minimum": 64
+        },
+        "hard_max_agents": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "supervisor": {
+      "type": "object",
+      "properties": {
+        "worker_command": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "reconciler_command": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "task_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "merge_gate": {
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -306,6 +356,17 @@
         "slot_wait_seconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "weighted": {
+          "type": "boolean"
+        },
+        "max_weight": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "memory_floor_mb": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false

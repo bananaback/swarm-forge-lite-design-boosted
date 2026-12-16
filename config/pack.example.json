@@ -113,8 +113,23 @@
     }
   },
   "concurrency": {
-    "max_agents": 4,
-    "pytest_workers_per_agent": 2
+    "max_agents": "auto",
+    "pytest_workers_per_agent": 2,
+    "max_worktrees": 32,
+    "agent_ram_mb": 350
+  },
+  "supervisor": {
+    "worker_command": [
+      "python3",
+      "tools/worker_entry.py"
+    ],
+    "reconciler_command": [
+      "python3",
+      "tools/reconcile.py"
+    ],
+    "batch_size": 8,
+    "task_timeout_seconds": 900,
+    "merge_gate": "full"
   },
   "thresholds": {
     "crap": 10,

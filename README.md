@@ -4,6 +4,13 @@ A pure-Python 3.11+ stdlib, role-based engineering pipeline you drop into any
 project. Zero daemons, zero third-party parser binaries. Ephemeral git
 worktrees, a hard cap on expensive work, and integration by ordinary git.
 
+The v4 high-concurrency upgrade adds an adaptive agent pool sized from live
+RAM/cgroup, disk, and CPU; a split control plane (`sf capacity`, `sf queue`,
+`sf run`, `sf integrate`) over stateless data-plane workers in MVCC worktrees
+branched from `swarm/<goal-id>`; an OCC batched merge train with binary-search
+bisect on semantic regressions; and tiered verification. `main` stays strictly
+operator-gated for one final merge.
+
 ```text
 operator
   -> planner-lead           preflight, Wave 0 design lock, disjoint scopes, dispatch
@@ -49,13 +56,60 @@ If you are an agent opening this pack for the first time:
 
 ## Parallel Waves
 
-Two pack mechanisms carry parallel work, and one ordinary git step lands it.
+The control plane sizes and schedules work; stateless data-plane workers write
+in MVCC worktrees; the merge train lands accepted commits on a staging branch,
+and one ordinary git step lands it on `main`.
 
 | Mechanism | Job | Command |
 |---|---|---|
+| Adaptive pool | size parallel agents from live RAM/cgroup, disk, and CPU | `sf capacity` |
 | Ephemeral worktree | isolate one worker's writes on local disk | `sf wb create <wb-id> --worktree [--base-ref <ref>]` |
-| Admission slot | cap the expensive work | automatic: every gate subprocess takes a pool slot |
-| Git integration | integrate the accepted tree | yours: commit, patch, cherry-pick, or fast-forward |
+| Atomic DAG queue | claim DAG tasks without races, critical-path first | `sf queue` |
+| Supervisor | drive the deterministic worker/reconciler loop | `sf run` |
+| Admission slot | cap expensive work; weighted by memory when enabled | automatic: every gate subprocess takes a pool slot |
+| OCC merge train | batch accepted commits onto `swarm/<goal-id>`; bisect regressions | `sf integrate` |
+| Final merge | land the staging branch on `main` | yours: ordinary git, once at the end |
+
+**Adaptive agent pool.** `sf capacity` measures live available RAM
+(cgroup-aware), free disk for worktrees, and CPU count, then reports the
+tightest bound together with `max_agents`, `active_agents`,
+`available_slots`, `limiting_factor`, `max_worktrees`, and
+`recommended_pytest_workers`. It honors `concurrency.agent_ram_mb` (default
+`350`), `concurrency.hard_max_agents` (default `64`),
+`concurrency.max_worktrees` (default `32`), and `admission.memory_floor_mb`
+(default `1500`). With `concurrency.max_agents: "auto"` the pool adapts to the
+live machine instead of thrashing past its memory or disk ceiling.
+
+**Split control plane and data plane.** The control plane owns coordination:
+`sf queue` stores a goal DAG under `<PACK>/tmp/queue/<goal-id>/` and lets
+workers race to claim ready tasks with an atomic POSIX `rename` (work
+stealing, critical-path priority), while `sf run` is the deterministic
+supervisor loop that dispatches workers and reconcilers over that DAG. The data
+plane is stateless workers, each in its own MVCC worktree branched from
+`swarm/<goal-id>`. Workers never share a checkout and never coordinate through
+a mutable file.
+
+**OCC batched merge train.** `sf integrate` checks out the staging branch
+`swarm/<goal-id>` in an isolated integration worktree beside the pack. It
+cherry-picks a batch of accepted workbench commits, runs the gate once for the
+whole batch, and on failure uses binary-search bisect delta debugging to isolate
+the culprit in `O(log K)` gate runs instead of re-running per commit. A semantic
+regression that appears only when two individually-green commits are combined
+(a write skew) is rejected and the maximal green subset stays on the staging
+branch. A conflicting cherry-pick is aborted, recorded, and skipped without
+stopping the batch. `main` is never touched by the train.
+
+**Tiered verification.** Each task is verified with `sf gate verify-task`
+(`lint`, `format_check`, smart-selected `unit`, `crap --changed`,
+`dry --changed`, plus `acceptance` with `--tag <t>`) and `sf arch check`.
+`sf gate full` runs once per integrated batch on `swarm/<goal-id>`, or
+standalone when verifying the final branch. Weighted memory-aware admission
+(`admission.weighted`, `max_weight`, `memory_floor_mb`) caps concurrent gate
+weight while preserving a free-memory floor. In swarm mode
+(`SWARM_SWARM_MODE=1`) per-agent test workers are flattened to one per gate so
+parallelism lives at the agent level, and the content-addressed per-file AST
+cache under `<PACK>/tmp/.cache/arch/` keeps repeated architecture scans cheap
+across worktrees.
 
 **Worktrees.** Each worker gets `<PACK PARENT>/.wt-<wb-id>`, a detached checkout created
 from a base ref and removed on cleanup. The workbench exports one environment in
@@ -92,12 +146,12 @@ file pinned to `<ARTIFACTS>/.coverage`; the native parallel route still gets
 `--parallel-mode` plus an automatic `coverage combine` before `lcov` for
 projects that need it.
 
-**Integration is yours.** The pack never merges, rebases, or pushes for you. A
-worktree is a detached checkout, so an accepted task is still just a tree on
-disk until the operator takes it: commit it on a branch you own, apply it as a
-patch, cherry-pick it, or fast-forward it — whichever fits the repository. That
-is the whole integration story: ordinary git, on your terms, with no extra state
-for the pack to keep.
+**Integration is yours, once.** The pack's merge train lands accepted tasks on
+the staging branch `swarm/<goal-id>`, and it never merges that branch into
+`main` or pushes anywhere. When the train is green, the operator lands the
+staging branch on `main` with ordinary git — fast-forward, merge, or patch —
+whichever fits the repository. That is the whole integration story: one
+operator-gated merge, on your terms.
 
 **Why worktrees.** Keeping every worker on one checkout means one gate run at a
 time, half-finished edits sitting in the tree the next worker gates, and
@@ -147,8 +201,9 @@ integrates the worktree's own commits with ordinary git.
 |---|---|
 | Warm up Planner-Lead | `planner-lead` checks `sf doctor`, reads the project, and listens |
 | "Plan this" | `planner-lead` runs `sf preflight`, locks Wave 0 (`design/`, specs, `.feature`, typed interfaces), and hands back the plan |
-| "go" | `planner-lead` creates one worktree per task (`sf wb create <wb-id> --worktree`) and dispatches |
-| Wave running | `builder` per task, then `verifier` per task; accepted trees are reported to you |
+| "go" | `planner-lead` sizes the pool (`sf capacity`), locks Wave 0 seams and the DAG, and dispatches via `sf queue` / `sf run` onto `swarm/<goal-id>` |
+| Wave running | `builder` per task in an MVCC worktree from `swarm/<goal-id>`, `verifier` runs `sf gate verify-task` per task; `sf integrate` batches commits onto the staging branch and `sf gate full` runs per batch |
+| Task finished | the operator reviews the staging branch and merges `swarm/<goal-id>` into `main` once |
 | Task finished → `"clean"` | `planner-lead` asks if further changes are needed or ready to clean up; on `"clean"`, runs `sf clean --all` |
 | "Fix this one thing" | `builder` (or the standalone `coder` → `test-reviewer` card), then `verifier` |
 | "Clean this up" | standalone `refactorer` → `architect` cards, or `builder` → `verifier` |
@@ -157,10 +212,11 @@ integrates the worktree's own commits with ordinary git.
 
 ## Design Rules
 
-1. **Isolate writes and cap work.** One ephemeral worktree per worker under
-   `<PACK PARENT>/.wt-<wb-id>`, one `fcntl` admission pool for gate
-   subprocesses. Parallel waves stay strictly disjoint on `write_scope`, and
-   integration is the operator's git step rather than a serialized pack command.
+1. **Isolate writes and cap work.** One ephemeral MVCC worktree per worker
+   under `<PACK PARENT>/.wt-<wb-id>`, an adaptive pool sized by `sf capacity`,
+   and an `fcntl` admission pool for gate subprocesses. The OCC merge train
+   lands accepted commits on `swarm/<goal-id>`; the operator performs the single
+   final merge into `main`.
 2. **Pure stdlib Python 3.11+ core.** Gherkin APS, CRAP, DRY, Clean
    Architecture scanning, workbenches, and the `sf` CLI run with zero external
    parser binaries.
@@ -208,11 +264,15 @@ config/pack.schema.json      config schema
 INSTALL.md                   agent and human install paths
 CONTRIBUTING.md              invariants and release process
 examples/design/             skeletons for a project's design folder
-tools/sf.py                  unified CLI (doctor, gate, spec, arch, preflight, init-docs, wb, brief, native, remote, clean, install, selftest, export-contract)
+tools/sf.py                  unified CLI (doctor, gate, spec, arch, preflight, init-docs, wb, brief, capacity, queue, integrate, run, native, remote, clean, install, selftest, export-contract)
 tools/README.md              exact CLI commands and threshold contracts
 tools/design/README.md       spec shape and design surface
 tools/workbench.py           per-worker workbenches and ephemeral worktrees
 tools/slots.py               fcntl admission slots for gate subprocesses
+tools/capacity.py            adaptive agent-pool sizing from live RAM, disk, and CPU
+tools/task_queue.py          POSIX atomic work-stealing DAG queue (sf queue)
+tools/integrate.py           OCC batched merge train onto swarm/<goal-id> (sf integrate)
+tools/supervisor.py          deterministic supervisor loop over a goal DAG (sf run)
 tools/preflight.py           pre-dispatch drift, base health, and storage guard
 tools/export_contract.py     neutral repo-native quality contract exporter
 tools/init_docs.py           tracked AGENTS.md and PROJECT.md writer

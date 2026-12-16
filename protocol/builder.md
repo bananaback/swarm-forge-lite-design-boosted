@@ -27,9 +27,15 @@ need. The task itself comes in the planner's dispatch message, with its explicit
 `../PROJECT.md`, this card, and `../config/pack.local.json` (never touching
 tracked `config/pack.json`).
 
-I work inside my own ephemeral worktree (`<PACK PARENT>/.wt-<wb-id>`), created
-with `sf wb create <wb-id> --worktree`. `SWARM_WORKDIR` points at it, so every
-gate runs there and the main checkout stays untouched. Touching C/C++/GPU/media
+I work inside my own ephemeral MVCC worktree (`<PACK PARENT>/.wt-<wb-id>`),
+branched from the staging branch `swarm/<goal-id>` and created with
+`sf wb create <wb-id> --worktree --base-ref swarm/<goal-id>`.
+`SWARM_WORKDIR` points at it, so every gate runs there and the main checkout
+stays untouched. I use `sf gate fast` for the hot loop and
+`sf gate verify-task` for the per-task pre-commit tier (add `--tag <t>` for
+tagged acceptance). In swarm mode (`SWARM_SWARM_MODE=1`) test workers flatten to
+one per gate — parallelism lives at the agent level, so I leave worker counts
+alone. I never touch the configured `protected_paths`. Touching C/C++/GPU/media
 plugin files (`native_mode` in the brief)? I pull in
 [native-plugin.md](native-plugin.md) for the build, sanitizer, and soak
 expectations.
@@ -41,11 +47,14 @@ expectations.
    not evidence yet.
 2. **Minimal green.** Just enough clean code to pass it. No speculative
    parameters, no "while I'm here" behavior, no commented-out scaffolding.
-3. **`sf gate fast`.** Lint, format check, the smart-selected unit subset,
-   changed CRAP, changed DRY — under three seconds:
+3. **`sf gate fast` / `sf gate verify-task`.** Lint, format check, the
+   smart-selected unit subset, changed CRAP, changed DRY — under three seconds
+   (`verify-task` is the same per-task tier plus optional `--tag <t>`
+   acceptance; `SWARM_SWARM_MODE=1` flattens test workers):
 
    ```sh
    PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate fast
+   PACK_PROJECT=<project> SWARM_WB=<wb-id> python3 $PACK/tools/sf.py gate verify-task [--tag <t>]
    ```
 
    Under three seconds means I can afford to run it after *every* tiny step,

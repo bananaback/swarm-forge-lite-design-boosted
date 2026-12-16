@@ -7,6 +7,10 @@ python3 tools/sf.py spec check [--project <p>]
 python3 tools/sf.py arch <command...>
 python3 tools/sf.py wb <command...>
 python3 tools/sf.py brief <command...>
+python3 tools/sf.py capacity [--project <p>] [--json]
+python3 tools/sf.py queue <init|load|add|claim|complete|land|requeue|fail|status|clean> ...
+python3 tools/sf.py integrate <init|commit-wb|train|status|clean> ...
+python3 tools/sf.py run [--project <p>] [--json]
 python3 tools/sf.py native <check|audit|parse|abi|soak|run|arch> ...
 python3 tools/sf.py remote <list|probe|exec> ...
 python3 tools/sf.py clean [--project <p>] [--all] [--force] [--dry-run]
@@ -56,6 +60,22 @@ DELEGATED: dict[str, tuple[Path, str]] = {
     ),
     "wb": (PACK / "tools" / "workbench.py", "Manage isolated agent workbenches"),
     "brief": (PACK / "tools" / "brief.py", "Generate compact agent briefs"),
+    "capacity": (
+        PACK / "tools" / "capacity.py",
+        "Compute adaptive agent pool capacity from live RAM, disk, and CPU",
+    ),
+    "queue": (
+        PACK / "tools" / "task_queue.py",
+        "Manage POSIX atomic work-stealing DAG task queues",
+    ),
+    "integrate": (
+        PACK / "tools" / "integrate.py",
+        "Run MVCC/OCC speculative batched merge train onto swarm/<goal-id>",
+    ),
+    "run": (
+        PACK / "tools" / "supervisor.py",
+        "Run deterministic supervisor loop over a goal DAG",
+    ),
     "native": (
         PACK / "tools" / "native",
         "Run optional C++/CUDA/GStreamer native checks, soak, and parsers",
@@ -84,7 +104,9 @@ STALE_PATTERNS = (
 )
 
 #: Directories under ``tmp/`` that are tool state, never a project's scratch.
-TOOL_TMP_ENTRIES = frozenset({"wb", "wt", ".slots", ".cache", "latest", "uvcache"})
+TOOL_TMP_ENTRIES = frozenset(
+    {"wb", "wt", ".slots", ".cache", "latest", "queue", "uvcache"}
+)
 
 TOP_HELP = """\
 usage: sf.py [-h] [--project PROJECT] <command> [args...]
@@ -100,6 +122,10 @@ commands:
   init-docs Write tracked AGENTS.md and PROJECT.md into a project
   wb        Manage isolated agent workbenches
   brief     Generate compact agent briefs
+  capacity  Compute adaptive agent pool capacity from live RAM, disk, and CPU
+  queue     Manage POSIX atomic work-stealing DAG task queues
+  integrate Run MVCC/OCC speculative batched merge train onto swarm/<goal-id>
+  run       Run deterministic supervisor loop over a goal DAG
   native    Run optional C++/CUDA/GStreamer native checks, soak, arch, and parsers
   remote    Probe or run optional commands on a configured remote GPU target
   clean     Remove stale scratch under tmp/ plus workbenches

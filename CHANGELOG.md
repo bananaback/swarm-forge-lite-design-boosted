@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 — 2026-12-16
+
+### Added
+- Adaptive agent pool sizing (`tools/capacity.py`, `sf capacity`): measures live RAM/cgroup, free disk, and CPU to recommend `max_agents`, `max_worktrees`, and test workers; `concurrency.max_agents: "auto"` adapts the pool to the machine.
+- POSIX atomic work-stealing DAG queue (`tools/task_queue.py`, `sf queue`) and deterministic supervisor loop (`tools/supervisor.py`, `sf run`) as the split control plane over stateless data-plane workers in MVCC worktrees branched from `swarm/<goal-id>`.
+- OCC batched merge train (`tools/integrate.py`, `sf integrate`) with binary-search bisect delta debugging on semantic write-skew regressions onto the staging branch `swarm/<goal-id>`; `main` stays strictly operator-gated for one final merge.
+- Tiered verification (`sf gate verify-task [--tag <t>]` per task, `sf gate full` once per integrated batch), weighted memory-aware admission (`admission.weighted`, `max_weight`, `memory_floor_mb`), flattened test workers in swarm mode (`SWARM_SWARM_MODE=1`), and a content-addressed per-file AST cache (`tools/arch/cache.py`).
+- Schema support for `"auto"` `concurrency.max_agents`, `max_worktrees`, `agent_ram_mb`, `hard_max_agents`, weighted admission keys, and the top-level `supervisor` block, with updated `config/pack.example.json`, `sf` CLI help/tmp entries, role briefs, and v4 protocol/README guidance.
+
 ## 0.4.0 — 2026-12-02
 
 ### Added

@@ -46,22 +46,25 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
     "planner-lead": {
         "boundaries": [
             "Own the specs, the design policy, and the plan; edit zero project source or tests.",
-            "Keep parallel tasks strictly disjoint on write_scope; one worktree per task.",
+            "Query `sf capacity` to size the adaptive pool; lock Wave 0 seams and the task DAG.",
+            "Dispatch via `sf queue` / `sf run` onto the `swarm/<goal-id>` staging branch; the operator merges `main` once at the end.",
+            "Keep parallel tasks strictly disjoint on write_scope; one MVCC worktree per task.",
             "Never run git commit or git push.",
         ],
         "done_when": [
-            "`spec check` exits 0 and the plan covers scope, risks, and verification.",
             "`sf.py spec check` exits 0 and the dispatch names scope, risks, and verification.",
+            "The capacity-sized DAG is loaded into `sf queue` and Wave 0 seams are locked.",
         ],
     },
     "builder": {
         "boundaries": [
             "Own the whole inner loop: red test first, minimal green, then sculpt.",
+            "Work in an MVCC worktree from `swarm/<goal-id>`; never touch protected paths.",
             "Edit ONLY write_scope + test_scope; one statement per line; no comments.",
             "Sculpt in place (worst CRAP <= 10.0, DRY < 0.82); never commit or push.",
         ],
         "done_when": [
-            "`gate fast` exits 0 under 3s on the narrowed unit subset.",
+            "`sf gate fast` / `sf gate verify-task` exit 0 (flattened workers in swarm mode).",
             "Worst changed CRAP <= 10.0, changed DRY < 0.82, properties you claim exist.",
         ],
     },
@@ -72,8 +75,8 @@ ROLE_RULES: dict[str, dict[str, list[str]]] = {
             "No behavior changes, no refactors, no commits -- findings and one receipt.",
         ],
         "done_when": [
-            "`gate full` and `arch check` exit 0 (add `native arch` for C/C++).",
-            "Record the verdict with the reviewer receipt: accept or reject.",
+            "Per task: `sf gate verify-task [--tag <t>]` + `sf arch check` exit 0 (add `native arch` for C/C++).",
+            "Batched `sf gate full` passes on `swarm/<goal-id>` (or standalone on the final branch); record accept or reject.",
         ],
     },
     "coder": {
