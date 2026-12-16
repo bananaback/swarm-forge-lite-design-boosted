@@ -21,8 +21,8 @@ PACK = Path(__file__).resolve().parents[1]
 
 
 def _load_queue_module():
-    """Load tools/queue.py without clashing with the stdlib ``queue`` module."""
-    path = PACK / "tools" / "queue.py"
+    """Load tools/task_queue.py."""
+    path = PACK / "tools" / "task_queue.py"
     spec = importlib.util.spec_from_file_location("sf_queue_under_test", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

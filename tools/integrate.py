@@ -508,13 +508,13 @@ def commit_workbench(
 
 
 def _load_queue_tool(pack: Path | None = None):
-    """Lazily load ``tools/queue.py`` without ever shadowing the stdlib queue."""
-    existing = sys.modules.get("queue")
+    """Lazily load ``tools/task_queue.py``."""
+    existing = sys.modules.get("task_queue")
     if existing is not None and hasattr(existing, "list_state"):
         return existing
-    candidates = [_TOOLS / "queue.py"]
+    candidates = [_TOOLS / "task_queue.py"]
     if pack is not None:
-        candidates.append(Path(pack) / "tools" / "queue.py")
+        candidates.append(Path(pack) / "tools" / "task_queue.py")
     for queue_path in candidates:
         if not queue_path.is_file():
             continue
@@ -532,16 +532,16 @@ def _load_queue_tool(pack: Path | None = None):
             spec.loader.exec_module(module)
             return module
     try:
-        import queue as queue_tool  # type: ignore[no-redef]
+        import task_queue as queue_tool
     except ImportError as error:
         raise IntegrateError(
-            "tools/queue.py is required when run_merge_train is called without "
+            "tools/task_queue.py is required when run_merge_train is called without "
             "explicit items"
         ) from error
     if not hasattr(queue_tool, "list_state"):
         raise IntegrateError(
-            "tools/queue.py is not available (or does not define list_state); "
-            "pass items explicitly or install the queue tool"
+            "tools/task_queue.py is not available (or does not define list_state); "
+            "pass items explicitly or install the task_queue tool"
         )
     return queue_tool
 

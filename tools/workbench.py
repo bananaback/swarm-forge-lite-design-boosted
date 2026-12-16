@@ -941,6 +941,7 @@ def resolve_env_map(
     )
 
     isolated_venv = bool(meta.get("isolated_venv"))
+    shared_venv: Path | None = None
     if isolated_venv:
         venv_dir = (wdir / "venv").resolve()
         env["VIRTUAL_ENV"] = str(venv_dir)
@@ -991,28 +992,37 @@ def resolve_env_map(
             else os.pathsep.join(extra_paths)
         )
 
-    # Prevent editable-install poisoning of the shared venv: the tree the
-    # workbench actually points at must be first on PYTHONPATH.  Preserve any
-    # existing path (base_env and/or project gate_env) without duplicating the
-    # workdir when the caller already exported it.
-    py_entries: list[str] = []
-
-    def _add_pythonpath(raw_value: object) -> None:
-        for part in str(raw_value or "").split(os.pathsep):
-            if part and part not in py_entries:
-                py_entries.append(part)
-
-    _add_pythonpath(env.get("SWARM_WORKDIR", ""))
+    # Prevent editable-install poisoning of a shared/isolated venv: when a venv
+    # or explicit PYTHONPATH or swarm mode is active, prepend SWARM_WORKDIR so
+    # worktrees never silently import the main checkout via an editable .pth.
     project_gate_env = entry.get("gate_env") or {}
-    if isinstance(project_gate_env, dict) and project_gate_env.get("PYTHONPATH"):
-        _add_pythonpath(
-            _expand_token(
-                str(project_gate_env["PYTHONPATH"]), pack, project_root, gates
-            )
-        )
-    _add_pythonpath(source.get("PYTHONPATH", ""))
-    if py_entries:
-        env["PYTHONPATH"] = os.pathsep.join(py_entries)
+    project_py = (
+        str(project_gate_env.get("PYTHONPATH") or "")
+        if isinstance(project_gate_env, dict)
+        else ""
+    )
+    source_py = str(source.get("PYTHONPATH", "") or "")
+    swarm_mode = str(source.get("SWARM_SWARM_MODE", "")).strip() == "1"
+    if (
+        isolated_venv
+        or shared_venv is not None
+        or project_py
+        or source_py
+        or swarm_mode
+    ):
+        py_entries: list[str] = []
+
+        def _add_pythonpath(raw_value: object) -> None:
+            for part in str(raw_value or "").split(os.pathsep):
+                if part and part not in py_entries:
+                    py_entries.append(part)
+
+        _add_pythonpath(env.get("SWARM_WORKDIR", ""))
+        if project_py:
+            _add_pythonpath(_expand_token(project_py, pack, project_root, gates))
+        _add_pythonpath(source_py)
+        if py_entries:
+            env["PYTHONPATH"] = os.pathsep.join(py_entries)
     if tc.get("cxx"):
         env["CXX"] = _expand_token(str(tc["cxx"]), pack, project_root, gates)
     if tc.get("cmake"):
