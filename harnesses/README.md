@@ -1,0 +1,36 @@
+# Coding Harnesses
+
+This directory is the coordinator-side abstraction layer for external coding
+harnesses. Core SwarmForge (`constitution.md`, `protocol/`, `tools/`) stays
+strictly host-neutral so any agent runner can follow the discipline; `harnesses/`
+holds optional per-harness runbooks, config overlays, and stream helpers for
+coordinating worker teams in a fresh session without re-explaining setup from
+scratch.
+
+## Available Harnesses
+
+| Harness | Guide | Overlays & Scripts |
+|---|---|---|
+| DeepSeek Harness (`dsh`) | [deepseek-harness.md](deepseek-harness.md) | `patches/dsh-low-effort.patch.yml`, `patches/dsh-high-effort.patch.yml`, `scripts/format_dsh_stream.py` |
+
+## Shared Orchestration Discipline
+
+1. **Pre-flight the harness profile first.** Verify the headless profile, exact
+   pinned model variant, and cache-affinity plugin before dispatching workers.
+2. **Size waves conservatively.** Check `python3 tools/sf.py capacity --json` so
+   parallel workers stay inside live memory, disk, and rate limits.
+3. **Isolate writers (`Beta = 0`).** Give each writer its own `.wt-<id>` git
+   worktree and strictly disjoint `write_scope` / `test_scope`. Read-only
+   reviewers/verifiers can share a clean checkout or verified worktree.
+4. **Stream live observability.** Always run workers with structured JSON event
+   streaming piped through the harness formatter so thinking, tool calls,
+   visible output, and token/cache usage stay visible on terminal and logs.
+5. **Integrate and re-verify once.** Cherry-pick accepted commits in order,
+   remove temporary worktrees, and run `python3 tools/selftest.py` (or the
+   project's tier gate).
+
+## Adding Another Harness
+
+Add `<harness-id>.md` alongside any needed `patches/` overlays and pure-stdlib
+`scripts/` helpers, then register it in the table above. Keep `README.md`
+(repository root), `constitution/`, and `protocol/` completely host-neutral.

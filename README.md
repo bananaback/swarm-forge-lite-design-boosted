@@ -50,6 +50,9 @@ the task directly:
 5. Resolve project config from `config/pack.local.json` with `SWARM_CONFIG`,
    project-root `.swarmforge.json` layering, and a read-only legacy
    `config/pack.json` fallback. Never edit the tracked legacy file.
+6. If dispatching external CLI workers, read [harnesses/README.md](harnesses/README.md)
+   and the matching runner guide under `harnesses/` for profile, caching, and
+   stream-observability setup.
 
 ## Architecture & Dual Modes
 
@@ -227,6 +230,7 @@ Vault Mode this export is refused unless `--force` is passed.
 constitution.md              entry point
 constitution/articles/       engineering, workflow, communication
 protocol/                    role pipeline and role cards
+harnesses/                   optional per-harness runner guides, overlays, and stream helpers
 config/pack.example.json     config template (live wiring: config/pack.local.json)
 tools/sf.py                  unified CLI
 tools/capacity.py            adaptive pool sizing
