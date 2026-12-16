@@ -22,6 +22,7 @@ python3 tools/sf.py selftest [--gates] [--coverage]
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
 import shutil
 import subprocess
@@ -113,6 +114,28 @@ TOOL_TMP_ENTRIES = frozenset(
     {"wb", "wt", ".slots", ".cache", "latest", "queue", "uvcache"}
 )
 
+VALID_COMMANDS = (
+    "doctor",
+    "gate",
+    "spec",
+    "arch",
+    "preflight",
+    "init-docs",
+    "wb",
+    "brief",
+    "capacity",
+    "queue",
+    "integrate",
+    "run",
+    "native",
+    "remote",
+    "clean",
+    "install",
+    "vault",
+    "selftest",
+    "export-contract",
+)
+
 TOP_HELP = """\
 usage: sf.py [-h] [--project PROJECT] <command> [args...]
 
@@ -140,6 +163,11 @@ commands:
   export-contract Write the neutral repo-native quality contract into a project
 
 Run `sf.py <command> --help` for subcommand options.
+
+quick order:
+  1. install:   python3 tools/sf.py install inspect --root <project> && python3 tools/sf.py install apply --root <project> --name <p> --sidecar
+  2. workbench: python3 tools/sf.py wb create <wb-id> --project <p> --worktree && python3 tools/sf.py brief builder --project <p> --wb <wb-id>
+  3. deliver:   python3 tools/sf.py queue init <goal-id> --project <p> && python3 tools/sf.py integrate init <goal-id> --project <p>
 """
 
 
@@ -492,7 +520,19 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_clean(rest)
     if command in DELEGATED:
         return _delegate(command, rest)
-    print(f"sf: unknown command {command!r}\n\n{TOP_HELP}", file=sys.stderr)
+    matches = difflib.get_close_matches(
+        command, VALID_COMMANDS, n=2, cutoff=0.45
+    )
+    hint = f" (did you mean: {', '.join(matches)}?)" if matches else ""
+    print(
+        packconfig.format_cli_error(
+            "sf",
+            f"unknown command {command!r}{hint}",
+            expected="one of: " + ", ".join(VALID_COMMANDS),
+            next_cmd="python3 tools/sf.py --help",
+        ),
+        file=sys.stderr,
+    )
     return 2
 
 

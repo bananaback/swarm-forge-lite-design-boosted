@@ -324,26 +324,46 @@ def _has_dir_with_suffix(directory: Path, suffix: str) -> bool:
         return False
 
 
+def _probe_artifact_paths(root: Path, prefix: str = "") -> list[str]:
+    """Probe known SwarmForge paths directly under *root* (no recursion)."""
+    found: list[str] = []
+    for rel in (
+        "design/policy.json",
+        "design/overlay.json",
+        "design/runtime.json",
+        ".swarmforge.json",
+    ):
+        if (root / rel).is_file():
+            found.append(f"{prefix}{rel}")
+    if _has_dir_with_suffix(root / "docs" / "specs", ".md"):
+        found.append(f"{prefix}docs/specs/*.md")
+    if _has_dir_with_suffix(root / "tests" / "features", ".feature"):
+        found.append(f"{prefix}tests/features/*.feature")
+    return found
+
+
 def detect_artifact_mode(top: Path, pack: Path, name: str) -> dict:
     """Shallow O(1) mode classifier (in-repo / hybrid / sidecar).
 
-    Probes only known top-level SwarmForge paths; never walks subtrees like
-    ``node_modules`` or ``.venv``.
+    Probes known top-level SwarmForge paths and the same paths one level down
+    in immediate non-skipped child directories (one service per child); never
+    walks deep subtrees like ``node_modules`` or ``.venv``.
     """
     detected: list[str] = []
     if top.is_dir():
-        for rel in (
-            "design/policy.json",
-            "design/overlay.json",
-            "design/runtime.json",
-            ".swarmforge.json",
-        ):
-            if (top / rel).is_file():
-                detected.append(rel)
-        if _has_dir_with_suffix(top / "docs" / "specs", ".md"):
-            detected.append("docs/specs/*.md")
-        if _has_dir_with_suffix(top / "tests" / "features", ".feature"):
-            detected.append("tests/features/*.feature")
+        detected.extend(_probe_artifact_paths(top))
+        for child in sorted(top.iterdir()):
+            if not child.is_dir():
+                continue
+            if (
+                child.name.startswith(".")
+                or child.name in _SKIP_SCAN_DIRS
+                or _is_pack_path(child)
+            ):
+                continue
+            detected.extend(
+                _probe_artifact_paths(child, prefix=f"{child.name}/")
+            )
 
     vault = (Path(pack) / "local" / "vault" / name) if name else None
     sidecar_exists = bool(

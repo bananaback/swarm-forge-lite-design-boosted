@@ -129,6 +129,26 @@ class BriefError(RuntimeError):
     """Raised when a brief cannot be resolved from the pack config."""
 
 
+class _BriefArgumentParser(argparse.ArgumentParser):
+    """Argparse parser that turns usage errors into self-correcting guidance."""
+
+    def error(self, message: str) -> None:
+        roles = ", ".join(ROLES)
+        print(
+            packconfig.format_cli_error(
+                "brief",
+                message,
+                expected=f"valid role for brief: {roles}",
+                next_cmd=(
+                    "python3 tools/sf.py brief builder --project <p> "
+                    "--wb <wb-id>"
+                ),
+            ),
+            file=sys.stderr,
+        )
+        self.exit(2)
+
+
 def _resolve_context(
     pack: Path,
     *,
@@ -428,15 +448,57 @@ def build_brief(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _BriefArgumentParser(
         prog="brief.py",
         description="Generate compact (~1.5k-2k token) role packets.",
+        epilog=(
+            "examples:\n"
+            "  python3 tools/sf.py brief builder --project <p> --wb <wb-id>\n"
+            "  python3 tools/sf.py brief verifier --project <p> --wb <wb-id> --json\n"
+            "  python3 tools/sf.py brief planner-lead --project <p>"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("role", choices=ROLES, help="target SwarmForge role")
     parser.add_argument("--project", default="", help="project name override")
     parser.add_argument("--wb", default="", help="workbench id override")
     parser.add_argument("--json", action="store_true", help="output JSON")
     return parser
+
+
+def _format_brief_error(error: BaseException) -> str:
+    text = str(error)
+    lower = text.lower()
+    roles = ", ".join(ROLES)
+    if "unknown role" in lower:
+        expected = f"valid role for brief: {roles}"
+    elif "unknown project" in lower or "no project selected" in lower:
+        expected = (
+            "existing project selected for brief: pass --project <p> or set "
+            "PACK_PROJECT"
+        )
+    elif "workbench" in lower:
+        expected = (
+            "existing workbench for brief: pass --wb <wb-id> or create it "
+            "with sf wb create"
+        )
+    elif "config" in lower:
+        expected = (
+            "readable pack config for brief: config/pack.local.json or "
+            "config/pack.json"
+        )
+    else:
+        expected = f"valid brief request (roles for brief: {roles})"
+    if roles not in expected:
+        expected = f"{expected}; roles for brief: {roles}"
+    return packconfig.format_cli_error(
+        "brief",
+        text,
+        expected=expected,
+        next_cmd=(
+            "python3 tools/sf.py brief builder --project <p> --wb <wb-id>"
+        ),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -450,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
             wb_id=args.wb,
         )
     except BriefError as error:
-        print(f"brief: {error}", file=sys.stderr)
+        print(_format_brief_error(error), file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(result, indent=2))

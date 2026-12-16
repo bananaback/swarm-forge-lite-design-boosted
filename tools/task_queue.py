@@ -45,6 +45,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+PACK = Path(__file__).resolve().parents[1]
+_SHARED = PACK / "tools" / "shared"
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
+
+import packconfig
+
 STATES = ("pending", "ready", "active", "merge_queue", "landed", "failed")
 
 
@@ -419,6 +426,10 @@ def claim_next(pack: Path, goal_id: str, *, worker: str = "") -> dict | None:
     """Atomically claim the highest critical-path ready task, or None."""
     goal = validate_id(goal_id, "goal_id")
     qdir = queue_dir(pack, goal)
+    if not (qdir / "goal.json").is_file():
+        raise QueueError(
+            f"queue for goal {goal!r} is not initialized: missing {qdir / 'goal.json'}"
+        )
     all_tasks = _all_tasks(pack, goal)
     try:
         depths = compute_critical_depths(all_tasks)
@@ -738,9 +749,6 @@ def _extract_global_flags(argv: list[str]) -> tuple[Path, bool, list[str]]:
     return pack, as_json, cleaned
 
 
-PACK = Path(__file__).resolve().parents[1]
-
-
 def _resolve_goal(args: argparse.Namespace) -> str:
     goal = getattr(args, "goal_id", None) or getattr(args, "goal_opt", None)
     if not goal:
@@ -858,9 +866,106 @@ def _emit(result: Any, as_json: bool, text: str) -> None:
         print(text)
 
 
+_QUEUE_LIFECYCLE = (
+    "ready/ -> claim -> active/ -> complete -> merge_queue/ -> land -> landed/"
+)
+_QUEUE_TASK_SCHEMA = (
+    '[{"id": "T01", "title": "...", "write_scope": [...], '
+    '"test_scope": [...], "depends_on": []}]'
+)
+
+
+def _task_current_state(pack: Path, goal_id: str, task_id: str) -> str:
+    if not goal_id or not task_id:
+        return ""
+    try:
+        qdir = queue_dir(pack, goal_id)
+    except QueueError:
+        return ""
+    for state in STATES:
+        if (qdir / state / f"{task_id}.json").is_file():
+            return state
+    return ""
+
+
+def _format_queue_error(
+    pack: Path,
+    command: str,
+    goal_id: str,
+    task_id: str,
+    error: BaseException,
+) -> str:
+    text = str(error)
+    lower = text.lower()
+    if command == "load" and (
+        "json" in lower
+        or "task_id" in lower
+        or (
+            "task" in lower
+            and any(word in lower for word in ("object", "list", "invalid", "must be"))
+        )
+        or "must be" in lower
+    ):
+        return packconfig.format_cli_error(
+            "queue",
+            text,
+            expected=f"valid task list JSON matching schema: {_QUEUE_TASK_SCHEMA}",
+            next_cmd=(
+                "fix the task list JSON and re-run "
+                "python3 tools/sf.py queue load <goal-id> <file>"
+            ),
+        )
+    if goal_id:
+        try:
+            qdir = queue_dir(pack, goal_id)
+        except QueueError:
+            qdir = None
+        if qdir is not None and not (qdir / "goal.json").is_file():
+            return packconfig.format_cli_error(
+                "queue",
+                text,
+                expected="initialized queue directory for <goal-id>",
+                next_cmd=(
+                    "python3 tools/sf.py queue init <goal-id> --project <p>"
+                ),
+            )
+    if (
+        command in ("complete", "land")
+        or "is not in active/" in text
+        or "is not in merge_queue/" in text
+    ):
+        current = _task_current_state(pack, goal_id, task_id)
+        needed = (
+            "active/"
+            if command == "complete" or "is not in active/" in text
+            else "merge_queue/"
+        )
+        state_note = f"current state: {current}/; " if current else ""
+        expected = (
+            f"task in {needed} before `{command or 'transition'}` "
+            f"({state_note}lifecycle: {_QUEUE_LIFECYCLE})"
+        )
+        return packconfig.format_cli_error(
+            "queue",
+            text,
+            expected=expected,
+            next_cmd="python3 tools/sf.py queue status <goal-id> --project <p>",
+        )
+    return packconfig.format_cli_error(
+        "queue",
+        text,
+        expected="valid queue operation and task record",
+        next_cmd="python3 tools/sf.py queue --help",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
+    pack = Path(PACK)
+    command = ""
+    goal = ""
+    task_id = ""
     try:
         pack, as_json, cleaned = _extract_global_flags(raw)
         args = parser.parse_args(cleaned)
@@ -937,6 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "complete":
             goal = _resolve_goal(args)
+            task_id = args.task_id
             sha = args.commit_sha
             if sha is None:
                 sha = args.commit_sha_pos or ""
@@ -953,6 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "land":
             goal = _resolve_goal(args)
+            task_id = args.task_id
             sha = args.landed_sha
             if sha is None:
                 sha = args.landed_sha_pos or ""
@@ -967,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "requeue":
             goal = _resolve_goal(args)
+            task_id = args.task_id
             result = requeue_task(
                 pack,
                 goal,
@@ -979,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if command == "fail":
             goal = _resolve_goal(args)
+            task_id = args.task_id
             result = fail_task(pack, goal, args.task_id, reason=args.reason)
             _emit(result, as_json, f"failed {result['task_id']}")
             return 0
@@ -1008,10 +1117,16 @@ def main(argv: list[str] | None = None) -> int:
 
         raise QueueError(f"unknown command {command!r}")
     except QueueError as error:
-        print(f"queue: {error}", file=sys.stderr)
+        print(
+            _format_queue_error(pack, command, goal, task_id, error),
+            file=sys.stderr,
+        )
         return 1
     except (OSError, ValueError) as error:
-        print(f"queue: {error}", file=sys.stderr)
+        print(
+            _format_queue_error(pack, command, goal, task_id, error),
+            file=sys.stderr,
+        )
         return 1
 
 

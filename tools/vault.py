@@ -1756,6 +1756,77 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_vault_error(command: str, error: BaseException) -> str:
+    text = str(error)
+    lower = text.lower()
+    if "sidecar_root is unset" in lower or "not in sidecar mode" in lower:
+        expected = "project configured with sidecar_root (--sidecar)"
+        next_cmd = (
+            "python3 tools/sf.py install apply --root <project> "
+            "--name <p> --sidecar"
+        )
+    elif (
+        "--ack" in text
+        or "rubber-stamp" in lower
+        or "unresolved code_drift" in lower
+        or "unresolved history_diverged" in lower
+    ):
+        expected = "inspected drift and reconciled vault before marking"
+        next_cmd = (
+            "python3 tools/sf.py vault sync --diff && "
+            "python3 tools/sf.py vault sync --mark --verify --ack \"<summary>\""
+        )
+    elif "leak" in lower:
+        expected = (
+            "clean target repo with zero sidecar/feature leaks "
+            "(remove leaked files from the app repo)"
+        )
+        next_cmd = "python3 tools/sf.py vault audit"
+    elif (
+        "arch check failed" in lower
+        or "spec check failed" in lower
+        or "requires tools/sf.py" in lower
+    ):
+        expected = "green sf arch check and sf spec check on HEAD"
+        next_cmd = (
+            "python3 tools/sf.py arch check && "
+            "python3 tools/sf.py spec check"
+        )
+    elif command == "init" or "project name" in lower or "vault path" in lower or "git init" in lower:
+        expected = (
+            "valid project name and writable vault directory for vault: "
+            "non-empty, no whitespace, no path separators, no '..', no leading '.'"
+        )
+        next_cmd = "python3 tools/sf.py vault init <project>"
+    elif "unknown project" in lower:
+        expected = (
+            "project configured for vault: pass --project <p> matching "
+            "config/pack.local.json"
+        )
+        next_cmd = "python3 tools/sf.py install inspect --root <project>"
+    elif "not a git repository" in lower:
+        expected = "project_root inside a git repository for vault"
+        next_cmd = "python3 tools/sf.py install inspect --root <project>"
+    elif "base_ref" in lower:
+        expected = "valid git base_ref for vault (default HEAD)"
+        next_cmd = "git -C <project> rev-parse --verify HEAD"
+    elif command == "sync" or "pack config" in lower or "cannot read" in lower:
+        expected = (
+            "readable pack config and sidecar project for vault: "
+            "config/pack.local.json or config/pack.json"
+        )
+        next_cmd = (
+            "python3 tools/sf.py install apply --root <project> "
+            "--name <p> --sidecar"
+        )
+    else:
+        expected = ""
+        next_cmd = "python3 tools/sf.py vault --help"
+    return packconfig.format_cli_error(
+        "vault", text, expected=expected, next_cmd=next_cmd
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     try:
@@ -1779,7 +1850,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
         except VaultError as error:
-            print(f"vault: {error}", file=sys.stderr)
+            print(_format_vault_error("init", error), file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(result, indent=2))
@@ -1809,7 +1880,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_diff=args.diff,
             )
         except (VaultError, packconfig.ConfigError) as error:
-            print(f"vault: {error}", file=sys.stderr)
+            print(_format_vault_error("sync", error), file=sys.stderr)
             return 1
         synced = result["status"] == "synced" or (
             args.mark and result["status"] == "marked"
@@ -1872,8 +1943,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = audit_repo_zero_leak(PACK, project=args.project)
             code = 0 if result["ok"] else 1
+            if not result["ok"]:
+                leaks = ", ".join(str(item) for item in result.get("leaks") or [])
+                print(
+                    packconfig.format_cli_error(
+                        "vault",
+                        f"sidecar leak(s) found in target repo: {leaks or '(unknown)'}",
+                        expected=(
+                            "clean target repo with zero sidecar/feature leaks "
+                            "(remove leaked files from the app repo)"
+                        ),
+                        next_cmd="python3 tools/sf.py vault audit",
+                    ),
+                    file=sys.stderr,
+                )
     except (VaultError, packconfig.ConfigError) as error:
-        print(f"vault: {error}", file=sys.stderr)
+        print(_format_vault_error(args.command, error), file=sys.stderr)
         return 1
 
     if args.json:

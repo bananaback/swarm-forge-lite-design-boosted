@@ -49,6 +49,7 @@ for _candidate in (_TOOLS / "shared", _TOOLS):
         sys.path.insert(0, str(_candidate))
 
 import gate
+import packconfig
 import preflight
 import workbench
 
@@ -784,6 +785,11 @@ def run_merge_train(
     project_name, _entry, _project_root, _git_root = _resolve_project(pack, project)
 
     if not _is_worktree_on_branch(wt_path, branch):
+        if items is None:
+            raise IntegrateError(
+                f"staging branch {branch} and integration worktree {wt_path} "
+                "are not initialized; run integrate init first"
+            )
         init_staging(pack, clean_id, project=project_name)
 
     queue_tool = None
@@ -1099,9 +1105,73 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_integrate_error(goal_id: str, error: BaseException) -> str:
+    text = str(error)
+    lower = text.lower()
+    goal = goal_id or "<goal-id>"
+    if (
+        "staging" in lower
+        or "swarm/" in lower
+        or "integration worktree" in lower
+        or "not initialized" in lower
+    ) and ("not initialized" in lower or "not created" in lower or "not found" in lower or "missing" in lower):
+        return packconfig.format_cli_error(
+            "integrate",
+            text,
+            expected="initialized staging branch swarm/<goal-id> and its integration worktree",
+            next_cmd=(
+                f"python3 tools/sf.py integrate init {goal} --project <p>"
+            ),
+        )
+    if "sidecar" in lower and "leak" in lower:
+        return packconfig.format_cli_error(
+            "integrate",
+            text,
+            expected=(
+                "no leaked sidecar paths (specs/design/features live in "
+                "sidecar_root, never in project_root); run sf vault audit"
+            ),
+            next_cmd="python3 tools/sf.py vault audit",
+        )
+    if "protected path" in lower or "write_scope" in lower or "out-of-scope" in lower:
+        return packconfig.format_cli_error(
+            "integrate",
+            text,
+            expected=(
+                "changes inside write_scope/test_scope (only task-assigned "
+                "paths may change); run sf gate verify-task"
+            ),
+            next_cmd="python3 tools/sf.py gate verify-task",
+        )
+    if (
+        "receipt" in lower
+        or "tree_hash" in lower
+        or "tree hash" in lower
+    ):
+        return packconfig.format_cli_error(
+            "integrate",
+            text,
+            expected=(
+                "receipt matching current tree_hash (run sf gate verify-task "
+                "in the workbench, then re-verify)"
+            ),
+            next_cmd="python3 tools/sf.py gate verify-task",
+        )
+    return packconfig.format_cli_error(
+        "integrate",
+        text,
+        expected=(
+            "initialized staging branch and valid project/config "
+            "for the integration goal"
+        ),
+        next_cmd=f"python3 tools/sf.py integrate init {goal} --project <p>",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    goal_id = str(getattr(args, "goal_id", "") or "")
     try:
         if args.command == "init":
             result = init_staging(
@@ -1174,7 +1244,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown command {args.command!r}")
             return 2
     except Exception as error:  # noqa: BLE001 - CLI never tracebacks
-        print(f"integrate: {error}", file=sys.stderr)
+        print(_format_integrate_error(goal_id, error), file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(result, indent=2))

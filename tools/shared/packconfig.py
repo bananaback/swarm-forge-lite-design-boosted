@@ -49,6 +49,22 @@ class ConfigError(RuntimeError):
     """The config is missing, unreadable, or does not name a usable project."""
 
 
+def format_cli_error(
+    tool: str,
+    error: str,
+    *,
+    expected: str = "",
+    next_cmd: str = "",
+) -> str:
+    """Format a self-correcting CLI error with optional expectation and next step."""
+    lines = [f"ERROR [{tool}]: {error}"]
+    if expected:
+        lines.append(f"EXPECTED: {expected}")
+    if next_cmd:
+        lines.append(f"NEXT: {next_cmd}")
+    return "\n".join(lines)
+
+
 def config_path(pack: Path, override: str | None = None) -> Path:
     """Return the config file this run must use, in precedence order."""
     requested = (override or os.environ.get("SWARM_CONFIG", "")).strip()

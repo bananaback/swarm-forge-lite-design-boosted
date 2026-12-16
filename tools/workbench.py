@@ -1449,6 +1449,44 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_workbench_error(error: WorkbenchError) -> str:
+    """Wrap a WorkbenchError with expectation and next-command guidance."""
+    text = str(error)
+    lower = text.lower()
+    if "workbench not found" in lower or "unknown workbench" in lower or "not found" in lower:
+        names = _existing_wb_names(PACK)
+        listed = ", ".join(names) if names else "none"
+        return packconfig.format_cli_error(
+            "workbench",
+            f"{text} (existing workbenches: {listed})",
+            expected="existing workbench created via sf wb create",
+            next_cmd=(
+                "python3 tools/sf.py wb create <wb-id> --project <p> --worktree"
+            ),
+        )
+    if "concurrency cap reached" in lower or "workbenches are in use" in lower:
+        return packconfig.format_cli_error(
+            "workbench",
+            text,
+            expected="available concurrency slot for a new workbench",
+            next_cmd=(
+                "python3 tools/sf.py wb status --project <p> "
+                "(or: python3 tools/sf.py capacity --json)"
+            ),
+        )
+    if "exists" in lower and "workbench" in lower:
+        return packconfig.format_cli_error(
+            "workbench",
+            text,
+            expected="existing workbench inspected or cleaned instead of recreated",
+            next_cmd=(
+                "python3 tools/sf.py wb status --project <p> "
+                "(or: python3 tools/sf.py wb clean <wb-id>)"
+            ),
+        )
+    return packconfig.format_cli_error("workbench", text)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1551,7 +1589,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("clean: no inactive workbenches to remove")
             return 0
     except WorkbenchError as error:
-        print(f"workbench: {error}", file=sys.stderr)
+        print(_format_workbench_error(error), file=sys.stderr)
         return 1
     return 0
 

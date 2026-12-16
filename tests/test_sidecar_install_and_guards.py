@@ -404,3 +404,29 @@ def test_detect_artifact_mode_classifies_in_repo_hybrid_and_sidecar_without_walk
     assert report_hybrid["sidecar_vault_exists"] is True
     assert "recommended_mode: `hybrid`" in install.brief(report_hybrid)
 
+    # 4) Multi-service repo: artifacts live one level down inside service dirs,
+    # while a node_modules decoy at the same depth must not be traversed.
+    multi = tmp_path / "multi-service"
+    _write(multi / "service-a" / "design" / "policy.json", "{}")
+    _write(
+        multi / "service-a" / "tests" / "features" / "flow.feature",
+        "Feature: flow\n",
+    )
+    _write(
+        multi / "node_modules" / "pkg" / "design" / "policy.json",
+        "{}",
+    )
+    report_multi = install.detect(multi)
+    assert report_multi["recommended_mode"] == "in-repo"
+    assert (
+        "service-a/design/policy.json"
+        in report_multi["detected_in_repo_artifacts"]
+    )
+    assert (
+        "service-a/tests/features/*.feature"
+        in report_multi["detected_in_repo_artifacts"]
+    )
+    assert all(
+        "node_modules" not in item
+        for item in report_multi["detected_in_repo_artifacts"]
+    )
