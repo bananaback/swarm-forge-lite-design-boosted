@@ -833,6 +833,20 @@ def check_sidecar_isolation(entry: dict, root: Path, pack: Path) -> dict:
         )
     last_synced = str(state.get("last_synced_sha") or "").strip()
     if last_synced:
+        code, _, _ = _run_git(
+            root, "merge-base", "--is-ancestor", last_synced, "HEAD", timeout=5
+        )
+        if code != 0:
+            return _result(
+                check_id,
+                title,
+                FAIL,
+                f"sidecar watermark {last_synced[:10]} is no longer an ancestor of HEAD "
+                "(history_diverged)",
+                fix="run `sf vault sync --diff` to inspect rebased changes, reconcile "
+                "vault specs/features, then run `sf vault sync --mark --verify "
+                '--ack "<summary>"`',
+            )
         code, out, _ = _run_git(
             root, "rev-list", "--count", f"{last_synced}..HEAD", timeout=5
         )
@@ -842,10 +856,11 @@ def check_sidecar_isolation(entry: dict, root: Path, pack: Path) -> dict:
                 return _result(
                     check_id,
                     title,
-                    WARN,
+                    FAIL,
                     f"sidecar watermark {last_synced[:10]} is {count} commit(s) behind HEAD",
-                    fix="run `sf vault sync` to inspect affected specs/features, then "
-                    "`sf vault sync --mark`",
+                    fix="run `sf vault sync --diff` to reconcile affected "
+                    "specs/features, then `sf vault sync --mark --verify "
+                    '--ack "<summary>"`',
                 )
     return _result(
         check_id,

@@ -5,7 +5,8 @@
     python3 tools/vault.py status [--project <p>] [--json]
     python3 tools/vault.py audit [--project <p>] [--json]
     python3 tools/vault.py sync [--project <p>] [--base-ref HEAD] [--fetch]
-                                [--mark] [--strict] [--json]
+                                [--mark] [--ack <summary>] [--verify] [--force]
+                                [--diff] [--strict] [--json]
 
 A sidecar vault is the project's design, specs, features, and acceptance runner
 living *outside* the target application repository, under
@@ -32,6 +33,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -924,6 +926,319 @@ def _parse_name_status(output: str) -> tuple[list[dict], list[str]]:
     return rows, paths
 
 
+def _upstream_doc_changes(paths, entry: dict) -> list[str]:
+    """Return changed paths that look like docs/specs/API contracts."""
+    normalized = sorted(
+        {
+            _normalize_rel_path(str(path))
+            for path in (paths or [])
+            if _normalize_rel_path(str(path))
+        }
+    )
+    if not normalized:
+        return []
+    try:
+        leaked = {
+            _normalize_rel_path(str(path))
+            for path in _find_leaks(normalized, entry)
+        }
+    except Exception:
+        leaked = set()
+    extensions = {".md", ".feature", ".rst", ".adoc"}
+    segments = {"docs", "specs", "adr", "rfc"}
+    changes: set[str] = set()
+    for path in normalized:
+        candidate = Path(path)
+        base_lower = candidate.name.casefold()
+        suffix = candidate.suffix.casefold()
+        dir_parts = {part.casefold() for part in path.split("/")[:-1] if part}
+        if suffix in extensions:
+            changes.add(path)
+        elif (
+            base_lower.startswith("openapi")
+            or base_lower.startswith("swagger")
+        ) and suffix in {".yml", ".yaml", ".json"}:
+            changes.add(path)
+        elif dir_parts & segments:
+            changes.add(path)
+        elif path in leaked:
+            changes.add(path)
+    return sorted(changes)
+
+
+def _truncate_diff_text(
+    text: str, *, max_lines: int = 240, max_bytes: int = 16384
+) -> str:
+    """Bound a diff blob by line count and UTF-8 byte count."""
+    if not text:
+        return ""
+    truncated = False
+    lines = text.splitlines(keepends=True)
+    if len(lines) > max_lines:
+        text = "".join(lines[:max_lines])
+        truncated = True
+    encoded = text.encode("utf-8")
+    if len(encoded) > max_bytes:
+        text = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        truncated = True
+    if truncated:
+        text = text.rstrip("\n") + "\n... [truncated]"
+    return text
+
+
+@contextmanager
+def _project_subprocess_env(project_name: str, config: dict | None):
+    """Build a subprocess env, materializing an in-memory config if needed."""
+    env = dict(os.environ)
+    tempdir: tempfile.TemporaryDirectory | None = None
+    try:
+        if (
+            config is not None
+            and not str(os.environ.get("SWARM_CONFIG") or "").strip()
+        ):
+            tempdir = tempfile.TemporaryDirectory(prefix="sf-vault-config-")
+            config_file = Path(tempdir.name) / "pack.json"
+            config_file.write_text(
+                json.dumps(config, indent=2) + "\n", encoding="utf-8"
+            )
+            env["SWARM_CONFIG"] = str(config_file)
+        if project_name:
+            env["PACK_PROJECT"] = project_name
+        yield env
+    finally:
+        if tempdir is not None:
+            tempdir.cleanup()
+
+
+def _concise_output(text: str, *, max_lines: int = 12, max_bytes: int = 1200) -> str:
+    lines = text.strip().splitlines()
+    detail = "\n".join(lines[:max_lines])
+    if len(detail) > max_bytes:
+        detail = detail[:max_bytes].rstrip() + "..."
+    return detail
+
+
+def _verify_arch_and_spec(
+    pack: Path, project_name: str, config: dict | None
+) -> list[str]:
+    """Run ``arch check`` and ``spec check``; raise on the first failure."""
+    sf_script = PACK / "tools" / "sf.py"
+    if not sf_script.is_file():
+        sf_script = Path(pack) / "tools" / "sf.py"
+    if not sf_script.is_file():
+        raise VaultError("--verify requires tools/sf.py, which was not found")
+    passed: list[str] = []
+    checks = (
+        ("arch check", ("arch", "check")),
+        ("spec check", ("spec", "check")),
+    )
+    with _project_subprocess_env(project_name, config) as env:
+        for label, command in checks:
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(sf_script),
+                        *command,
+                        "--project",
+                        project_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                    timeout=120,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise VaultError(f"{label} failed: {error}") from error
+            if proc.returncode != 0:
+                raw = "\n".join(
+                    part
+                    for part in (
+                        (proc.stderr or "").strip(),
+                        (proc.stdout or "").strip(),
+                    )
+                    if part
+                )
+                detail = _concise_output(raw)
+                suffix = f": {detail}" if detail else ""
+                raise VaultError(
+                    f"{label} failed (exit {proc.returncode}){suffix}"
+                )
+            passed.append(label)
+    return passed
+
+
+def _arch_classes_diff(
+    pack: Path,
+    project_name: str,
+    vault: Path,
+    config: dict | None,
+) -> str:
+    """Best-effort ``sf arch classes diff`` for vaults that have an overlay."""
+    try:
+        if not (Path(vault) / "design" / "overlay.json").is_file():
+            return ""
+        sf_script = PACK / "tools" / "sf.py"
+        if not sf_script.is_file():
+            sf_script = Path(pack) / "tools" / "sf.py"
+        if not sf_script.is_file():
+            return ""
+        with _project_subprocess_env(project_name, config) as env:
+            proc = subprocess.run(
+                [sys.executable, str(sf_script), "arch", "classes", "diff"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout.strip()
+    except Exception:
+        return ""
+
+
+def _resolve_sync_diff_base(
+    project_root: Path, last_synced: str, target_sha: str
+) -> tuple[str | None, bool]:
+    """Return ``(diff_base, history_diverged)`` for a watermark comparison."""
+    if not last_synced:
+        return None, False
+    if last_synced == target_sha:
+        return last_synced, False
+    verified = _git(
+        project_root, "rev-parse", "--verify", f"{last_synced}^{{commit}}"
+    )
+    if (
+        verified is not None
+        and verified.returncode == 0
+        and verified.stdout.strip()
+    ):
+        ancestor = _git(
+            project_root,
+            "merge-base",
+            "--is-ancestor",
+            last_synced,
+            target_sha,
+        )
+        if ancestor is not None and ancestor.returncode == 0:
+            return last_synced, False
+    merge_base_proc = _git(project_root, "merge-base", last_synced, target_sha)
+    if (
+        merge_base_proc is not None
+        and merge_base_proc.returncode == 0
+        and merge_base_proc.stdout.strip()
+    ):
+        merge_base = merge_base_proc.stdout.strip().splitlines()[0].strip()
+        return merge_base, True
+    return None, True
+
+
+def _collect_sync_range(
+    project_root: Path, diff_base: str | None, target_sha: str
+) -> tuple[int, list[str], list[dict], list[str]]:
+    """Collect commit count, log lines, changed files, and touched paths."""
+    if not diff_base:
+        return 0, [], [], []
+
+    commits_behind = 0
+    count_proc = _git(
+        project_root, "rev-list", "--count", f"{diff_base}..{target_sha}"
+    )
+    if count_proc is not None and count_proc.returncode == 0:
+        try:
+            commits_behind = int(count_proc.stdout.strip() or "0")
+        except ValueError:
+            commits_behind = 0
+
+    commits: list[str] = []
+    log_proc = _git(
+        project_root,
+        "log",
+        "--oneline",
+        "-n",
+        "25",
+        f"{diff_base}..{target_sha}",
+    )
+    if log_proc is not None and log_proc.returncode == 0:
+        commits = [line.strip() for line in log_proc.stdout.splitlines() if line.strip()]
+
+    changed_files: list[dict] = []
+    diff_paths: list[str] = []
+    diff_proc = _git(
+        project_root,
+        "diff",
+        "--name-status",
+        "-z",
+        f"{diff_base}..{target_sha}",
+    )
+    if diff_proc is not None and diff_proc.returncode == 0:
+        changed_files, diff_paths = _parse_name_status(diff_proc.stdout)
+    return commits_behind, commits, changed_files, diff_paths
+
+
+def _compute_diff_fields(
+    pack: Path,
+    project_name: str,
+    project_root: Path,
+    vault: Path,
+    entry: dict,
+    diff_base: str | None,
+    target_sha: str,
+    include_diff: bool,
+    config: dict | None,
+) -> dict:
+    """Compute optional bounded diff outputs for ``vault sync --diff``."""
+    empty = {"diff_stat": "", "diff_excerpt": "", "arch_diff": ""}
+    if not include_diff or not diff_base:
+        return empty
+    diff_stat = ""
+    diff_excerpt = ""
+    try:
+        stat_proc = _git(
+            project_root,
+            "diff",
+            "--no-color",
+            "--stat",
+            f"{diff_base}..{target_sha}",
+        )
+        raw_stat = (
+            stat_proc.stdout.strip()
+            if stat_proc is not None and stat_proc.returncode == 0
+            else ""
+        )
+        if raw_stat:
+            diff_stat = _truncate_diff_text(
+                raw_stat, max_lines=200, max_bytes=16384
+            )
+        excerpt_proc = _git(
+            project_root,
+            "diff",
+            "--no-color",
+            "--unified=2",
+            f"{diff_base}..{target_sha}",
+        )
+        raw_excerpt = (
+            excerpt_proc.stdout
+            if excerpt_proc is not None and excerpt_proc.returncode == 0
+            else ""
+        )
+        diff_excerpt = _truncate_diff_text(
+            raw_excerpt, max_lines=240, max_bytes=16384
+        )
+    except Exception:
+        diff_stat = ""
+        diff_excerpt = ""
+    arch_diff = _arch_classes_diff(pack, project_name, vault, config)
+    return {
+        "diff_stat": diff_stat,
+        "diff_excerpt": diff_excerpt,
+        "arch_diff": arch_diff,
+    }
+
+
 def sync_vault(
     pack: Path,
     *,
@@ -931,6 +1246,10 @@ def sync_vault(
     base_ref: str = "HEAD",
     fetch: bool = False,
     mark: bool = False,
+    ack: str = "",
+    verify: bool = False,
+    force: bool = False,
+    include_diff: bool = False,
     config: dict | None = None,
 ) -> dict:
     """Compare a sidecar vault's watermark with a project's git base ref."""
@@ -992,20 +1311,125 @@ def sync_vault(
         )
     target_sha = target_proc.stdout.strip().splitlines()[0].strip()
 
-    if mark:
-        tracked_dirty = _git_tracked_and_dirty(project_root)
-        tracked, dirty = tracked_dirty if tracked_dirty is not None else (set(), set())
-        baseline = sorted(
-            path
-            for path in _find_leaks(sorted(tracked), entry)
-            if path not in dirty
+    prior_state = read_sync_state(vault)
+    prior_synced_sha = (
+        str(prior_state.get("last_synced_sha") or "").strip()
+        if prior_state is not None
+        else ""
+    )
+    raw_prior_baseline = (
+        prior_state.get("repo_baseline_forbidden")
+        if prior_state is not None
+        else None
+    )
+    prior_baseline = (
+        sorted(
+            _normalize_rel_path(str(item))
+            for item in raw_prior_baseline
+            if isinstance(item, str) and item.strip()
         )
+        if isinstance(raw_prior_baseline, list)
+        else []
+    )
+
+    tracked_dirty = _git_tracked_and_dirty(project_root)
+    tracked, dirty = tracked_dirty if tracked_dirty is not None else (set(), set())
+    current_baseline = sorted(
+        path
+        for path in _find_leaks(sorted(tracked), entry)
+        if path not in dirty
+    )
+    new_baseline_forbidden = sorted(
+        set(current_baseline) - set(prior_baseline)
+    )
+    removed_baseline_forbidden = (
+        sorted(set(prior_baseline) - set(current_baseline))
+        if prior_state is not None
+        else []
+    )
+
+    prior_diff_base: str | None = None
+    prior_history_diverged = False
+    prior_behind = 0
+    prior_commits: list[str] = []
+    prior_changed: list[dict] = []
+    prior_diff_paths: list[str] = []
+    if prior_synced_sha:
+        prior_diff_base, prior_history_diverged = _resolve_sync_diff_base(
+            project_root, prior_synced_sha, target_sha
+        )
+        (
+            prior_behind,
+            prior_commits,
+            prior_changed,
+            prior_diff_paths,
+        ) = _collect_sync_range(project_root, prior_diff_base, target_sha)
+        if prior_history_diverged:
+            prior_status = "history_diverged"
+        elif prior_behind == 0 and not prior_changed:
+            prior_status = "synced"
+        else:
+            prior_status = "code_drift"
+    else:
+        prior_status = "uninitialized"
+
+    if mark:
+        repo_leaks = _find_leaks(_collect_repo_paths(project_root), entry)
+        clean_baseline = set(current_baseline)
+        active_leaks = sorted(
+            {
+                _normalize_rel_path(str(path))
+                for path in repo_leaks
+                if _normalize_rel_path(str(path)) not in clean_baseline
+            }
+        )
+        if active_leaks and not force:
+            shown = ", ".join(active_leaks[:8]) + (
+                " …" if len(active_leaks) > 8 else ""
+            )
+            raise VaultError(
+                "refusing to mark sync.json with active sidecar leak(s) in repo: "
+                f"{shown}; remove them from the app repository before marking"
+            )
+
+        if (
+            prior_status in ("code_drift", "history_diverged")
+            and not force
+            and not ack.strip()
+        ):
+            raise VaultError(
+                f"refusing to rubber-stamp sync.json over unresolved {prior_status}; "
+                "inspect `sf vault sync --diff` (plus `sf arch classes diff`), "
+                "reconcile the vault, and pass --ack \"<summary>\" "
+                "(or --force to override)"
+            )
+
+        verified_checks: list[str] = []
+        if verify and not force:
+            verified_checks = _verify_arch_and_spec(pack, proj_name, config)
+
+        diff_fields = _compute_diff_fields(
+            pack,
+            proj_name,
+            project_root,
+            vault,
+            entry,
+            prior_diff_base,
+            target_sha,
+            include_diff,
+            config,
+        )
+
         state = {
             "schema_version": 1,
             "last_synced_sha": target_sha,
             "synced_at": datetime.now(timezone.utc).isoformat(),
             "base_ref": str(base_ref),
-            "repo_baseline_forbidden": baseline,
+            "repo_baseline_forbidden": current_baseline,
+            "prev_synced_sha": prior_synced_sha,
+            "last_ack": ack.strip(),
+            "verified_checks": verified_checks,
+            "forced": bool(force),
         }
         write_sync_state(vault, state)
         return {
@@ -1015,7 +1439,11 @@ def sync_vault(
             "last_synced_sha": target_sha,
             "head_sha": target_sha,
             "commits_behind": 0,
-            "repo_baseline_forbidden": baseline,
+            "history_diverged": False,
+            "repo_baseline_forbidden": current_baseline,
+            "new_baseline_forbidden": new_baseline_forbidden,
+            "removed_baseline_forbidden": removed_baseline_forbidden,
+            "upstream_doc_changes": [],
             "changed_files": [],
             "affected_specs": [],
             "affected_features": [],
@@ -1023,13 +1451,14 @@ def sync_vault(
             "manifest_changes": [],
             "commits": [],
             "next": [],
+            "prev_synced_sha": prior_synced_sha,
+            "last_ack": ack.strip(),
+            "verified_checks": verified_checks,
+            "forced": bool(force),
+            **diff_fields,
         }
 
-    state = read_sync_state(vault)
-    last_synced = (
-        str(state.get("last_synced_sha") or "").strip() if state is not None else ""
-    )
-    if state is None or not last_synced:
+    if not prior_synced_sha:
         return {
             "status": "uninitialized",
             "project": proj_name,
@@ -1037,7 +1466,11 @@ def sync_vault(
             "last_synced_sha": "",
             "head_sha": target_sha,
             "commits_behind": 0,
+            "history_diverged": False,
             "repo_baseline_forbidden": [],
+            "new_baseline_forbidden": new_baseline_forbidden,
+            "removed_baseline_forbidden": removed_baseline_forbidden,
+            "upstream_doc_changes": [],
             "changed_files": [],
             "affected_specs": [],
             "affected_features": [],
@@ -1045,93 +1478,72 @@ def sync_vault(
             "manifest_changes": [],
             "commits": [],
             "next": ["run `sf vault sync --mark` to anchor the watermark at HEAD"],
+            "diff_stat": "",
+            "diff_excerpt": "",
+            "arch_diff": "",
         }
 
-    raw_baseline = state.get("repo_baseline_forbidden")
-    baseline = (
-        sorted(str(item) for item in raw_baseline)
-        if isinstance(raw_baseline, list)
-        else []
-    )
-
-    commits_behind = 0
-    count_proc = _git(
-        project_root, "rev-list", "--count", f"{last_synced}..{target_sha}"
-    )
-    if count_proc is not None and count_proc.returncode == 0:
-        try:
-            commits_behind = int(count_proc.stdout.strip() or "0")
-        except ValueError:
-            commits_behind = 0
-
-    commits: list[str] = []
-    log_proc = _git(
-        project_root,
-        "log",
-        "--oneline",
-        "-n",
-        "25",
-        f"{last_synced}..{target_sha}",
-    )
-    if log_proc is not None and log_proc.returncode == 0:
-        commits = [line.strip() for line in log_proc.stdout.splitlines() if line.strip()]
-
-    changed_files: list[dict] = []
-    diff_paths: list[str] = []
-    diff_proc = _git(
-        project_root,
-        "diff",
-        "--name-status",
-        "-z",
-        f"{last_synced}..{target_sha}",
-    )
-    if diff_proc is not None and diff_proc.returncode == 0:
-        changed_files, diff_paths = _parse_name_status(diff_proc.stdout)
-
-    affected_specs = _affected_specs(diff_paths, entry, vault)
-    affected_features = _affected_features(diff_paths, entry, vault)
+    upstream_doc_changes = _upstream_doc_changes(prior_diff_paths, entry)
+    affected_specs = _affected_specs(prior_diff_paths, entry, vault)
+    affected_features = _affected_features(prior_diff_paths, entry, vault)
     affected_tests = sorted(
         {
             _normalize_rel_path(path)
-            for path in diff_paths
+            for path in prior_diff_paths
             if _is_test_path(path, entry, project_root)
         }
     )
     manifest_changes = sorted(
         {
             _normalize_rel_path(path)
-            for path in diff_paths
+            for path in prior_diff_paths
             if _is_manifest_path(path)
         }
     )
 
-    if commits_behind == 0 and not changed_files:
-        status = "synced"
+    if prior_status == "synced":
         next_steps: list[str] = []
     else:
-        status = "code_drift"
         next_steps = [
+            "sf vault sync --diff",
+            "sf arch classes diff",
             "sf arch check",
             "sf spec check",
-            "sf gate fast",
-            "sf vault sync --mark",
+            'sf vault sync --mark --verify --ack "<summary>"',
         ]
 
+    diff_fields = _compute_diff_fields(
+        pack,
+        proj_name,
+        project_root,
+        vault,
+        entry,
+        prior_diff_base,
+        target_sha,
+        include_diff,
+        config,
+    )
+
     return {
-        "status": status,
+        "status": prior_status,
         "project": proj_name,
         "sidecar_root": str(vault),
-        "last_synced_sha": last_synced,
+        "last_synced_sha": prior_synced_sha,
         "head_sha": target_sha,
-        "commits_behind": commits_behind,
-        "repo_baseline_forbidden": baseline,
-        "changed_files": changed_files,
+        "commits_behind": prior_behind,
+        "history_diverged": prior_history_diverged,
+        "repo_baseline_forbidden": prior_baseline,
+        "new_baseline_forbidden": new_baseline_forbidden,
+        "removed_baseline_forbidden": removed_baseline_forbidden,
+        "upstream_doc_changes": upstream_doc_changes,
+        "changed_files": prior_changed,
         "affected_specs": affected_specs,
         "affected_features": affected_features,
         "affected_tests": affected_tests,
         "manifest_changes": manifest_changes,
-        "commits": commits,
+        "commits": prior_commits,
         "next": next_steps,
+        **diff_fields,
     }
 
 
@@ -1298,6 +1710,26 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mark", action="store_true", help="anchor sync.json at the resolved base ref"
     )
     sync_parser.add_argument(
+        "--ack",
+        default="",
+        help="concise summary of how drift was reconciled before advancing the watermark",
+    )
+    sync_parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="verify arch check and spec check pass before marking",
+    )
+    sync_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="override drift/leak mark guards (explicit escape hatch)",
+    )
+    sync_parser.add_argument(
+        "--diff",
+        action="store_true",
+        help="include bounded diff stat, diff excerpt, and arch classes diff",
+    )
+    sync_parser.add_argument(
         "--strict", action="store_true", help="exit 1 unless the result is synced/marked"
     )
     sync_parser.add_argument("--json", action="store_true", help="machine-readable output")
@@ -1351,6 +1783,10 @@ def main(argv: list[str] | None = None) -> int:
                 base_ref=args.base_ref,
                 fetch=args.fetch,
                 mark=args.mark,
+                ack=args.ack,
+                verify=args.verify,
+                force=args.force,
+                include_diff=args.diff,
             )
         except (VaultError, packconfig.ConfigError) as error:
             print(f"vault: {error}", file=sys.stderr)
@@ -1371,7 +1807,22 @@ def main(argv: list[str] | None = None) -> int:
             baseline = result.get("repo_baseline_forbidden") or []
             if baseline:
                 print("repo_baseline_forbidden: " + ", ".join(baseline))
+            new_baseline = result.get("new_baseline_forbidden") or []
+            if new_baseline:
+                print(
+                    "WARNING new_baseline_forbidden: "
+                    + ", ".join(str(item) for item in new_baseline)
+                )
+            removed_baseline = result.get("removed_baseline_forbidden") or []
+            if removed_baseline:
+                print(
+                    "WARNING removed_baseline_forbidden: "
+                    + ", ".join(str(item) for item in removed_baseline)
+                )
+            if result.get("history_diverged"):
+                print("history_diverged: true")
             for key, label in (
+                ("upstream_doc_changes", "upstream_doc_changes"),
                 ("affected_specs", "affected_specs"),
                 ("affected_features", "affected_features"),
                 ("affected_tests", "affected_tests"),
@@ -1382,6 +1833,16 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{label}: {', '.join(str(value) for value in values)}")
             for step in result.get("next") or []:
                 print(f"next: {step}")
+            if getattr(args, "diff", False):
+                diff_stat = result.get("diff_stat") or ""
+                arch_diff = result.get("arch_diff") or ""
+                diff_excerpt = result.get("diff_excerpt") or ""
+                print("diff_stat:")
+                print(diff_stat or "(none)")
+                print("arch_diff:")
+                print(arch_diff or "(none)")
+                print("diff_excerpt:")
+                print(diff_excerpt or "(none)")
         return code
 
     try:
