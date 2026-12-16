@@ -913,6 +913,7 @@ def apply_answers(
         "sidecar_root",
     }
     entry = {key: value for key, value in answers.items() if key not in reserved}
+    entry.setdefault("worktree_mode", True)
     if use_scaffold and not entry.get("source_roots"):
         entry["source_roots"] = ["src"]
         entry.setdefault("class_root", "src")
@@ -964,6 +965,22 @@ def apply_answers(
     config["projects"][name] = entry
     if not config.get("default_project"):
         config["default_project"] = name
+    config.setdefault(
+        "concurrency",
+        {
+            "max_agents": "auto",
+            "max_worktrees": 32,
+            "agent_ram_mb": 350,
+            "hard_max_agents": 64,
+        },
+    )
+    config.setdefault(
+        "admission",
+        {
+            "weighted": True,
+            "memory_floor_mb": 1500,
+        },
+    )
     _merge_mapping_section(config, "toolchains", answers.get("toolchains"))
     _merge_mapping_section(config, "remotes", answers.get("remotes"))
     actions.append(f"config: {config_file} (project {name})")

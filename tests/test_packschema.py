@@ -60,6 +60,8 @@ def test_admission_defaults_are_documented_in_the_example_config():
     )
 
     assert example["admission"] == {
+        "weighted": True,
+        "memory_floor_mb": 1500,
         "max_fast_gates": 6,
         "max_heavy_gates": 2,
         "slot_wait_seconds": 300,

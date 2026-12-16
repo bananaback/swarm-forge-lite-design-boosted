@@ -66,7 +66,7 @@
       "crap_args": [],
       "dry_args": [],
       "policy_file": "design/policy.json",
-      "worktree_mode": false,
+      "worktree_mode": true,
       "shared_venv": "<PROJECT>/.venv",
       "layer_rules": {
         "core_paths": [
@@ -116,7 +116,8 @@
     "max_agents": "auto",
     "pytest_workers_per_agent": 2,
     "max_worktrees": 32,
-    "agent_ram_mb": 350
+    "agent_ram_mb": 350,
+    "hard_max_agents": 64
   },
   "supervisor": {
     "worker_command": [
@@ -138,6 +139,8 @@
     "min_nodes": 20
   },
   "admission": {
+    "weighted": true,
+    "memory_floor_mb": 1500,
     "max_fast_gates": 6,
     "max_heavy_gates": 2,
     "slot_wait_seconds": 300

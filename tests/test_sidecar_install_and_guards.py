@@ -430,3 +430,34 @@ def test_detect_artifact_mode_classifies_in_repo_hybrid_and_sidecar_without_walk
         "node_modules" not in item
         for item in report_multi["detected_in_repo_artifacts"]
     )
+
+
+def test_apply_answers_defaults_to_auto_concurrency_weighted_admission_and_worktrees(
+    tmp_path, monkeypatch
+):
+    install = _module("install_auto_conc", PACK / "tools" / "install.py")
+    packschema = _module(
+        "packschema_auto_conc", PACK / "tools" / "shared" / "packschema.py"
+    )
+    pack = _install_pack(tmp_path)
+    project = _project_tree(tmp_path)
+    monkeypatch.setattr(install, "PACK", pack)
+
+    install.apply_answers(
+        pack,
+        {
+            "name": "demo",
+            "root": str(project),
+            "source_roots": ["app"],
+            "sidecar": "auto",
+        },
+    )
+    cfg = _read_config(pack)
+    errors, warnings = packschema.validate(cfg, packschema.load(PACK))
+    assert errors == []
+    assert warnings == []
+    assert cfg["concurrency"]["max_agents"] == "auto"
+    assert cfg["concurrency"]["max_worktrees"] == 32
+    assert cfg["admission"]["weighted"] is True
+    assert cfg["admission"]["memory_floor_mb"] == 1500
+    assert cfg["projects"]["demo"]["worktree_mode"] is True
