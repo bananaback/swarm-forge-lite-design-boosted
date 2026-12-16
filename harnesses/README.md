@@ -19,9 +19,11 @@ dispatch guide here — use this only when coordinating external worker processe
    pinned model variant, and cache-affinity plugin before dispatching workers.
 2. **Size waves conservatively.** Check `python3 tools/sf.py capacity --json` so
    parallel workers stay inside live memory, disk, and rate limits.
-3. **Isolate writers (`Beta = 0`).** Give each writer its own `.wt-<id>` git
-   worktree and strictly disjoint `write_scope` / `test_scope`. Read-only
-   reviewers/verifiers can share a clean checkout or verified worktree.
+3. **Isolate writers in MVCC worktrees.** Give each writer its own `.wt-<id>` git
+   worktree and keep primary `write_scope` / `test_scope` files separated (small
+   shared wiring overlaps can still run optimistically and reconcile at merge
+   time). Read-only reviewers/verifiers can share a clean checkout or verified
+   worktree.
 4. **Stream full live observability.** Always run external workers with structured
    JSON event streaming piped unbuffered through the harness formatter so every
    reasoning/thinking block, tool call, visible output block, and token/cache

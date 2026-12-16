@@ -109,3 +109,25 @@ def test_sidecar_docs_report_all_fail_closed_drift_states():
         for status in SIDECAR_STATUSES:
             assert status in text, f"{relative} missing {status}"
         assert "fail" in text.lower(), relative
+
+
+def test_docs_reflect_occ_soft_scopes_not_strict_disjoint_locking():
+    stale = re.compile(
+        r"strictly disjoint|same-wave workers never own the same file",
+        re.IGNORECASE,
+    )
+    problems: list[str] = []
+    for path in _general_tier():
+        for line_number, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            match = stale.search(line)
+            if match:
+                problems.append(
+                    f"{path.relative_to(PACK)}:{line_number}: {match.group(0)!r}"
+                )
+
+    assert not problems, "stale pessimistic locking prose:\n" + "\n".join(problems)
+    planner = _normalized(PACK / "protocol" / "planner-lead.md")
+    assert "OCC" in planner
+    assert "sf integrate train" in planner

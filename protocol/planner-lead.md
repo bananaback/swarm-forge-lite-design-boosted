@@ -14,8 +14,13 @@ present in the pack, sidecar, or repo.
   `*.feature`, typed interfaces, and hub-file stubs; workers never edit them after
   lock. Configured `protected_paths` (`design/`, `docs/specs/`, `tests/features/`, `CODEOWNERS`, `AGENTS.md`, `Makefile`, `.pre-commit-config.yaml` by default)
   defines "not a worker's file".
-- **Disjoint write scopes, one worktree per task.** Same-wave workers never own the
-  same file. Create a workbench and worktree per task, dispatch its packet, and sweep once accepted.
+- **Soft write scopes (OCC), one worktree per task.** Prefer non-overlapping
+  primary modules to keep conflict rates low, but never serialize independent
+  tasks over a small shared-file overlap (registries, exports, wiring); run them
+  in isolated MVCC worktrees and let `sf integrate train` + reconciler +
+  `sf gate full` bisect resolve overlaps at commit time. Serialize only when
+  two tasks mutate the exact same core algorithm or invariant. Create a
+  workbench and worktree per task, dispatch its packet, and sweep once accepted.
 - **The staging branch integrates; the operator lands `main`.** Never run `git commit`, `git merge`, `git rebase`, `git stash`, or `git push`. Accepted trees
   enter `swarm/<goal-id>` through `sf integrate`; the train never touches `main`. Report the staging branch and evidence; the operator performs the single final
   merge into `main` with ordinary git.
@@ -107,7 +112,7 @@ When the operator sends the standard trigger:
    rules`, `Rejected` plus an optional `Behavior:` footer; behavior intent lives in `*.feature` and the dispatch.
 5. **Validate.** Run `sf spec check` and `sf arch check` (plus `sf arch docs validate`). IR DRY findings are advisory: report counts honestly, never contort
    features to silence them.
-6. **Load the DAG.** Each task carries a title, disjoint `write_scope` and `test_scope`, dependencies, and a tag. `sf queue` is a POSIX atomic work-stealing
+6. **Load the DAG.** Each task carries a title, soft `write_scope` and `test_scope` hints (primary files separated; small wiring overlaps allowed under OCC), dependencies, and a tag. `sf queue` is a POSIX atomic work-stealing
    DAG (claims rename `ready/<task>.json` to `active/<task>.json`, critical-path first):
    ```sh
    python3 tools/sf.py queue init <goal-id> --project <p>
@@ -131,7 +136,7 @@ train, and bisect regressions. It sizes workers from `sf capacity` with `--worke
    ```sh
    python3 tools/sf.py wb create <wb-id> --project <p> --worktree [--base-ref swarm/<goal-id>]
    ```
-   `SWARM_WORKDIR` points at `<PACK PARENT>/.wt-<wb-id>`; concurrent tasks have strictly disjoint scopes and distinct worktrees. `integrate init <goal-id> --project <p>` must already have created `swarm/<goal-id>`.
+   `SWARM_WORKDIR` points at `<PACK PARENT>/.wt-<wb-id>`; concurrent tasks run in distinct MVCC worktrees with soft scope hints (small overlaps reconcile at `sf integrate train`). `integrate init <goal-id> --project <p>` must already have created `swarm/<goal-id>`.
 2. Mint the packet: `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`.
    Confirm `wb_status: ready`, absolute `<PACK>` and `<PROJECT>`, `PACK_PROJECT`,
    `SWARM_WB`, bucket paths, `available_gates`, and exact gate commands. Write the task, scopes, acceptance, and out-of-scope guard in the dispatch message.
@@ -155,7 +160,7 @@ train, and bisect regressions. It sizes workers from `sf capacity` with `--worke
 
 | Lens | Question to resolve |
 |---|---|
-| **Parnas / SRP / Module cut** | One volatile secret and one actor per module; disjoint write sets; acyclic edges |
+| **Parnas / SRP / Module cut** | One volatile secret and one actor per module; minimal write-set overlap; acyclic edges |
 | **Abbott / CRC / Meyer** | Nouns -> classes, verbs -> methods; one owner per step; Command or Query, never both |
 | **Tell, don't ask / Core-Shell** | Max one dot past `self`/params/locals; pure Core never imports or constructs concrete Shell |
 | **OCP / LSP / ISP / DIP / Beck / Economy** | Narrow interfaces; every abstraction earns its keep as a guard, boundary, or scope answer |

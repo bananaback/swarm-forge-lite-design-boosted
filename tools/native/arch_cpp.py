@@ -863,7 +863,7 @@ def _pack_config_defaults(pack: Path) -> tuple[list[Path], Path | None]:
         name, _source = packconfig.select(config)
         entry = (config.get("projects") or {}).get(name) or {}
         project = (pack / str(entry["project_root"])).resolve()
-    except (KeyError, OSError, TypeError, ValueError):
+    except (RuntimeError, KeyError, OSError, TypeError, ValueError):
         return [], None
     workdir = os.environ.get("SWARM_WORKDIR", "").strip()
     if workdir and Path(workdir).is_dir():

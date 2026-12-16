@@ -69,7 +69,7 @@ run the exact command named in `NEXT` before continuing.
 
 | Role | Owns | Writes |
 |---|---|---|
-| [planner-lead](planner-lead.md) | preflight, Wave 0 design lock, specs, features, disjoint scopes, DAG dispatch | `NN-*.md`, `design/*.json`, `*.feature`, project entries in `config/pack.local.json` |
+| [planner-lead](planner-lead.md) | preflight, Wave 0 design lock, specs, features, soft scopes (OCC), DAG dispatch | `NN-*.md`, `design/*.json`, `*.feature`, project entries in `config/pack.local.json` |
 | [builder](builder.md) | red -> minimal green -> sculpt, CRAP/DRY, property tests in one context | scoped `write_scope` + `test_scope`; `$SWARM_REPORTS_DIR/builder.md` |
 | [verifier](verifier.md) | fresh-context read-only audit: oracles, boundaries, tiered gates, verdict | findings in `$SWARM_REPORTS_DIR/review-r<N>.md`; no source edits |
 | [coder](coder.md) | standalone tests-first implementation | scoped `write_scope` + `test_scope`; report in dispatch reply |

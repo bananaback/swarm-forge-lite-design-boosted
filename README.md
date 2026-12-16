@@ -12,7 +12,7 @@ team repositories.
 
 ```text
 operator
-  -> planner-lead           preflight, Wave 0 design lock, disjoint scopes, dispatch
+  -> planner-lead           preflight, Wave 0 design lock, soft scopes (OCC), dispatch
   -> builder                red test -> minimal green -> sculpt -> sf gate fast
   -> verifier               fresh context, read-only: sf arch check + sf gate full
   -> sf integrate           batched merge train onto swarm/<goal-id>
@@ -187,9 +187,11 @@ python3 tools/sf.py doctor
   hash. This is the Data Processing Inequality applied to analysis plus Locality
   of Reference: unchanged inputs carry no new information and must not be
   recomputed.
-- **Frozen seams and disjoint scopes.** Wave 0 locks protected design paths and
-  typed interfaces before workers start. Parnas Modularity is the rule:
-  information hiding is what makes independent evolution possible.
+- **Frozen seams and OCC soft scopes.** Wave 0 locks protected design paths and
+  typed interfaces before workers start. Primary modules stay separated to
+  keep conflicts rare, while small hub/wiring overlaps run optimistically in
+  isolated worktrees and reconcile during integration. Parnas Modularity is the
+  rule: information hiding is what makes independent evolution possible.
 - **MVCC worktrees and OCC batched merge train.** Each worker edits an isolated
   snapshot; integration validates acceptance order optimistically and aborts or
   rejects only on real conflict. MVCC removes write contention and Optimistic

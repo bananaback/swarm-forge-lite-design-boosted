@@ -201,7 +201,7 @@ When splitting independent tasks across `N` DeepSeek workers:
 
 1. **Check profile + capacity:** verify `headless` (`dsh-opencode-wire` +
    `deepseek-v4.1-flash`) and run `python3 tools/sf.py capacity --json`.
-2. **Create isolated git worktrees** with strictly disjoint file ownership (`Beta = 0`):
+2. **Create isolated git worktrees** with soft file ownership (separate primary modules; small shared-file overlaps reconcile cleanly during integration):
    ```sh
    git worktree add -b wt/w1 ../.wt-w1 main
    git worktree add -b wt/w2 ../.wt-w2 main
