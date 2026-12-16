@@ -206,7 +206,20 @@ def _resolve_context(
     )
     remote_name = str(entry.get("remote") or "").strip()
 
-    return {
+    raw_sidecar = str(entry.get("sidecar_root") or "").strip()
+    sidecar_root = ""
+    if raw_sidecar:
+        expanded_sidecar = (
+            raw_sidecar.replace("<PACK>", str(pack))
+            .replace("<PROJECT>", str(project_root))
+            .replace("<ARTIFACTS>", str(artifacts_dir))
+        )
+        sidecar_path = Path(expanded_sidecar).expanduser()
+        if not sidecar_path.is_absolute():
+            sidecar_path = pack / sidecar_path
+        sidecar_root = str(sidecar_path.resolve())
+
+    context = {
         "project": project_name,
         "wb": resolved_wb,
         "wb_exists": wb_exists,
@@ -226,6 +239,11 @@ def _resolve_context(
             "scratch_dir": str(scratch_dir),
         },
     }
+    if sidecar_root:
+        context["mode"] = "sidecar"
+        context["sidecar_root"] = sidecar_root
+        context["paths"]["sidecar_root"] = sidecar_root
+    return context
 
 
 def _native_scope_args(ctx: dict) -> str:
@@ -329,6 +347,12 @@ def build_brief(
     rules = ROLE_RULES[role]
     paths = ctx["paths"]
     commands = _role_commands(role, ctx)
+    boundaries = list(rules["boundaries"])
+    if ctx.get("mode") == "sidecar":
+        boundaries.append(
+            "Sidecar zero-leak: specs/design/features live in sidecar_root; "
+            "never commit them into project_root."
+        )
 
     header_bits = [f"project={ctx['project']}", f"wb={ctx['wb']}"]
 
@@ -346,11 +370,16 @@ def build_brief(
         f"# Brief: {role} ({', '.join(header_bits)})",
         "",
         "## Boundaries & Done When",
-        *[f"- {item}" for item in rules["boundaries"]],
+        *[f"- {item}" for item in boundaries],
         *[f"- Done: {item}" for item in rules["done_when"]],
         "",
         "## Paths",
         f"- project_root: `{paths['project_root']}`",
+        *(
+            ["- mode: sidecar", f"- sidecar_root: {paths['sidecar_root']}"]
+            if ctx.get("mode") == "sidecar"
+            else []
+        ),
         f"- source_roots: {', '.join(f'`{p}`' for p in paths['source_roots']) or '-'}",
         f"- specs_dir: `{paths['specs_dir']}`",
         f"- features_dir: `{paths['features_dir']}`",
@@ -378,7 +407,7 @@ def build_brief(
         "```",
     ]
     prompt = "\n".join(lines) + "\n"
-    return {
+    result = {
         "role": role,
         "project": ctx["project"],
         "wb": ctx["wb"],
@@ -392,6 +421,10 @@ def build_brief(
         "word_count": len(prompt.split()),
         "prompt": prompt,
     }
+    if ctx.get("mode") == "sidecar":
+        result["mode"] = "sidecar"
+        result["sidecar_root"] = ctx["sidecar_root"]
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:

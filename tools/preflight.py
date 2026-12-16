@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fnmatch
 import importlib.util
 import json
 import os
@@ -62,6 +63,15 @@ DEFAULT_PROTECTED_PATHS = (
 )
 #: Files under these trees invalidate the specs a wave was written against.
 SPEC_PATHS = ("design/", "docs/specs/", "tests/features/")
+SIDECAR_FORBIDDEN_PATHS = (
+    "design/",
+    "docs/specs/",
+    "tests/features/",
+    "AGENTS.md",
+    "PROJECT.md",
+    ".swarmforge.json",
+    ".swarmforge/",
+)
 FUSE_FSTYPES = ("fuse", "fuseblk", "fuse.sshfs", "sshfs", "fuse.rclone", "fuse.s3fs")
 PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
 #: Wall-clock budget for the AST base-health scan (the only slow step).
@@ -556,6 +566,179 @@ def check_base_health(
     )
 
 
+# --- (b') sidecar isolation ------------------------------------------------
+
+
+def _sidecar_forbidden_paths(entry: dict) -> list[str]:
+    configured = entry.get("sidecar_forbidden_paths")
+    if isinstance(configured, (list, tuple)):
+        return [str(item) for item in configured if str(item).strip()]
+    return list(SIDECAR_FORBIDDEN_PATHS)
+
+
+def _resolve_sidecar_root(
+    entry: dict, root: Path, pack: Path
+) -> Path | None:
+    raw = str(entry.get("sidecar_root") or "").strip()
+    if not raw:
+        return None
+    try:
+        artifacts = packconfig.artifacts_dir(pack, entry, root)
+    except packconfig.ConfigError:
+        artifacts = pack / "tmp"
+    expanded = (
+        raw.replace("<PACK>", str(pack))
+        .replace("<PROJECT>", str(root))
+        .replace("<ARTIFACTS>", str(artifacts))
+    )
+    path = Path(expanded).expanduser()
+    if not path.is_absolute():
+        path = pack / path
+    return path.resolve()
+
+
+def _is_sidecar_leak(path: str, patterns: list[str]) -> bool:
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return False
+    if cleaned.lower().endswith(".feature"):
+        return True
+    for pattern in patterns:
+        candidate = str(pattern).replace("\\", "/").strip()
+        if not candidate:
+            continue
+        if any(ch in candidate for ch in "*?["):
+            if fnmatch.fnmatchcase(cleaned, candidate):
+                return True
+            if fnmatch.fnmatchcase(cleaned.rsplit("/", 1)[-1], candidate):
+                return True
+            continue
+        base = candidate.rstrip("/")
+        if not base:
+            return True
+        target = cleaned.rstrip("/")
+        if target == base or target.startswith(base + "/"):
+            return True
+    return False
+
+
+def _repo_files(root: Path) -> list[str]:
+    root = root.resolve()
+    files: set[str] = set()
+    git_root = _git_root(root)
+    if git_root is not None:
+        try:
+            tracked = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                capture_output=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            tracked = None
+        if tracked is not None and tracked.returncode == 0:
+            for raw in tracked.stdout.split(b"\0"):
+                if raw:
+                    files.add(os.fsdecode(raw).replace("\\", "/"))
+        try:
+            status = subprocess.run(
+                ["git", "-C", str(root), "status", "--porcelain", "-z", "-uall"],
+                capture_output=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            status = None
+        if status is not None and status.returncode == 0:
+            fields = os.fsdecode(status.stdout).split("\0")
+            index = 0
+            while index < len(fields):
+                entry = fields[index]
+                index += 1
+                if len(entry) < 4:
+                    continue
+                status, raw_path = entry[:2], entry[3:]
+                if "R" in status or "C" in status:
+                    index += 1
+                if not raw_path:
+                    continue
+                absolute = git_root / raw_path
+                try:
+                    rel = absolute.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if rel and rel != ".":
+                    files.add(rel)
+    else:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            for filename in filenames:
+                path = Path(dirpath) / filename
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                files.add(rel)
+    return sorted(
+        rel
+        for rel in files
+        if (root / rel).exists() or (root / rel).is_symlink()
+    )
+
+
+def _sidecar_leaks(root: Path, entry: dict) -> list[str]:
+    patterns = _sidecar_forbidden_paths(entry)
+    return [rel for rel in _repo_files(root) if _is_sidecar_leak(rel, patterns)]
+
+
+def check_sidecar_isolation(entry: dict, root: Path, pack: Path) -> dict:
+    """Verify the sidecar vault exists and the app repo stays leak-free."""
+    check_id = "sidecar-isolation"
+    title = "sidecar isolation (zero-leak)"
+    pack = Path(pack)
+    root = Path(root).resolve()
+    sidecar_path = _resolve_sidecar_root(entry, root, pack)
+    if sidecar_path is None:
+        return _result(
+            check_id,
+            title,
+            FAIL,
+            "sidecar_root is not configured for a sidecar-mode project",
+            fix="set sidecar_root to the sidecar vault directory",
+        )
+    missing = not sidecar_path.is_dir()
+    leaks = _sidecar_leaks(root, entry)
+    if leaks:
+        shown = ", ".join(leaks[:8]) + (" …" if len(leaks) > 8 else "")
+        detail = f"zero-leak: leaked files in repo: {shown}"
+        if missing:
+            detail = f"sidecar_root missing: {sidecar_path}; {detail}"
+        return _result(
+            check_id,
+            title,
+            FAIL,
+            detail,
+            fix=(
+                f"remove leaked sidecar files from {root} and keep specs, "
+                f"design, and features in sidecar_root ({sidecar_path})"
+            ),
+        )
+    if missing:
+        return _result(
+            check_id,
+            title,
+            FAIL,
+            f"sidecar_root missing: {sidecar_path}",
+            fix=f"create the sidecar vault at {sidecar_path} or fix sidecar_root",
+        )
+    return _result(
+        check_id,
+        title,
+        PASS,
+        f"zero-leak: clean (sidecar_root={sidecar_path})",
+    )
+
+
 # --- (c) storage & resources -----------------------------------------------
 
 
@@ -826,6 +1009,14 @@ def run_preflight(
             ),
         ),
     ]
+    if str(entry.get("sidecar_root") or "").strip():
+        executed.append(
+            (
+                "sidecar-isolation",
+                "sidecar isolation (zero-leak)",
+                lambda: check_sidecar_isolation(entry, root, pack),
+            )
+        )
     checks = _run_checks(executed)
 
     failed = [c for c in checks if c["status"] == FAIL]

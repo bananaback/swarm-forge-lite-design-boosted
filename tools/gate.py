@@ -325,6 +325,34 @@ def _expand_str(text: str, project: Path, artifacts: Path, pack: Path) -> str:
     )
 
 
+def _resolve_sidecar_root(
+    raw: object,
+    pack: Path,
+    project: Path,
+    artifacts: Path | None = None,
+) -> Path:
+    resolved_artifacts = artifacts or (pack / "tmp")
+    text = _expand_str(str(raw).strip(), project, resolved_artifacts, pack)
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = pack / path
+    return path.resolve()
+
+
+def _resolve_entry_path(
+    raw: object,
+    project: Path,
+    pack: Path,
+    artifacts: Path | None = None,
+) -> Path:
+    resolved_artifacts = artifacts or (pack / "tmp")
+    text = _expand_str(str(raw).strip(), project, resolved_artifacts, pack)
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = project / path
+    return path.resolve()
+
+
 def _expand(
     command: list[str],
     project: Path,
@@ -421,7 +449,9 @@ def _default_gates(
         baseline_args: list[str] = []
         baseline_rel = entry.get("baseline_file")
         if baseline_rel:
-            baseline_path = (project / str(baseline_rel)).resolve()
+            baseline_path = _resolve_entry_path(
+                baseline_rel, project, base_pack, resolved_artifacts
+            )
             if baseline_path.is_file():
                 baseline_args = ["--baseline", str(baseline_path)]
         dry_extra = _extra_args(entry.get("dry_args"))
@@ -1900,6 +1930,13 @@ def _environment(
     environment.update(
         runtimeenv.runtime_env(base_pack, name, identity_entry, worktree=worktree)
     )
+    raw_sidecar = str(entry.get("sidecar_root") or "").strip()
+    if raw_sidecar and not str(environment.get("SWARM_SIDECAR_ROOT") or "").strip():
+        environment["SWARM_SIDECAR_ROOT"] = str(
+            _resolve_sidecar_root(
+                raw_sidecar, base_pack, project, resolved_artifacts
+            )
+        )
     environment["SWARM_ARTIFACTS_DIR"] = str(resolved_artifacts)
     environment.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     # Every fallback cache lives in the pack, so a tool run from the workspace
@@ -2035,6 +2072,13 @@ def make_context(
             pack=Path(pack),
         )
     )
+    raw_sidecar = str(entry.get("sidecar_root") or "").strip()
+    if raw_sidecar and not str(resolved_env.get("SWARM_SIDECAR_ROOT") or "").strip():
+        resolved_env["SWARM_SIDECAR_ROOT"] = str(
+            _resolve_sidecar_root(
+                raw_sidecar, Path(pack), resolved_project, resolved_artifacts
+            )
+        )
     resolved_tag = str(acceptance_tag or "").strip()
     if resolved_tag:
         # The acceptance runner may be behave, a bespoke python script, or

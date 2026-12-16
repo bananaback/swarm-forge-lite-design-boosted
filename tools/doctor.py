@@ -13,6 +13,7 @@ last check of an install.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import importlib.util
 import json
 import os
@@ -282,6 +283,140 @@ def _expand_entry_value(value: str, pack: Path, entry: dict, project: Path | Non
     return text
 
 
+SIDECAR_FORBIDDEN_PATHS = (
+    "design/",
+    "docs/specs/",
+    "tests/features/",
+    "AGENTS.md",
+    "PROJECT.md",
+    ".swarmforge.json",
+    ".swarmforge/",
+)
+
+
+def _sidecar_forbidden_paths(entry: dict) -> list[str]:
+    configured = entry.get("sidecar_forbidden_paths")
+    if isinstance(configured, (list, tuple)):
+        return [str(item) for item in configured if str(item).strip()]
+    return list(SIDECAR_FORBIDDEN_PATHS)
+
+
+def _resolve_sidecar_root(pack: Path, entry: dict, project: Path) -> Path | None:
+    raw = str(entry.get("sidecar_root") or "").strip()
+    if not raw:
+        return None
+    expanded = _expand_entry_value(raw, pack, entry, project)
+    path = Path(expanded).expanduser()
+    if not path.is_absolute():
+        path = pack / path
+    return path.resolve()
+
+
+def _is_sidecar_leak(path: str, patterns: list[str]) -> bool:
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return False
+    if cleaned.lower().endswith(".feature"):
+        return True
+    for pattern in patterns:
+        candidate = str(pattern).replace("\\", "/").strip()
+        if not candidate:
+            continue
+        if any(ch in candidate for ch in "*?["):
+            if fnmatch.fnmatchcase(cleaned, candidate):
+                return True
+            if fnmatch.fnmatchcase(cleaned.rsplit("/", 1)[-1], candidate):
+                return True
+            continue
+        base = candidate.rstrip("/")
+        if not base:
+            return True
+        target = cleaned.rstrip("/")
+        if target == base or target.startswith(base + "/"):
+            return True
+    return False
+
+
+def _repo_files(project: Path) -> list[str]:
+    project = project.resolve()
+    files: set[str] = set()
+    git_root: Path | None = None
+    try:
+        root_proc = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if root_proc.returncode == 0 and root_proc.stdout.strip():
+            git_root = Path(root_proc.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        git_root = None
+    if git_root is not None:
+        try:
+            tracked = subprocess.run(
+                ["git", "-C", str(project), "ls-files", "-z"],
+                capture_output=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            tracked = None
+        if tracked is not None and tracked.returncode == 0:
+            for raw in tracked.stdout.split(b"\0"):
+                if raw:
+                    files.add(os.fsdecode(raw).replace("\\", "/"))
+        try:
+            status = subprocess.run(
+                ["git", "-C", str(project), "status", "--porcelain", "-z", "-uall"],
+                capture_output=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            status = None
+        if status is not None and status.returncode == 0:
+            fields = os.fsdecode(status.stdout).split("\0")
+            index = 0
+            while index < len(fields):
+                entry = fields[index]
+                index += 1
+                if len(entry) < 4:
+                    continue
+                code, raw_path = entry[:2], entry[3:]
+                if "R" in code or "C" in code:
+                    index += 1
+                if not raw_path:
+                    continue
+                absolute = git_root / raw_path
+                try:
+                    rel = absolute.relative_to(project).as_posix()
+                except ValueError:
+                    continue
+                if rel and rel != ".":
+                    files.add(rel)
+    else:
+        for dirpath, dirnames, filenames in os.walk(project):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            for filename in filenames:
+                path = Path(dirpath) / filename
+                try:
+                    rel = path.relative_to(project).as_posix()
+                except ValueError:
+                    continue
+                files.add(rel)
+    return sorted(
+        rel
+        for rel in files
+        if (project / rel).exists() or (project / rel).is_symlink()
+    )
+
+
+def _sidecar_leaks(project: Path, entry: dict) -> list[str]:
+    patterns = _sidecar_forbidden_paths(entry)
+    return [rel for rel in _repo_files(project) if _is_sidecar_leak(rel, patterns)]
+
+
 def _shared_venv_rows(
     pack: Path, entry: dict, project: Path | None
 ) -> list[tuple[str, str]]:
@@ -424,6 +559,24 @@ def _project_rows(pack: Path, entry: dict, name: str) -> list[tuple[str, str]]:
     if not project.is_dir():
         return [_row("fail", f"project tree missing: {project} — fix project_root")]
     rows.append(_row("ok", f"project tree: {project}"))
+
+    raw_sidecar = str(entry.get("sidecar_root") or "").strip()
+    if raw_sidecar:
+        sidecar_path = _resolve_sidecar_root(pack, entry, project)
+        exists = sidecar_path is not None and sidecar_path.is_dir()
+        rows.append(
+            _row("ok" if exists else "fail", f"mode: sidecar ({sidecar_path})")
+        )
+        leaks = _sidecar_leaks(project, entry)
+        if leaks:
+            rows.append(
+                _row(
+                    "fail",
+                    f"zero-leak: leaked files in repo: {', '.join(leaks[:5])}",
+                )
+            )
+        else:
+            rows.append(_row("ok", "zero-leak: clean"))
 
     for root in entry.get("source_roots", []):
         path = (project / root).resolve()

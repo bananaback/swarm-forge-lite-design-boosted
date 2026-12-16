@@ -472,6 +472,18 @@ def _expand_token(text: str, pack: Path, project_root: Path, artifacts: Path) ->
     )
 
 
+def _resolve_sidecar_root(
+    entry: dict, pack: Path, project_root: Path, gates: Path
+) -> Path | None:
+    raw = str(entry.get("sidecar_root") or "").strip()
+    if not raw:
+        return None
+    path = Path(_expand_token(raw, pack, project_root, gates)).expanduser()
+    if not path.is_absolute():
+        path = pack / path
+    return path.resolve()
+
+
 def _concurrency_settings(config: dict) -> tuple[int, int]:
     """Resolve ``(disk workbench cap, pytest workers per agent)``.
 
@@ -939,6 +951,9 @@ def resolve_env_map(
     env.update(
         runtimeenv.runtime_env(pack, project_name, entry, worktree=worktree_path)
     )
+    sidecar_path = _resolve_sidecar_root(entry, pack, project_root, gates)
+    if sidecar_path is not None:
+        env["SWARM_SIDECAR_ROOT"] = str(sidecar_path)
 
     isolated_venv = bool(meta.get("isolated_venv"))
     shared_venv: Path | None = None

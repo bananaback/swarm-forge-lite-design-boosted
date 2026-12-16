@@ -30,6 +30,7 @@ been installed yet.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import importlib.util
 import inspect
@@ -358,6 +359,24 @@ def _protected_prefixes(entry: dict) -> list[str]:
     return list(preflight.DEFAULT_PROTECTED_PATHS)
 
 
+SIDECAR_FORBIDDEN_PATHS = (
+    "design/",
+    "docs/specs/",
+    "tests/features/",
+    "AGENTS.md",
+    "PROJECT.md",
+    ".swarmforge.json",
+    ".swarmforge/",
+)
+
+
+def _sidecar_forbidden_paths(entry: dict) -> list[str]:
+    configured = entry.get("sidecar_forbidden_paths")
+    if isinstance(configured, (list, tuple)):
+        return [str(item) for item in configured if str(item).strip()]
+    return list(SIDECAR_FORBIDDEN_PATHS)
+
+
 def _within(path: str, prefixes: list[str]) -> bool:
     cleaned = path.replace("\\", "/").strip()
     while cleaned.startswith("./"):
@@ -369,6 +388,24 @@ def _within(path: str, prefixes: list[str]) -> bool:
         candidate = candidate.rstrip("/")
         if cleaned == candidate or cleaned.startswith(f"{candidate}/"):
             return True
+    return False
+
+
+def _is_sidecar_leak(path: str, patterns: list[str]) -> bool:
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned.lower().endswith(".feature"):
+        return True
+    if _within(cleaned, patterns):
+        return True
+    for pattern in patterns:
+        candidate = str(pattern).replace("\\", "/").strip()
+        if any(ch in candidate for ch in "*?["):
+            if fnmatch.fnmatchcase(cleaned, candidate):
+                return True
+            if fnmatch.fnmatchcase(cleaned.rsplit("/", 1)[-1], candidate):
+                return True
     return False
 
 
@@ -447,14 +484,31 @@ def commit_workbench(
         except ValueError:
             rel = ""
         prefix = "" if rel == "." else rel
+        sidecar_root = str(entry.get("sidecar_root") or "").strip()
+        sidecar_patterns = _sidecar_forbidden_paths(entry) if sidecar_root else []
         matched: list[str] = []
         for path in changed:
             candidates = [path]
             if prefix and path.startswith(f"{prefix}/"):
                 candidates.append(path[len(prefix) + 1 :])
-            if any(_within(candidate, protected) for candidate in candidates):
+            if sidecar_root:
+                hit = any(
+                    _is_sidecar_leak(candidate, sidecar_patterns)
+                    for candidate in candidates
+                )
+            else:
+                hit = any(_within(candidate, protected) for candidate in candidates)
+            if hit:
                 matched.append(path)
         if matched:
+            if sidecar_root:
+                raise IntegrateError(
+                    "sidecar zero-leak policy violation: refusing to commit "
+                    "leaked file(s): "
+                    + ", ".join(sorted(set(matched)))
+                    + " — specs/design/features live in sidecar_root, never in "
+                    "project_root"
+                )
             raise IntegrateError(
                 "refusing to commit protected path(s): " + ", ".join(sorted(set(matched)))
             )
