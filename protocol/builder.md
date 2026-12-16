@@ -23,7 +23,10 @@ Builder owns the complete inner loop inside its assigned `write_scope` and
 When `SWARM_SIDECAR_ROOT` is set, `write_scope` and `test_scope` contain only
 production code and ordinary unit tests. Never create `AGENTS.md`,
 `PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, or `*.feature`
-files in the target repo. `sf vault status` shows the active vault and `sf vault audit` proves the app repo is clean; `sf init-docs` and
+files in the target repo. Never introduce pack path imports, `SWARM_*` env
+variables, harness names, or synthetic worker names/authors in target app
+code, comments, tests, or commit messages — keep the app repo 100% standalone
+and harness-free. `sf vault status` shows the active vault and `sf vault audit` proves the app repo is clean; `sf init-docs` and
 `sf export-contract` refuse the repo without `--force`, and `sf doctor`,
 `sf preflight`, and `sf integrate commit-wb` fail mechanically on leaks. Treat a leak as a red gate immediately.
 

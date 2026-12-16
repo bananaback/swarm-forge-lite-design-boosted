@@ -26,7 +26,7 @@ Every finding names an exact line, search, or run:
 1. **Scope check.** List changed files with `git status --short` and `git diff --name-only`, scoped to the task. Anything outside `write_scope` /
    `test_scope` is a scope finding. When `sidecar_root` is set (`SWARM_SIDECAR_ROOT`), run `sf vault status` and `sf vault audit`; any leaked
    `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, or `*.feature` file in the target repo is a reject finding with exact `path:line`
-   remedy. Report the zero-leak result beside the gate evidence.
+   remedy. Reject any newly added pack dependency, pack import, `SWARM_*` env coupling, harness name, or synthetic worker author/comment in target app diffs (`path:line`). Report the zero-leak result beside the gate evidence.
 2. **Scenario mapping.** Map every changed test to its dispatched scenario or `.feature` scenario. An orphan test and an untested scenario are both findings.
 3. **Exact oracle audit.** Each test must satisfy:
    - **One behavior, one sharp oracle.** Exact expected value or exact typed exception; `is not None`, bare truthiness, and `raises(Exception)` prove nothing.

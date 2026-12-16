@@ -30,8 +30,7 @@ present in the pack, sidecar, or repo.
 - **Sidecar Vault Mode** (`sidecar_root` set, exported as `SWARM_SIDECAR_ROOT`): specs, design models, and features live strictly inside `sidecar_root`
   (`design/`, `docs/specs/`, `features/`), with `policy.json`, `baseline.json`, and sidecar `acceptance/run_acceptance.py` (canonical templates: `../examples/pack.sidecar.example.json` and `../examples/sidecar-vault/`). Zero writes to repo `design/`,
   `docs/specs/`, `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`, or `*.feature`.
-- **Vault guards:** `sf init-docs` and `sf export-contract` refuse a sidecar repo without `--force`; `sf doctor`, `sf preflight`, and `sf integrate commit-wb`
-  mechanically fail on leaked SwarmForge or feature files. Any leak is a red gate.
+- **Vault guards & zero-trace app hygiene:** `sf init-docs` and `sf export-contract` refuse a sidecar repo without `--force`; `sf doctor`, `sf preflight`, and `sf integrate commit-wb` mechanically fail on leaked SwarmForge or feature files. Any leak is a red gate. Even in `in-repo` projects, never add new pack imports, `SWARM_*` environment coupling, harness names, or synthetic worker git authors/identities into target app source, tests, comments, or commit messages.
 
 ## Do-Not-Skip Prerequisites
 

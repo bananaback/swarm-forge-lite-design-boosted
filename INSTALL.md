@@ -117,30 +117,27 @@ behind or diverged from `HEAD`.
 
 ## Track C — Migrating an Existing Project to v0.5.0
 
-When bringing a repository configured for v3 or an earlier pack version up to
-v0.5.0, obey the **preservation rule first**:
+When bringing a repository configured for an earlier pack version up to v0.5.0,
+obey BOTH the **preservation rule** and the **stealth zero-trace rule**:
 
-> **Never rewrite proven unit/acceptance test assertions or touch application production logic during a harness migration.** Migrate only `config/pack.local.json` and the thin test/acceptance runner wiring.
+> **Never rewrite proven unit/acceptance test assertions, never touch application production logic, and never introduce harness dependencies (`SWARM_*` env variables, pack imports, or harness/worker names in code or commits) inside a stealth/shared application repository.**
 
-1. **Update local wiring (`config/pack.local.json`):**
+1. **Update local wiring (`config/pack.local.json`) — outside the app repo:**
    - Enable `worktree_mode: true`, adaptive pool (`concurrency.max_agents: "auto"`, `max_worktrees: 32`), and weighted admission (`admission.weighted: true`, `memory_floor_mb: 1500`).
-   - Optionally point `sidecar_root` (see [examples/pack.sidecar.example.json](examples/pack.sidecar.example.json)) if converting a shared project from In-Repo Mode to stealth sidecar mode.
-   - Define a dedicated `verify-task` / `acceptance` gate command or let `sf gate verify-task` compose `lint -> format_check -> unit -> crap --changed -> dry --changed -> acceptance`.
-2. **Migrate acceptance runner wiring (`<tests>/acceptance/run_acceptance.py`):**
-   - Replace legacy external parser commands with SwarmForge's built-in pure-Python APS modules imported from `<PACK>/tools` (`aps.gherkin.parse_string`, `aps.gherkin.write_json`, `aps.dry.check_ir_dry`, `aps.dry.write_json`).
-   - Add `SWARM_ACCEPTANCE_TAG` support: normalize `@<tag>`, filter `*.feature` files only when no explicit feature stems were passed, and exit `0` when 0 features match a task tag.
-   - Honor `SWARM_WORKERS` (run single-worker when `SWARM_WORKERS=1` or `SWARM_SWARM_MODE=1`, and pass parallel worker flags only if supported).
-   - Keep test-runner caches under `<artifacts_root>` or disable local cache writes inside the repo so git status stays clean.
-   - Validate `SWARM_CONFIG`-derived pack paths by checking `(candidate / "tools").is_dir()` before accepting `SWARM_CONFIG.parent.parent` (falling back to `SWARM_PACK` or the sibling pack directory when an external temp config path is passed).
-3. **Verify worktree provenance:** confirm your test bootstrap derives checkout root from its own file location or git toplevel and rejects mismatched `SWARM_WORKDIR` or leaked `PYTHONPATH`.
+   - Optionally point `sidecar_root` (see [examples/pack.sidecar.example.json](examples/pack.sidecar.example.json)) to keep acceptance runners, specs, designs, and `*.feature` files stealth inside `<PACK>/local/vault/<project>/` with zero harness trace inside the app repo.
+   - Define `verify-task` / `acceptance` commands inside `<PACK>/config/pack.local.json` or `<PACK>/local/vault/<project>/acceptance/run_acceptance.py` rather than adding harness code into the app repo.
+2. **Keep the app repository 100% harness-free in Stealth / Sidecar Mode:**
+   - Acceptance runners, Gherkin parsing (`aps.gherkin` / `aps.dry`), `SWARM_ACCEPTANCE_TAG` filtering, `SWARM_WORKERS` handling, and pack-path resolution belong in `<PACK>/local/vault/<project>/acceptance/run_acceptance.py`, NOT inside app-repo tests.
+   - Only when a personal repository explicitly owns and adopts an **In-Repo** runner should `<tests>/acceptance/run_acceptance.py` live in-repo (and even then, commit messages and identifiers stay neutral, describing only behavior — never naming external harness or synthetic worker identities).
+3. **Verify worktree isolation without modifying app logic:** verify ordinary app unit tests run cleanly when `PYTHONPATH` points at the worktree checkout (`SWARM_WORKDIR` is passed in the environment by `sf gate` without requiring harness code inside a stealth repo's unit suite).
 4. **Verify end-to-end after migration:**
    ```sh
    python3 tools/sf.py install inspect --root ../myproject --json
+   python3 tools/sf.py vault audit --project <p>   # required if Sidecar Mode
    python3 tools/sf.py doctor --project <p>
    python3 tools/sf.py preflight --project <p> --no-fetch
    python3 tools/sf.py gate verify-task --project <p>
    python3 tools/sf.py gate acceptance --project <p>
-   python3 tools/sf.py gate verify-task --project <p> --tag nonexistent_tag_xyz
    ```
 
 ## Adaptive Concurrency Config

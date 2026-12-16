@@ -24,6 +24,11 @@ cleanly with full reasoning/output visibility and zero quota waste.
   relies on prefix continuity for KV-cache hits (80–98%+ `cacheReadTokens`). Keep
   shared system/protocol context static at the top and put task specifics at the
   end.
+- **Zero-trace hygiene on target app repos:** never instruct workers to set
+  fake `git config user.name` / `user.email` (for example `Worker M2 <worker-m2@local>`),
+  and never add harness names, `SWARM_*` env coupling, or pack imports into
+  target application code, tests, comments, or commit messages. Target app repos
+  must stay clean, standalone, and indistinguishable from normal engineering work.
 
 ## 2. Pre-Dispatch Check: Headless Profile & `dsh-opencode-wire`
 
