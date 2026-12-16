@@ -7,6 +7,8 @@ through unchanged. `$PACK` is the pack root (`config/`, `constitution.md`);
 `$PROJECT` is the resolved `project_root`. Scratch and workbench state live
 under `<PACK>/tmp/`; ephemeral worktrees live beside the pack under
 `<PACK PARENT>/.wt-<wb-id>`.
+Cold start anchors at `<PACK>/README.md` and `constitution.md` with zero
+reliance on a target repository's `AGENTS.md`.
 
 ## Config resolution and layering
 
@@ -70,7 +72,9 @@ Sequence metrics, `forbid_foreign_in`/`strict_unranked` policy, and runtime/docs
 validation; `--include-type-only` counts conditional type-only edges. `preflight`
 reports upstream drift, base architecture health, storage/worktree capacity,
 shared virtualenv presence, and (in sidecar mode) zero-leak isolation;
-`--allow-fuse` downgrades FUSE to a loud warning.
+`--allow-fuse` downgrades FUSE to a loud warning. In Sidecar Vault Mode
+`preflight` fails closed (`FAIL`) when an initialized watermark is behind or
+diverged from `HEAD`.
 ### `init-docs`, `export-contract`, `clean`
 
 ```sh
@@ -191,7 +195,7 @@ is never modified; the operator merges `swarm/<goal-id>` once.
 sf vault init <project> [--path <dir>] [--git] [--dry-run] [--json]
 sf vault status [--project <p>] [--json]
 sf vault audit [--project <p>] [--json]
-sf vault sync [--project <p>] [--fetch] [--mark] [--strict] [--json]
+sf vault sync [--project <p>] [--base-ref <ref>] [--fetch] [--diff] [--mark] [--verify] [--ack <summary>] [--force] [--strict] [--json]
 sf native check [--remote <name>] [--strict] [--json]
 sf native audit <paths...> [--embedded] [--arch <arch>] [--strict] [--json]
 sf native parse <ptxas|sanitizer|gst-leaks|abi|nsys|ncu|tegrastats> [file|-] [--max-regs N] [--require-symbol <sym>]... [--json]
@@ -209,10 +213,14 @@ sf selftest [--gates] [--coverage]
 `acceptance/run_acceptance.py` under the sidecar vault; `--git` initializes a
 repository there. `vault status` reports mode, vault location, counts, and
 `zero_leak`; `vault audit` scans tracked plus dirty/untracked repo paths, exits
-`1` on any leak and `0` when clean. `vault sync` reports upstream changes
-affecting specs, features, design, or tests; `--fetch` fetches upstream refs
-first, `--mark` records the reviewed upstream state, and `--strict` treats
-unmarked drift as a failure. `native arch` is the C/C++ parity gate: `#include`
+`1` on any leak and `0` when clean. `vault sync` compares the recorded watermark
+with `--base-ref` (default `HEAD`) and reports `code_drift`, `history_diverged`,
+`upstream_doc_changes`, and `new_baseline_forbidden`. `--diff` prints the drift
+hunks, `--fetch` refreshes upstream refs first, and `--mark` records the reviewed
+state; `--mark --verify --ack "<summary>"` requires an explicit reconciliation
+summary and post-reconciliation verification instead of a rubber-stamp watermark.
+`--force` is an explicit override and is never a substitute for reconciling
+drift; `--strict` treats unmarked drift as a failure. `native arch` is the C/C++ parity gate: `#include`
 dependency-rule/cycle checks, CRAP scoring, and optional LCOV report; it exits
 `2` on a CRAP breach and `1` on other violations. `native`/`remote` are optional
 and activate only when configured; remotes marked `protected: true` refuse
@@ -306,7 +314,8 @@ no `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, or
 ```sh
 sf install apply --root <repo> --name <p> --sidecar
 sf vault init <p> --git
-sf vault sync [--fetch] [--mark] [--strict]
+sf vault sync --diff [--fetch] [--base-ref <ref>] [--strict]
+sf vault sync --mark --verify --ack "<concise reconciliation summary>"
 sf vault audit
 sf doctor
 ```
@@ -314,3 +323,9 @@ sf doctor
 `sf doctor`, `sf preflight`, and `sf integrate commit-wb` mechanically fail on
 any leaked sidecar/feature file in the app repo; `sf init-docs` and
 `sf export-contract` refuse to write into a sidecar-mode repo without `--force`.
+Sidecar drift is fail-closed: `sf vault sync --diff` reports `code_drift`,
+`history_diverged`, `upstream_doc_changes`, and `new_baseline_forbidden`;
+reconcile every hunk before `sf vault sync --mark --verify --ack "<summary>"`,
+never use `--mark` or `--force` merely to silence drift, and expect
+`sf preflight` to fail closed (`FAIL`) when an initialized watermark is behind or
+diverged from `HEAD`.

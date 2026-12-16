@@ -19,6 +19,38 @@ operator
   -> operator               one ordinary git merge from swarm/<goal-id> to main
 ```
 
+## Cold-Start Entry Point & Warm-Up
+
+Reference `<PACK>/README.md` directly to boot a fresh `planner-lead` session.
+Cold start is self-contained and has zero reliance on the target repository's
+`AGENTS.md`: in collaborative repositories `AGENTS.md` belongs to the team, so
+the pack's own cold-start order replaces depending on a repo-owned file.
+
+Send this once to wake the `planner-lead`, wait for its ready reply, then give
+the task directly:
+
+> "Hello planner-lead, read this pack in cold-start order to warm up your context and tell me when you are ready."
+
+### Cold-Start Reading Order
+
+1. Run `python3 tools/sf.py doctor`. Exit `0` means the install is sound; exit
+   `1` names the blocking item and its remedy.
+2. Read this file (`<PACK>/README.md`), then [constitution.md](constitution.md)
+   and `constitution/articles/` in order:
+   [engineering.md](constitution/articles/engineering.md),
+   [workflow.md](constitution/articles/workflow.md), and
+   [communication.md](constitution/articles/communication.md).
+3. Read `PROJECT.md` when present as optional target context: `<PROJECT>/PROJECT.md`
+   in In-Repo Mode, or `<PACK>/PROJECT.md` / `<sidecar_root>/PROJECT.md` if present
+   in Sidecar Vault Mode. Never require `PROJECT.md` inside a collaborative target
+   repository.
+4. Read [protocol/README.md](protocol/README.md) for the role pipeline, order
+   rules, and gates, then your role card under `protocol/` (or generate a packet
+   with `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`).
+5. Resolve project config from `config/pack.local.json` with `SWARM_CONFIG`,
+   project-root `.swarmforge.json` layering, and a read-only legacy
+   `config/pack.json` fallback. Never edit the tracked legacy file.
+
 ## Architecture & Dual Modes
 
 | Concern | In-Repo Mode | Sidecar Vault Mode |
@@ -28,7 +60,7 @@ operator
 | Design, specs, features | Inside the project checkout (`design/`, `docs/specs/`, `*.feature`) | Outside the target repo under `sidecar_root` |
 | Policy, baseline, acceptance runner | In the project repo | In the vault (`policy.json`, `baseline.json`, `acceptance/run_acceptance.py`) |
 | Git footprint | Cases and specs are project knowledge | Only clean production code and ordinary unit tests |
-| Vault CLI | Not required | `sf vault init\|status\|audit\|sync --mark` |
+| Vault CLI | Not required | `sf vault init\|status\|audit\|sync --diff\|sync --mark --verify --ack` |
 | Export path | `sf export-contract` writes the neutral contract into the repo | `sf init-docs` and `sf export-contract` refuse without `--force` |
 
 Entry points:
@@ -42,14 +74,19 @@ python3 tools/sf.py install apply --root <project> --name <p> --sidecar
 python3 tools/sf.py vault init <p> [--git]
 python3 tools/sf.py vault status
 python3 tools/sf.py vault audit
-python3 tools/sf.py vault sync --mark
+python3 tools/sf.py vault sync --diff
+python3 tools/sf.py vault sync --mark --verify --ack "<reconciliation summary>"
 ```
 
 Zero-leak guards are mechanical, not advisory. `sf doctor`, `sf preflight`, and
 `sf integrate commit-wb` fail on any leaked SwarmForge or feature file in the
 target repository. `sf vault audit` checks the working tree and tracked files;
-`sf vault sync --mark` records a git watermark so later drift is detectable and
-only intended files move between the vault and the repo. Teammate baseline
+`sf vault sync --diff` compares the recorded watermark with `HEAD` and reports
+`code_drift`, `history_diverged`, `upstream_doc_changes`, and
+`new_baseline_forbidden`. Reconcile every reported hunk before running
+`sf vault sync --mark --verify --ack "<summary>"` to record a verified
+watermark. In Sidecar Vault Mode, `sf preflight` fails closed (`FAIL`) when an
+initialized watermark is behind or diverged from `HEAD`. Teammate baseline
 resilience means another developer cloning the app repo never needs the pack and
 never sees vault metadata: the exported contract and ordinary unit tests remain
 the only shared interface.
@@ -125,33 +162,9 @@ python3 tools/sf.py install apply --root ../myproject --name <p> --sidecar
 python3 tools/sf.py vault init <p> --git
 python3 tools/sf.py vault status
 python3 tools/sf.py vault audit
+python3 tools/sf.py vault sync --diff
 python3 tools/sf.py doctor
 ```
-
-### Cold Start Reading Order
-
-If you are an agent opening this pack for the first time:
-
-1. Run `python3 tools/sf.py doctor`. Exit `0` means the install is sound; exit
-   `1` names the blocking item and its remedy.
-2. Read [constitution.md](constitution.md), then `constitution/articles/` in
-   order: [engineering.md](constitution/articles/engineering.md),
-   [workflow.md](constitution/articles/workflow.md), and
-   [communication.md](constitution/articles/communication.md).
-3. Read `PROJECT.md`, the environment and architecture record.
-4. Read [protocol/README.md](protocol/README.md) for the role pipeline, order
-   rules, and gates, then your role card under `protocol/` (or generate a packet
-   with `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`).
-5. Resolve project config from `config/pack.local.json` with `SWARM_CONFIG`,
-   project-root `.swarmforge.json` layering, and a read-only legacy
-   `config/pack.json` fallback. Never edit the tracked legacy file.
-
-### Planner-Lead Warm-Up Sentence
-
-> `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
-
-Send this once to wake the planner-lead, wait for its ready reply, then give the
-task directly.
 
 ## Changelog — 0.5.0 Innovations & Engineering Foundations
 
@@ -186,8 +199,16 @@ task directly.
   scan.
 - **Out-of-Tree Sidecar Isolation with Git Watermark Drift Sync.** Design
   artifacts exercise no information flow into the target repository; `sf vault
-  audit` proves the zero-leak boundary and `sf vault sync --mark` records a git
-  watermark so external drift is detected before it can contaminate work.
+  audit` proves the zero-leak boundary and `sf vault sync --diff` detects
+  `code_drift`, `history_diverged`, `upstream_doc_changes`, and
+  `new_baseline_forbidden`. Drift is reconciled (Adopt / Defect / Ambiguous)
+  before `sf vault sync --mark --verify --ack` records a verified watermark, and
+  `sf preflight` fails closed on an initialized watermark behind or diverged
+  from `HEAD`.
+- **Self-contained cold start and canonical `planner-lead` naming.** Cold start
+  anchors at `<PACK>/README.md` and `constitution.md` with zero reliance on
+  target-repo `AGENTS.md`, and the canonical warm-up prompt standardizes
+  `planner-lead` across docs and role cards.
 
 ## Soft Local, Hard Boundary (In-Repo Mode)
 

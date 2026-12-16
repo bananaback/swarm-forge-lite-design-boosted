@@ -7,11 +7,15 @@ operator owns git history and the final merge to `main`.
 
 ## Cold-Start Reading Order
 
-Read in order before acting:
+Cold start anchors at `<PACK>/README.md` and this file (`constitution.md`) with
+zero dependency on the target repository's `AGENTS.md`. Read in order before
+acting:
 
 1. `constitution/articles/` — `engineering.md`, then `workflow.md`, then
    `communication.md`.
-2. `PROJECT.md` — the project's environment and architecture record.
+2. `PROJECT.md` — optional target context: `<PROJECT>/PROJECT.md` in In-Repo
+   Mode, or `<PACK>/PROJECT.md` / `<sidecar_root>/PROJECT.md` if present in
+   Sidecar Vault Mode; never require it inside a collaborative target repo.
 3. `protocol/` — `README.md` for the role pipeline, order rules, and gates, then
    the role card (or `python3 tools/sf.py brief <role> --wb <wb-id>`).
 4. `config/pack.local.json` — the live project wiring. A tracked legacy

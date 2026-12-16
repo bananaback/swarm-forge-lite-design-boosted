@@ -28,6 +28,16 @@
   acceptance runner outside the target repository. Zero-leak guards in
   `sf init-docs`, `sf export-contract`, `sf integrate commit-wb`, `sf doctor`,
   and `sf preflight` fail on leaked harness or feature files in the app repo.
+- **Guarded sidecar drift reconciliation**: `sf vault sync --diff` reports
+  `code_drift`, `history_diverged`, `upstream_doc_changes`, and
+  `new_baseline_forbidden`; drift is classified Adopt / Defect / Ambiguous before
+  a non-rubber-stamp `sf vault sync --mark --verify --ack "<summary>"` records
+  the verified watermark, and `sf preflight` fails closed on an initialized
+  watermark behind or diverged from `HEAD`.
+- **Zero-`AGENTS.md` self-contained cold start**: cold start anchors at
+  `<PACK>/README.md` and `constitution.md` with mode-aware `PROJECT.md`
+  resolution, and the canonical `planner-lead` role name and warm-up prompt are
+  standardized across docs and role cards.
 - **Config schema and CLI alignment**: `"auto"` `concurrency.max_agents`,
   `max_worktrees`, `agent_ram_mb`, `hard_max_agents`, weighted admission keys,
   the top-level `supervisor` block, and the `vault` command across briefs,

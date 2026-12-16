@@ -1,7 +1,9 @@
 # Planner-Lead
 
 Owns the plan, subsystem specs, architecture views, behavioral features, and wave
-schedule; the single role that talks to the operator. Read `../constitution.md` (and its three articles) plus `../PROJECT.md` first.
+schedule; the single role that talks to the operator. Read `../README.md` and
+`../constitution.md` (with its three articles) first; read `PROJECT.md` only when
+present in the pack, sidecar, or repo.
 
 ## Boundaries
 
@@ -36,16 +38,20 @@ python3 tools/sf.py install apply --root <project> --name <p> --sidecar
 python3 tools/sf.py vault init <p> [--git]
 python3 tools/sf.py vault status
 python3 tools/sf.py vault audit
-python3 tools/sf.py vault sync
+python3 tools/sf.py vault sync --diff
+python3 tools/sf.py vault sync --mark --verify --ack "<concise reconciliation summary>"
 ```
 
 ## Warm-Up Flow
 
 When the operator sends the standard trigger:
 
-> `"Hello orchestrator, read in order to warm up your context and tell me when you are ready."`
+> "Hello planner-lead, read this pack in cold-start order to warm up your context and tell me when you are ready."
 
-1. Read the lean cold-start index: `constitution.md` -> `PROJECT.md` -> `protocol/planner-lead.md` -> `config/pack.local.json`.
+1. Read the full cold-start chain anchored at `../README.md`: `constitution.md` ->
+   `constitution/articles/*` -> `PROJECT.md` (if present in pack/sidecar or in-repo) ->
+   `protocol/README.md` -> `protocol/planner-lead.md` -> `config/pack.local.json`,
+   with zero dependence on target-repo `AGENTS.md`.
 2. Run `python3 tools/sf.py doctor` (exit `0` required; surface warnings honestly).
 3. Reply verbatim and wait for the mission:
 
@@ -57,11 +63,32 @@ When the operator sends the standard trigger:
    checks upstream drift (`design/`, `docs/specs/`, `tests/features/`), base health
    (Dependency Rule violations and cycles), and storage (worktrees on FUSE/SSHFS,
    free disk, configured `shared_venv`). Exit `1` names the failing check and its fix.
+   In Sidecar Vault Mode, `sf preflight` fails closed (`FAIL`) when an initialized
+   watermark is behind or diverged from `HEAD`.
 2. **Adaptive pool.** Run `sf capacity --json`; carry `max_agents`, `limiting_factor`, `max_worktrees`, and the recommended test-worker budget into
    the plan. With `concurrency.max_agents: "auto"` the pool adapts to live RAM (cgroup-aware), free disk, and CPU count, honoring `agent_ram_mb`,
    `hard_max_agents`, `max_worktrees`, and `admission.memory_floor_mb`.
-3. **Vault sync.** In Sidecar Vault Mode run `sf vault sync` to verify watermark and
-   upstream drift before planning; run `sf vault audit` and include the zero-leak result in the plan.
+3. **Vault sync & reconcile.** In Sidecar Vault Mode run `sf vault sync --diff` and
+   `sf vault audit`, then reconcile drift before planning:
+   1. Run `sf vault sync --diff` and `sf vault audit`.
+   2. If `status` is `code_drift` or `history_diverged`, inspect the diff hunks,
+      `upstream_doc_changes`, `new_baseline_forbidden`, `sf arch classes diff`, and
+      any failing sidecar acceptance checks.
+   3. Classify every mismatch explicitly:
+      - **Adopt**: intentional teammate change -> update sidecar `design/`,
+        `docs/specs/`, or `features/` to stay truthful.
+      - **Defect**: broken invariant or unintended regression -> preserve sidecar
+        intent and flag to the operator before dispatching a fix.
+      - **Ambiguous**: semantic shift or newly added team forbidden files
+        (`new_baseline_forbidden`) -> stop and ask the operator before adopting or
+        accepting baseline changes.
+   4. Present the compact reconciliation table in the Wave 0 plan for operator
+      approval.
+   5. Run `sf arch check` and `sf spec check`, then mark with:
+      `python3 tools/sf.py vault sync --mark --verify --ack "<concise reconciliation summary>"`
+      (`sf vault sync --mark --verify --ack`).
+   6. **Never** run `--mark` or `--force` merely to silence `sf preflight` without
+      reconciling drift.
 4. **Lock specs, design, interfaces, hub-file stubs.** Finalize `design/`, `docs/specs/NN-*.md`, `*.feature`, typed seams (`Protocol` classes, abstract
    base classes, C/C++ headers), and hub-file stubs. If ten or more workers rewrite
    `design/overlay.json`, shard it into `design/subsystems/<name>.json`. Structural specs keep only `Responsibility`, `Structure`, `Classes`, `Flow`, `Design

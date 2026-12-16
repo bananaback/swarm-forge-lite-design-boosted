@@ -2,11 +2,14 @@
 
 Three active roles drive a planned change; standalone specialist cards cover
 smaller changes. The operator owns the request and git history; the pack owns the discipline between them.
+Cold start anchors at `<PACK>/README.md` and `constitution.md`, not at a
+target-repo `AGENTS.md`; in collaborative repositories `AGENTS.md` belongs to
+the team.
 
 ```text
 operator
   -> planner-lead            Wave 0 design lock, specs, features, scopes, DAG
-     -> Wave 0 / DAG         sf preflight -> sf capacity --json -> sf vault sync
+     -> Wave 0 / DAG         sf preflight -> sf capacity --json -> sf vault sync --diff
                              -> sf queue init / load -> sf integrate init
   -> builder / verifier      per task in MVCC worktrees (or standalone cards)
   -> sf integrate            commit-wb -> train: batched sf gate full + bisect
@@ -45,12 +48,15 @@ operator
 | Mode | Specs, design, features | Guard |
 |---|---|---|
 | **In-Repo Mode** (default) | live under `<PROJECT>`: `design/`, `docs/specs/`, `tests/features/` | `sf preflight`, `sf spec check`, `sf arch check` |
-| **Sidecar Vault Mode** (`sidecar_root` set; `SWARM_SIDECAR_ROOT`) | strictly inside `sidecar_root`: `design/`, `docs/specs/`, `features/`, `policy.json`, `baseline.json`, sidecar `acceptance/` | `sf vault audit` proves zero leaks; `sf vault sync` verifies watermark and upstream drift; `sf doctor`, `sf preflight`, `sf integrate commit-wb` fail mechanically on leaks |
+| **Sidecar Vault Mode** (`sidecar_root` set; `SWARM_SIDECAR_ROOT`) | strictly inside `sidecar_root`: `design/`, `docs/specs/`, `features/`, `policy.json`, `baseline.json`, sidecar `acceptance/` | `sf vault audit` proves zero leaks; `sf vault sync --diff` reports `code_drift`, `history_diverged`, `upstream_doc_changes`, and `new_baseline_forbidden`; `--mark --verify --ack "<summary>"` records the reconciled watermark; `sf doctor`, `sf preflight`, `sf integrate commit-wb` fail mechanically on leaks |
 
 In Sidecar Vault Mode, zero `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`,
 `design/`, `docs/specs/`, or `*.feature` files may land in the target repo.
 `sf init-docs` and `sf export-contract` refuse to write into the repo without
-`--force`. Run `sf vault status` and `sf vault audit` before dispatch.
+`--force`. Run `sf vault status`, `sf vault audit`, and `sf vault sync --diff`
+before dispatch; reconcile every hunk and record it with
+`sf vault sync --mark --verify --ack "<summary>"`. `sf preflight` fails closed
+(`FAIL`) when an initialized watermark is behind or diverged from `HEAD`.
 
 ## Gate Ownership
 
@@ -64,7 +70,7 @@ In Sidecar Vault Mode, zero `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`,
 | `sf gate verify-task [--tag <t>]` | builder / verifier | exit `0` per task; `--tag` adds acceptance |
 | `sf gate full` | verifier / `sf integrate train` | exit `0` per integrated batch or standalone final branch; adds `timing` tier when `timing_trigger_paths` match |
 | `sf vault audit` | planner-lead / verifier | exit `0`: zero-leak audit of the target repo |
-| `sf vault sync` | planner-lead | exit `0`: vault watermark and upstream drift verified before planning |
+| `sf vault sync` | planner-lead | exit `0`: `--diff` reports `code_drift` / `history_diverged` cleanly; `--mark --verify --ack` records a reconciled watermark before planning |
 
 ## Workbench Layout & Environment
 
