@@ -29,6 +29,7 @@ python3 tools/sf.py remote <list|probe|exec> ...
 python3 tools/sf.py export-contract [--project <p>] [--target <dir>] [--dry-run] [--include-standalone-gate] [--owner <handle>] [--json]
 python3 tools/sf.py clean [--project <p>] [--all] [--force] [--dry-run]
 python3 tools/sf.py install <inspect|apply> ...
+python3 tools/sf.py vault <init|status|audit> ...
 python3 tools/sf.py selftest [--gates] [--coverage]
 ```
 
@@ -85,6 +86,7 @@ Keys that the parallel-work design added, all validated by
 | `policy_file` | project | declarative dependency/layer policy JSON; defaults to `<design_root>/policy.json` |
 | `worktree_mode` | project | `true` gives each workbench an ephemeral worktree under `<PACK PARENT>/.wt-<wb-id>` |
 | `shared_venv` | project | read-only virtualenv shared by every worktree (supports `<PACK>`/`<PROJECT>`) |
+| `sidecar_root` | project | private sidecar vault root outside the target repo (default `<PACK>/local/vault/<project>`); counts as opted into sidecar vault mode when set |
 | `layer_rules` | project | `core_paths` / `shell_paths` replacing any hardcoded layer guess |
 | `protected_paths` | project | paths a worker never edits (`design/`, `docs/specs/`, `tests/features/`, `CODEOWNERS`, `AGENTS.md`, `Makefile`, `.pre-commit-config.yaml` by default); the planner hands out scopes that exclude them and the verifier reports any edit as a finding |
 | `cpp_roots` | project | C/C++ source and include roots for the native architecture gate |
@@ -527,6 +529,34 @@ existing file is never overwritten without `--force`.
   checkouts, `tmp/.slots`, and `tmp/latest`. A workbench whose gate holds an
   admission slot is skipped unless `--force`. Anything under `tmp/<project>/`
   outside the tool-owned allowlist is reported as a warning, never a failure.
+
+## Sidecar Vault Mode (Zero-Leak / Team Repos)
+
+Two first-class modes coexist cleanly in `config/pack.local.json`:
+
+1. **In-repo mode** (default for personal repos): `design/`,
+   `docs/specs/`, and feature files live inside the project checkout.
+2. **Sidecar vault mode** (zero-leak underground mode for shared/team repos):
+   `sidecar_root` (default `<PACK>/local/vault/<project>`, or any private
+   folder) holds all `design/`, `docs/specs/`, `.feature` files, `policy.json`,
+   `baseline.json`, and sidecar `acceptance/run_acceptance.py` outside the
+   target repo.
+
+Only clean production code and ordinary unit tests land in the target repo —
+zero `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, or
+`.feature` files leak into git.
+
+```sh
+python3 $PACK/tools/sf.py install apply --root <project> --name <p> --sidecar
+python3 $PACK/tools/sf.py vault init <p> [--git]
+python3 $PACK/tools/sf.py vault status
+python3 $PACK/tools/sf.py vault audit
+```
+
+Guards: `sf init-docs` and `sf export-contract` refuse to write into a sidecar
+repo without `--force`; `sf doctor`, `sf preflight`, and
+`sf integrate commit-wb` mechanically fail on any leaked SwarmForge/feature file
+in the app repo.
 
 ## Not Here
 

@@ -15,6 +15,7 @@ python3 tools/sf.py native <check|audit|parse|abi|soak|run|arch> ...
 python3 tools/sf.py remote <list|probe|exec> ...
 python3 tools/sf.py clean [--project <p>] [--all] [--force] [--dry-run]
 python3 tools/sf.py install <inspect|apply> ...
+python3 tools/sf.py vault <init|status|audit> ...
 python3 tools/sf.py selftest [--gates] [--coverage]
 """
 
@@ -88,6 +89,10 @@ DELEGATED: dict[str, tuple[Path, str]] = {
         PACK / "tools" / "install.py",
         "Inspect a project and write local harness wiring",
     ),
+    "vault": (
+        PACK / "tools" / "vault.py",
+        "Manage self-contained sidecar vaults and zero-leak repo audits",
+    ),
     "selftest": (
         PACK / "tools" / "selftest.py",
         "Run harness self-checks and contract suite",
@@ -130,6 +135,7 @@ commands:
   remote    Probe or run optional commands on a configured remote GPU target
   clean     Remove stale scratch under tmp/ plus workbenches
   install   Inspect a project and write local harness wiring
+  vault     Manage self-contained sidecar vaults and zero-leak repo audits
   selftest  Run harness self-checks and contract suite
   export-contract Write the neutral repo-native quality contract into a project
 

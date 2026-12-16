@@ -160,6 +160,34 @@ is to isolate the writes per worker and cap the expensive work with a real lock
 pool. Run `sf preflight` before a wave: it fails a plan that would put worktrees
 on FUSE/SSHFS or starve the disk.
 
+## Sidecar Vault Mode (Zero-Leak / Team Repos)
+
+Two first-class modes coexist cleanly in `config/pack.local.json`:
+
+1. **In-repo mode** (default for personal repos): `design/`, `docs/specs/`, and
+   feature files live inside the project checkout.
+2. **Sidecar vault mode** (zero-leak underground mode for shared/team repos):
+   `sidecar_root` (default `<PACK>/local/vault/<project>`, or any private
+   folder) holds all `design/`, `docs/specs/`, `.feature` files, `policy.json`,
+   `baseline.json`, and sidecar `acceptance/run_acceptance.py` outside the
+   target repo.
+
+Only clean production code and ordinary unit tests land in the target repo —
+zero `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, or
+`.feature` files leak into git.
+
+```sh
+python3 tools/sf.py install apply --root <project> --name <p> --sidecar
+python3 tools/sf.py vault init <p> [--git]
+python3 tools/sf.py vault status
+python3 tools/sf.py vault audit
+```
+
+Guards: `sf init-docs` and `sf export-contract` refuse to write into a sidecar
+repo without `--force`; `sf doctor`, `sf preflight`, and
+`sf integrate commit-wb` mechanically fail on any leaked SwarmForge/feature file
+in the app repo.
+
 ## Install
 
 Clone this pack beside or inside a project, then point an agent at `@INSTALL.md`
@@ -264,7 +292,7 @@ config/pack.schema.json      config schema
 INSTALL.md                   agent and human install paths
 CONTRIBUTING.md              invariants and release process
 examples/design/             skeletons for a project's design folder
-tools/sf.py                  unified CLI (doctor, gate, spec, arch, preflight, init-docs, wb, brief, capacity, queue, integrate, run, native, remote, clean, install, selftest, export-contract)
+tools/sf.py                  unified CLI (doctor, gate, spec, arch, preflight, init-docs, wb, brief, capacity, queue, integrate, run, native, remote, clean, install, vault, selftest, export-contract)
 tools/README.md              exact CLI commands and threshold contracts
 tools/design/README.md       spec shape and design surface
 tools/workbench.py           per-worker workbenches and ephemeral worktrees
@@ -276,6 +304,7 @@ tools/supervisor.py          deterministic supervisor loop over a goal DAG (sf r
 tools/preflight.py           pre-dispatch drift, base health, and storage guard
 tools/export_contract.py     neutral repo-native quality contract exporter
 tools/init_docs.py           tracked AGENTS.md and PROJECT.md writer
+tools/vault.py               self-contained sidecar vaults and zero-leak repo audits (sf vault)
 tools/native/                optional C/C++/GPU static audit, parsers, ABI, soak
 tools/remote.py              optional SSH/container remote probe & exec with protected guard
 tools/aps/                   pure-Python Gherkin parser and IR DRY checker

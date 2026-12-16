@@ -8,6 +8,7 @@
 - OCC batched merge train (`tools/integrate.py`, `sf integrate`) with binary-search bisect delta debugging on semantic write-skew regressions onto the staging branch `swarm/<goal-id>`; `main` stays strictly operator-gated for one final merge.
 - Tiered verification (`sf gate verify-task [--tag <t>]` per task, `sf gate full` once per integrated batch), weighted memory-aware admission (`admission.weighted`, `max_weight`, `memory_floor_mb`), flattened test workers in swarm mode (`SWARM_SWARM_MODE=1`), and a content-addressed per-file AST cache (`tools/arch/cache.py`).
 - Schema support for `"auto"` `concurrency.max_agents`, `max_worktrees`, `agent_ram_mb`, `hard_max_agents`, weighted admission keys, and the top-level `supervisor` block, with updated `config/pack.example.json`, `sf` CLI help/tmp entries, role briefs, and v4 protocol/README guidance.
+- Sidecar Vault Mode (`tools/vault.py`, `sf vault init|status|audit`) for zero-leak team repos: `sidecar_root` auto-resolution keeps `design/`, `docs/specs/`, `.feature` files, `policy.json`, `baseline.json`, and sidecar acceptance outside the target repo; `sf install apply --sidecar` opts a project into the mode; zero-leak guards in `sf init-docs`, `sf export-contract`, `sf integrate commit-wb`, `sf doctor`, and `sf preflight` mechanically fail on leaked SwarmForge/feature files in the app repo.
 
 ## 0.4.0 — 2026-12-02
 

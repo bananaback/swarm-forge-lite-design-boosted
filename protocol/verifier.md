@@ -36,6 +36,24 @@ the final branch.
 **Read-only, and I mean it.** I never edit source, tests, or `.feature` files.
 My only outputs are findings under `$SWARM_REPORTS_DIR`.
 
+## Sidecar Vault Mode (Zero-Leak / Team Repos)
+
+Two first-class modes coexist cleanly in `config/pack.local.json`. In-repo mode
+keeps `design/`, `docs/specs/`, and feature files inside the project checkout;
+sidecar vault mode holds them outside the target repo under `sidecar_root`
+(default `<PACK>/local/vault/<project>`, or any private folder), along with
+`policy.json`, `baseline.json`, and sidecar `acceptance/run_acceptance.py`.
+
+When the project is in sidecar mode, only clean production code and ordinary
+unit tests may land in the target repo — zero `AGENTS.md`, `PROJECT.md`,
+`.swarmforge.json`, `design/`, `docs/specs/`, or `.feature` files may leak into
+git. I run `sf vault status` and `sf vault audit` as part of the audit and
+report the zero-leak result next to the gate evidence. `sf init-docs` and
+`sf export-contract` refuse to write into a sidecar repo without `--force`, and
+`sf doctor`, `sf preflight`, and `sf integrate commit-wb` fail mechanically on
+any leaked SwarmForge/feature file in the app repo. A single leaked file is a
+reject finding with its exact `path:line` remedy.
+
 ## Step 1 — Evidence, Never Taste
 Every finding names an exact line, search, or run:
 

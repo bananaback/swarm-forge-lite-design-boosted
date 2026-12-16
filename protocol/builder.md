@@ -40,6 +40,24 @@ plugin files (`native_mode` in the brief)? I pull in
 [native-plugin.md](native-plugin.md) for the build, sanitizer, and soak
 expectations.
 
+## Sidecar Vault Mode (Zero-Leak / Team Repos)
+
+Two first-class modes coexist cleanly in `config/pack.local.json`. In-repo mode
+keeps `design/`, `docs/specs/`, and feature files inside the project checkout;
+sidecar vault mode puts them outside the target repo under `sidecar_root`
+(default `<PACK>/local/vault/<project>`, or any private folder), together with
+`policy.json`, `baseline.json`, and sidecar `acceptance/run_acceptance.py`.
+
+When my project is in sidecar mode, my `write_scope` and `test_scope` contain
+only production code and ordinary unit tests. I never create `AGENTS.md`,
+`PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, or `.feature` files
+in the target repo — zero SwarmForge/feature files may leak into git. `sf vault
+status` shows the active vault, and `sf vault audit` proves the app repo is
+clean. `sf init-docs` and `sf export-contract` refuse to write into a sidecar
+repo without `--force`, and `sf doctor`, `sf preflight`, and
+`sf integrate commit-wb` fail mechanically on any leaked file, so I treat a
+leak as a red gate immediately.
+
 ## The Loop (Four Steps, No Ceremony)
 1. **Red, for the right reason.** One sharp unit test for one behavior. Run it
    and confirm it fails on the *missing behavior* — not an import error, a typo,

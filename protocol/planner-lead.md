@@ -171,6 +171,36 @@ machine before dispatching anything:
    the content-addressed AST cache under `<PACK>/tmp/.cache/arch/` keeps
    repeated `arch check` scans cheap across worktrees.
 
+## Sidecar Vault Mode (Zero-Leak / Team Repos)
+
+Two first-class modes coexist cleanly in `config/pack.local.json`:
+
+1. **In-repo mode** (default for personal repos): `design/`,
+   `docs/specs/`, and feature files live inside the project checkout.
+2. **Sidecar vault mode** (zero-leak underground mode for shared/team repos):
+   `sidecar_root` (default `<PACK>/local/vault/<project>`, or any private
+   folder) holds all `design/`, `docs/specs/`, `.feature` files, `policy.json`,
+   `baseline.json`, and sidecar `acceptance/run_acceptance.py` outside the
+   target repo.
+
+In sidecar mode my Wave 0 design lock resolves under `sidecar_root`, never
+inside the target checkout: only clean production code and ordinary unit tests
+land in the repo, with zero `AGENTS.md`, `PROJECT.md`, `.swarmforge.json`,
+`design/`, `docs/specs/`, or `.feature` files leaked into git.
+
+```sh
+python3 tools/sf.py install apply --root <project> --name <p> --sidecar
+python3 tools/sf.py vault init <p> [--git]
+python3 tools/sf.py vault status
+python3 tools/sf.py vault audit
+```
+
+Guards: `sf init-docs` and `sf export-contract` refuse to write into a sidecar
+repo without `--force`; `sf doctor`, `sf preflight`, and
+`sf integrate commit-wb` mechanically fail on any leaked SwarmForge/feature
+file in the app repo. I run `sf vault audit` before dispatching and include the
+zero-leak result in the plan.
+
 ## Zero Spec-vs-Note Drift
 - **Structural specs** (`<PROJECT>/<docs_root>/specs/NN-*.md`) stay razor-pure:
   **only** the six structural sections (`Responsibility`, `Structure`,
