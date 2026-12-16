@@ -12,6 +12,13 @@ integration.
   on the tree that lands.
 - **Read-only.** Never edit source, tests, or `.feature` files. Only outputs are findings under `$SWARM_REPORTS_DIR`.
 
+## Pre-Audit Verification Checklist
+
+1. **Confirm read-only stance and worktree identity.** Make zero edits in the worktree (`git status --short` before and after). Confirm `SWARM_WB` is set and `SWARM_WORKDIR` resolves inside `<PACK PARENT>/.wt-<wb-id>` matching the builder dispatch, never the main checkout (`python3 $PACK/tools/sf.py wb env "$SWARM_WB" --shell`).
+2. **Read the changed files and test diffs before judging.** Open the changed source, tests, and diffs around every finding; never certify from builder prose or a summary alone.
+3. **Verify receipt freshness.** Compare the receipt `tree_hash` with the current worktree HEAD plus dirty state; a `stale receipt` means re-run `sf gate verify-task [--tag <t>]` (or the required gate) on the current tree, never cite the old receipt.
+4. **Read `ERROR` / `EXPECTED` / `NEXT` exits accurately.** Treat only exit `0` as green; `1` is a usage/config or named step failure, `75` is no admission slot (nothing ran, no receipt), and `124` is a timeout (`timed_out: true`). On any non-zero exit, follow `NEXT` or reject with the header; never reinterpret a failure as a pass.
+
 ## Step 1 — Scope, Scenarios, Oracles
 
 Every finding names an exact line, search, or run:
@@ -73,7 +80,7 @@ code unchanged. Specific exits:
 | Exit | Meaning | Action |
 |---|---|---|
 | `0` | green | record the verdict |
-| `1` | usage/config error, missing runnable timing leaf, or named step failure | fail with the `ERROR` / `CAUSE` / `NEXT` header; precheck errors run nothing |
+| `1` | usage/config error, missing runnable timing leaf, or named step failure | fail with the `ERROR` / `EXPECTED` / `NEXT` header; precheck errors run nothing |
 | `75` | no admission slot | no receipt written, nothing ran; wait and re-run |
 | `124` | subprocess hit `gate_timeouts` | reject; receipt has `timed_out: true` |
 

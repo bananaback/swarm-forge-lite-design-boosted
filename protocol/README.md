@@ -17,6 +17,42 @@ operator
   -> operator                single final merge to main with ordinary git
 ```
 
+## Lifecycle State Machine (Exact Order)
+
+Run these steps in order; each gate must exit `0` before the next step. When
+any command exits non-zero, read its `ERROR` / `EXPECTED` / `NEXT` output and
+run the exact command named in `NEXT` before continuing.
+
+1. **Install inspect (O(1) mode probe).** `python3 tools/sf.py install inspect --root <PROJECT> --name <p> --json` and record `recommended_mode` (`in-repo`, `hybrid`, or `sidecar`).
+2. **Install health.** `python3 tools/sf.py doctor --project <p>` must exit `0`.
+3. **Preflight.** `python3 tools/sf.py preflight --project <p>` must exit `0`; it fails closed on sidecar watermark drift or leaks.
+4. **Capacity.** `python3 tools/sf.py capacity --project <p> --json` and carry `max_agents`, `max_worktrees`, `limiting_factor`, and the recommended test-worker budget into the plan.
+5. **Sidecar sync and reconcile (only in Sidecar Vault Mode or `hybrid`).**
+   1. Run `python3 tools/sf.py vault sync --diff --project <p>`; inspect `code_drift`, `history_diverged`, `upstream_doc_changes`, and `new_baseline_forbidden`.
+   2. Reconcile every hunk and classify it as `Adopt`, `Defect`, or `Ambiguous` per `planner-lead.md`.
+   3. Run `python3 tools/sf.py vault sync --mark --verify --ack "<concise reconciliation summary>" --project <p>`; never run `--mark` or `--force` without reconciliation and `--ack`.
+6. **Wave 0 lock.** Finalize `design/`, `docs/specs/NN-*.md`, `*.feature`, typed seams, and hub-file stubs; validate with `python3 tools/sf.py spec check --project <p>` and `python3 tools/sf.py arch check --project <p>` (both exit `0`). Wave 0 stays frozen after operator `"go"`.
+7. **Initialize coordination state.** Run `python3 tools/sf.py queue init <goal-id> --project <p>`, then `python3 tools/sf.py queue load <goal-id> tmp/<p>/tasks.json`, then `python3 tools/sf.py integrate init <goal-id> --project <p>`. Never run `queue load` or `queue claim` before `queue init <goal-id>`, and never run `integrate commit-wb` or `integrate train` before `integrate init <goal-id>`.
+8. **Create the task worktree.** `python3 tools/sf.py wb create <wb-id> --project <p> --worktree --base-ref swarm/<goal-id>`; `SWARM_WORKDIR` is `<PACK PARENT>/.wt-<wb-id>`.
+9. **Mint the role packet.** `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`; confirm `wb_status: ready`, paths, buckets, and exact gate commands.
+10. **Builder loop.** `builder` edits only `write_scope` / `test_scope`, then runs `PACK_PROJECT=<p> SWARM_WB=<wb-id> python3 tools/sf.py gate fast` and `gate verify-task [--tag <t>]` (both exit `0`).
+11. **Verifier audit.** `verifier` stays read-only in the same `.wt-<wb-id>`; runs `sf arch check` and `sf gate verify-task [--tag <t>]` (plus `sf native arch` for C/C++), reads changed files and test diffs, and checks receipt `tree_hash`.
+12. **Integrate the batch.** Run `python3 tools/sf.py integrate commit-wb <wb-id> --require-receipt verify-task`, then `python3 tools/sf.py integrate train <goal-id> --project <p> --batch-size <N>`; the train runs `sf gate full` once per batch on `swarm/<goal-id>` and bisects write-skew failures.
+13. **Operator merges staging.** The operator performs the single ordinary `git merge swarm/<goal-id>` into `main`; roles never merge into `main`, commit, or push.
+14. **Close out.** After operator sign-off (*"clean"*), run `python3 tools/sf.py clean --all` and confirm `sf wb status` is empty.
+
+## Common Mistakes & Self-Correction
+
+| Mistake | Why it fails | Exact fix |
+|---|---|---|
+| Running `sf queue claim` before `sf queue init <goal-id>` | The queue directory and `goal.json` do not exist, so there is no ready task to claim. | Run `python3 tools/sf.py queue init <goal-id> --project <p>` first, then `python3 tools/sf.py queue load <goal-id> tmp/<p>/tasks.json`. |
+| Running `sf integrate commit-wb` or `train` before `sf integrate init <goal-id>` | No `swarm/<goal-id>` staging branch or integration worktree exists. | Run `python3 tools/sf.py integrate init <goal-id> --project <p>` once before `commit-wb` or `train`. |
+| Running `sf integrate commit-wb` with a missing or stale receipt `tree_hash` | The receipt does not match the current worktree tree, so integration refuses it. | Re-run `PACK_PROJECT=<p> SWARM_WB=<wb-id> python3 tools/sf.py gate verify-task [--tag <t>]` in `SWARM_WORKDIR`, then retry `commit-wb --require-receipt verify-task`. |
+| Editing files in the main checkout instead of `SWARM_WORKDIR` | Gates and integration run on `<PACK PARENT>/.wt-<wb-id>`, so edits elsewhere are invisible or out of scope. | Run `eval "$(python3 tools/sf.py wb env <wb-id> --shell)"`, confirm `SWARM_WORKDIR` resolves inside `<PACK PARENT>/.wt-<wb-id>`, and edit only there. |
+| Running `sf vault sync --mark` without `--ack` or with `--force` | Blind marking hides unreconciled drift and is rejected by the fail-closed guard. | Run `python3 tools/sf.py vault sync --diff`, reconcile every hunk, then `python3 tools/sf.py vault sync --mark --verify --ack "<summary>"`. |
+| Editing code or tests without reading the target files first | Memory-based edits miss existing seams, invariants, and test coverage. | Read the target source and test files completely around the seam before changing a byte; never rewrite tests just to turn a red suite green. |
+| Ignoring `ERROR` / `EXPECTED` / `NEXT` output or weakening a gate | The failure persists and the receipt or proof is invalid. | Run the exact command named in `NEXT`; never weaken gates, bypass admission slots, or hand-edit tool state. |
+
 ## Role Routing
 
 - **New or changed behavior:** `planner-lead` locks design, specs, and features

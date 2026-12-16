@@ -27,6 +27,13 @@ files in the target repo. `sf vault status` shows the active vault and `sf vault
 `sf export-contract` refuse the repo without `--force`, and `sf doctor`,
 `sf preflight`, and `sf integrate commit-wb` fail mechanically on leaks. Treat a leak as a red gate immediately.
 
+## Pre-Edit Checklist (Before Writing a Byte)
+
+1. **Read before editing.** Read the target source and test files completely around the seam before changing anything; never modify code or tests blindly from memory.
+2. **Confirm the worktree.** Confirm `SWARM_WB` is set and `SWARM_WORKDIR` resolves inside `<PACK PARENT>/.wt-<wb-id>`, never the main checkout (`python3 $PACK/tools/sf.py wb env "$SWARM_WB" --shell` prints the resolved paths).
+3. **Confirm scope and zero-leak rules.** Confirm every path you will touch is inside assigned `write_scope` / `test_scope`, is not in `protected_paths`, and when `SWARM_SIDECAR_ROOT` is set that zero sidecar or feature files (`AGENTS.md`, `PROJECT.md`, `.swarmforge.json`, `design/`, `docs/specs/`, `*.feature`) exist in or land in the target repo.
+4. **Never rewrite tests to get green.** Never rewrite existing tests just to turn a red suite green; pin failures cleanly with exact commands and output, and check scope before changing anything.
+
 ## Vertical Ownership Loop
 
 1. **Red, for the right reason.** Write one sharp unit test for one behavior.
@@ -42,7 +49,7 @@ files in the target repo. `sf vault status` shows the active vault and `sf vault
    `fast` runs lint, format_check, smart-selected unit, `crap --changed`, and
    `dry --changed` under three seconds. `verify-task` is the per-task
    pre-commit tier; `--tag <t>` appends acceptance. A non-zero exit prints the
-   `ERROR` / `CAUSE` / `NEXT` header; act on `NEXT`, never on a guess. Do not
+   `ERROR` / `EXPECTED` / `NEXT` header; act on `NEXT`, never on a guess. Do not
    run `full` per step: it is the release gate owned by the verifier and the
    merge train, including the `timing` tier when `timing_trigger_paths` match.
 4. **Sculpt while the code is hot.** This is a pass over the same code in the same context:
@@ -66,6 +73,12 @@ A green suite is not evidence; an `sf gate fast` exit `0` with toothless asserti
 - **Isolated and deterministic.** No real clock, network, or shared module state; two runs agree exactly.
 - **Fake behind a seam, never mock the subject.** Swap the boundary, assert observable outcomes, never call order.
 - **Bind the symbol, not the literal.** Import declared constants instead of repeating their values in tests.
+
+## If Blocked / On Error
+
+- Read the tool's `ERROR` / `EXPECTED` / `NEXT` diagnostics verbatim; run the exact `NEXT` command or fix the named `EXPECTED` input before trying anything else.
+- Stop after two failed attempts at the same blocker. Do not keep guessing, weaken a gate, bypass admission slots, edit outside `write_scope` / `test_scope`, or rewrite tests to get green.
+- Report `BLOCKED` with the exact command, its full output, both attempts, and the current `SWARM_WB` / `SWARM_WORKDIR`; hand back to `planner-lead`.
 
 ## Report & Done
 

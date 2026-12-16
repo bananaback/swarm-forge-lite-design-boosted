@@ -33,6 +33,12 @@ present in the pack, sidecar, or repo.
 - **Vault guards:** `sf init-docs` and `sf export-contract` refuse a sidecar repo without `--force`; `sf doctor`, `sf preflight`, and `sf integrate commit-wb`
   mechanically fail on leaked SwarmForge or feature files. Any leak is a red gate.
 
+## Do-Not-Skip Prerequisites
+
+- **Initialize before use.** Never invoke `queue load` or `queue claim` before `queue init <goal-id> --project <p>`; never invoke `integrate commit-wb` or `integrate train` before `integrate init <goal-id> --project <p>`. Create the worktree (`wb create <wb-id> --worktree --base-ref swarm/<goal-id>`) before `brief` or any worker edit.
+- **Wait for the operator's explicit `"go"`.** Do not spawn builders, verifiers, or the `sf run` supervisor before the operator approves the Wave 0 plan. Once approved, Wave 0 design, specs, features, typed interfaces, and hub-file stubs stay frozen; only a new operator request reopens them.
+- **Follow `ERROR` / `EXPECTED` / `NEXT` output directly.** On any non-zero tool exit, read those three lines and run the exact command in `NEXT` (or fix the named `EXPECTED` input). Never invent a workaround, weaken a gate or threshold, skip a guard, or hand-edit tool state to get past a failure; escalate to the operator if `NEXT` cannot be followed.
+
 ```sh
 python3 tools/sf.py install apply --root <project> --name <p> --sidecar
 python3 tools/sf.py vault init <p> [--git]
@@ -106,15 +112,16 @@ When the operator sends the standard trigger:
    DAG (claims rename `ready/<task>.json` to `active/<task>.json`, critical-path first):
    ```sh
    python3 tools/sf.py queue init <goal-id> --project <p>
-   python3 tools/sf.py queue load <goal-id> tmp/<p>/tasks.json
-   python3 tools/sf.py integrate init <goal-id> --project <p>
-   ```
+    python3 tools/sf.py queue load <goal-id> tmp/<p>/tasks.json
+    python3 tools/sf.py integrate init <goal-id> --project <p>
+    ```
+   Run `queue init` before `queue load` or any `claim`, and run `integrate init` before any `commit-wb` or `train`. Never hand-edit queue files.
 7. **Pause once for operator approval (`go`).** Show the plan, spec/feature updates, architectural recommendations, and wave schedule; after `go`, run the wave
    autonomously.
 
 ## Execution
 
-**Deterministic supervisor:** `sf run <goal-id> --project <p> ...` drives the DAG
+**Deterministic supervisor:** after the operator says `"go"`, `sf run <goal-id> --project <p> ...` drives the DAG
 end to end: dispatch workers, reap them, commit accepted workbenches, run the merge
 train, and bisect regressions. It sizes workers from `sf capacity` with `--workers auto`, exports `SWARM_SWARM_MODE=1`, and branches every worker worktree from
 `swarm/<goal-id>`.
@@ -125,7 +132,7 @@ train, and bisect regressions. It sizes workers from `sf capacity` with `--worke
    ```sh
    python3 tools/sf.py wb create <wb-id> --project <p> --worktree [--base-ref swarm/<goal-id>]
    ```
-   `SWARM_WORKDIR` points at `<PACK PARENT>/.wt-<wb-id>`; concurrent tasks have strictly disjoint scopes and distinct worktrees.
+   `SWARM_WORKDIR` points at `<PACK PARENT>/.wt-<wb-id>`; concurrent tasks have strictly disjoint scopes and distinct worktrees. `integrate init <goal-id> --project <p>` must already have created `swarm/<goal-id>`.
 2. Mint the packet: `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`.
    Confirm `wb_status: ready`, absolute `<PACK>` and `<PROJECT>`, `PACK_PROJECT`,
    `SWARM_WB`, bucket paths, `available_gates`, and exact gate commands. Write the task, scopes, acceptance, and out-of-scope guard in the dispatch message.
@@ -134,9 +141,9 @@ train, and bisect regressions. It sizes workers from `sf capacity` with `--worke
    release `sf gate full` once per integrated batch or standalone final branch, adding `timing` when `timing_trigger_paths` match.
    - On **reject**, bounce to `builder` with exact `path:line` findings; after two rejects on the same defect, escalate the pattern. On **Blocked**, inspect
      state, re-dispatch once with concrete context, then escalate after two failures. On a tooling defect, run it and classify `real`, `misuse`, or
-     `unclear` with a minimal repro.
+     `unclear` with a minimal repro. Always follow a tool's `ERROR` / `EXPECTED` / `NEXT` lines instead of inventing a workaround or weakening a gate.
 4. **Land on staging; stop before `main`:**
-   - Commit accepted trees with `sf integrate commit-wb <wb-id>`, then run `sf integrate train <goal-id> --batch-size <N>`. The train cherry-picks batches
+   - Confirm `integrate init <goal-id> --project <p>` ran first. Commit accepted trees with `sf integrate commit-wb <wb-id> --require-receipt verify-task`, then run `sf integrate train <goal-id> --batch-size <N>`. The train cherry-picks batches
      onto `swarm/<goal-id>` in `<PACK PARENT>/.wt-int-<goal-id>`, runs `sf gate full` once per batch, and binary-search bisects write-skew regressions in
      `O(log K)` gate runs. Conflicting cherry-picks are aborted, recorded, skipped.
    - A receipt whose `tree_hash` no longer matches is stale: re-run the gate instead of weakening the proof.

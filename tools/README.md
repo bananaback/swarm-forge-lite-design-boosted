@@ -46,6 +46,54 @@ python3 tools/sf.py <command> [args...]
 ```
 A top-level `--project <p>` or `--project=<p>` sets `PACK_PROJECT`; arguments
 after `--` are forwarded literally. Unknown top-level options/commands exit `2`.
+
+## Prerequisites, Expected Inputs & Common Errors
+
+Every tool validates its prerequisites before doing work. When a command is
+called out of order or with bad arguments it prints a three-line `ERROR` /
+`EXPECTED` / `NEXT` diagnostic on stderr; `EXPECTED` names what the tool
+requires and `NEXT` is the exact command to run. Never hand-edit tool state to
+get past a prerequisite failure.
+
+| Tool | Prerequisite before running | Expected inputs / state | Common error and exact fix (`NEXT`) |
+|---|---|---|---|
+| `sf doctor` | Config loads (`config/pack.local.json` or `SWARM_CONFIG`); a project is selected by `--project <p>`, `PACK_PROJECT`, or `default_project`. | `--project <p>`, `--json`; prints `ok` / `warn` / `fail` rows and exits `1` on any failure; warnings never fail. | Missing/invalid config or unknown project -> run `sf install apply --root <repo> --name <p>` or pass a configured `--project`; read the `ERROR / EXPECTED / NEXT` lines. |
+| `sf preflight` | `sf doctor` exits `0`; the project has a git checkout; in Sidecar Vault Mode the watermark is initialized and matches `HEAD`. | `--project <p>`, `--worktrees N`, `--allow-fuse`, `--no-fetch`, `--json`; checks drift, base health, storage, and sidecar zero-leak state; fails closed on sidecar drift. | Sidecar watermark behind or diverged -> `sf vault sync --diff`, reconcile every hunk, then `sf vault sync --mark --verify --ack "<summary>"`; FUSE/SSHFS mount -> use local disk or `--allow-fuse`. |
+| `sf install inspect` | No project config required; `--root` must point at the target path or its future location. The probe is shallow O(1) over known paths. | `--root <path> [--name <p>] [--sidecar [<path>]] [--json]`; writes `tmp/install-brief.md`; reports `recommended_mode` (`in-repo` / `hybrid` / `sidecar`). | Missing/unreadable `--root` or bad option -> pass a valid root and re-run; apply wiring with `sf install apply` into `config/pack.local.json`, never by hand. |
+| `sf capacity` | Config loads and a project is selected; run after `doctor` and `preflight`. | `--project <p> [--json] [--agent-ram-mb N] [--memory-floor-mb N] [--hard-cap N]`; read-only; reports `max_agents`, `active_agents`, `available_slots`, `limiting_factor`, `max_worktrees`, test-worker, and gate-weight budgets. | Unknown project or bad numeric option -> fix `--project` or the option value; size the wave from `max_agents` and `limiting_factor`, never raise caps blindly. |
+| `sf wb` | Selected project config; `create` needs a unique `<wb-id>` and a local filesystem when `--worktree` is used; `--base-ref swarm/<goal-id>` requires `sf integrate init <goal-id>` first. | `create <wb-id> ... [--worktree] [--base-ref <ref>] [--isolated-venv] [--json]`; `env <wb-id> [--json|--shell]`; `status [--json]`; `clean [<wb-id>|--all|--project <p>] [--force]`. | Workbench not found or missing `--worktree` -> `sf brief <role> --wb <wb-id>` prints `NOT CREATED` and the exact `wb create` command; FUSE/SSHFS worktree -> use local disk; `clean` without selector -> pass `<wb-id>`, `--project`, or `--all`. |
+| `sf brief` | Config loads and `<role>` is one of `planner-lead`, `builder`, `verifier`, `coder`, `test-reviewer`, `refactorer`, `architect`; pass `--wb <wb-id>` or set `SWARM_WB` for an active workbench. | `<role> [--project <p>] [--wb <wb-id>] [--json]`; prints paths, four buckets, `available_gates`, and `wb_status` (`ready` or `NOT CREATED`). | Unknown role exits `2`; missing config/unknown project exits `1`; `wb_status: NOT CREATED` -> run the `wb create <wb-id> ...` command printed in the brief before dispatch. |
+| `sf queue` | `sf queue init <goal-id> --project <p>` must run before `load`, `claim`, `complete`, `land`, `requeue`, `fail`, `status`, or `clean`; the dependency graph must be acyclic. | `init <goal-id> [--project <p>] [--base-ref <ref>] [--branch <b>]`; `load <goal-id> <file|->` accepts a JSON list or `{"tasks": [...]}`; plus `add`, `claim`, `complete`, `land`, `requeue`, `fail`, `status`, `clean`. | Out-of-order call -> `ERROR / EXPECTED / NEXT`; run `sf queue init <goal-id> --project <p>` first, then `sf queue load <goal-id> <tasks.json>`; duplicate task id or dependency cycle -> fix the DAG before reloading. |
+| `sf integrate` | `sf integrate init <goal-id> --project <p>` must run before `commit-wb` or `train`; `commit-wb` needs a workbench created with `--worktree` and, with `--require-receipt <gate>`, a passing receipt whose `tree_hash` matches the current worktree. | `init <goal-id> --project <p>`; `commit-wb <wb-id> [--message <m>] [--require-receipt <gate>] [--clean-wb]`; `train <goal-id> --project <p> [--batch-size N] [--gate <g>] [--dry-run]`; `status`; `clean`. | Out-of-order call -> run `sf integrate init <goal-id> --project <p>` first; stale or missing receipt -> re-run the gate in `SWARM_WORKDIR` then retry; protected or sidecar-leaked path -> remove it before retry; workbench lacks a worktree -> recreate with `sf wb create <wb-id> --worktree --base-ref swarm/<goal-id>`. |
+| `sf gate` | Config loads and a project is selected; run inside the task workbench with `PACK_PROJECT=<p> SWARM_WB=<wb-id>` (or `SWARM_WORKDIR`) set to the intended `.wt-<wb-id>` tree. | `gate <name>... [--project <p>] [--list] [--dry-run] [--receipt] [--receipt-file <path>] [--with-timing] [--tag <tag>]`; composites `fast`, `verify-task`, `full`, `timing`; plain leaves from the project `gates` map. | Missing/unknown gate or bad `--` passthrough -> pass only one plain gate before `--`; `ERROR / EXPECTED / NEXT` names the failing step; exit `75` wait and re-run; exit `124` timed out; stale receipt `tree_hash` -> re-run the gate; never bypass admission slots or weaken thresholds. |
+| `sf arch` | Config loads and a project is selected; design models and policy exist (`design/policy.json` or configured `policy_file`); run after Wave 0 lock and during the verifier audit inside the task tree. | `arch env`; `arch check [--strict] [--include-type-only] [--json] [--metrics]`; `arch classes ls|show|deps|validate|render|diff`; `arch runtime ...`; `arch docs validate`; `arch metrics ...`; honors `SWARM_WORKDIR`. | Missing design/policy or unknown project -> fix config/design files; a `check` violation names the module and policy rule (Dependency Rule, SCC cycle, SDP/SAP, foreign type, docs); fix the code or design, never mute the policy. |
+| `sf spec` | Config loads and a project is selected; Wave 0 specs under `docs_root/specs/` and features under `features` (or sidecar equivalents) exist. | `spec check [--project <p>]`; runs `arch docs validate` plus feature parsing and advisory IR DRY reporting. | Missing specs/feature or invalid feature syntax -> fix the named file; IR DRY output is advisory, report counts honestly and never contort features to silence it. |
+| `sf vault` | Sidecar mode configured (`sidecar_root` set) for `status`, `audit`, and `sync`; `sf vault init <project>` (or `sf install apply --sidecar`) scaffolds the vault first; `sync` expects a git project checkout with a resolvable `--base-ref`. | `init <project> [--path <dir>] [--git] [--dry-run] [--json]`; `status`; `audit`; `sync [--base-ref <ref>] [--fetch] [--diff] [--mark] [--verify] [--ack <summary>] [--strict] [--json]`. | Project not in sidecar mode -> configure `sidecar_root` or use the in-repo flow; uninitialized watermark -> `sf vault sync --diff`, reconcile, then `sf vault sync --mark --verify --ack "<summary>"`; active leak -> remove it from the target repo before marking; `--mark` without `--ack` or `--force` to silence drift -> inspect `--diff` and reconcile, never blind-mark. |
+
+### `sf queue load` task JSON
+
+`sf queue load <goal-id> <file|->` accepts a JSON array (or an object with a
+`tasks` array). Use these exact keys; the loader normalizes the identifier to
+the stored `task_id`:
+
+```json
+[
+  {
+    "id": "T01",
+    "title": "...",
+    "write_scope": ["src/..."],
+    "test_scope": ["tests/..."],
+    "depends_on": []
+  }
+]
+```
+
+`id` is the task identifier (`task_id` is accepted in payloads that already use
+that key), `title` is free text, `write_scope` and `test_scope` are lists of
+repository-relative paths, and `depends_on` is a list of task identifiers.
+Optional keys are `description`, `priority`, `tag`, `attempts`, and
+`max_attempts`.
+
 ### `doctor`, `spec`, `arch`, `preflight`
 
 ```sh
@@ -301,7 +349,7 @@ checkout.
 
 A plain gate returns its subprocess's exit code unchanged. A composite gate
 stops at the first failing step and returns that step's code. Non-zero gate
-exits print a three-line `ERROR` / `CAUSE` / `NEXT` header on stderr.
+exits print a three-line `ERROR` / `EXPECTED` / `NEXT` header on stderr.
 ## Sidecar Vault Mode (zero-leak)
 
 Two modes coexist in `config/pack.local.json`: in-repo mode keeps `design/`,

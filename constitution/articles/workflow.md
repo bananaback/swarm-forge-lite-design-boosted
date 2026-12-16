@@ -1,6 +1,56 @@
 # Workflow
 Isolate writes, cap expensive work, and leave git integration to the operator.
 
+## Mode Detection and Scoped Discovery
+- Before planning, run `sf install inspect --root <PROJECT> --name <p> --json`
+  (an O(1) shallow probe over known paths) and follow `recommended_mode`:
+  - `in-repo`: the repository already hosts `design/`, `docs/specs/`, and
+    `*.feature` artifacts and no sidecar vault exists; maintain them in-repo.
+  - `hybrid`: both in-repo artifacts and the sidecar vault exist; maintain both
+    deliberately and run `sf vault sync --diff` before changes so they cannot drift.
+  - `sidecar`: SwarmForge artifacts are absent from the repository; keep
+    everything in the sidecar vault and enforce `sf vault audit`.
+- Scope path-finding to `git ls-files`, `git grep`, or declared `source_roots` /
+  `test_paths`. Never run unbounded recursive walks (`find`, `ls -R`, unscoped
+  globs) into `node_modules`, `.venv`, `build`, `dist`, `target`, `.cache`, or
+  dependency/build caches.
+
+## Lifecycle Ordering (Init -> Worktree -> Verify -> Integrate)
+Follow this order; never skip a prerequisite:
+1. Mode detection (`sf install inspect --json`) -> install health (`sf doctor`)
+   -> preflight (`sf preflight`) -> capacity (`sf capacity --json`).
+2. Sidecar or hybrid only: `sf vault sync --diff` -> reconcile every hunk
+   (classify `Adopt` / `Defect` / `Ambiguous`) -> `sf vault sync --mark --verify --ack "<summary>"`.
+3. Wave 0 lock: finalize `design/`, specs, features, typed seams, and stubs;
+   validate with `sf spec check` and `sf arch check`; keep Wave 0 frozen after
+   the operator says `"go"`.
+4. Init: `sf queue init <goal-id> --project <p>` -> `sf queue load <goal-id> <tasks.json>`,
+   and `sf integrate init <goal-id> --project <p>`. Never `queue load` or
+   `queue claim` before `queue init`; never `integrate commit-wb` or
+   `integrate train` before `integrate init`.
+5. Worktree: `sf wb create <wb-id> --worktree --base-ref swarm/<goal-id>` ->
+   `sf brief <role> --wb <wb-id>` -> dispatch builders only after operator `"go"`.
+6. Verify: builder runs `sf gate fast` and `sf gate verify-task [--tag <t>]`;
+   verifier runs `sf arch check` and `sf gate verify-task [--tag <t>]` read-only
+   in the same `.wt-<wb-id>` and checks receipt `tree_hash` freshness.
+7. Integrate: `sf integrate commit-wb <wb-id> --require-receipt verify-task` ->
+   `sf integrate train <goal-id> --batch-size <N>` (`sf gate full` once per batch
+   on `swarm/<goal-id>`); the operator alone performs the final
+   `git merge swarm/<goal-id>` into `main`.
+
+## Anti-Drift Guardrails
+- Every tool failure prints `ERROR` / `EXPECTED` / `NEXT`; run the exact `NEXT`
+  command or fix the named `EXPECTED` input. Never invent a workaround, weaken a
+  gate or threshold, or bypass admission slots.
+- A receipt whose `tree_hash` no longer matches the current worktree tree is
+  stale: re-run the gate and never cite the old receipt.
+- Never hand-edit workbench `meta.json` / `env.sh`, queue state, or integration
+  state; recreate or reinitialize through `sf` commands.
+- Sidecar drift is fail-closed: reconcile `code_drift`, `history_diverged`,
+  `upstream_doc_changes`, and `new_baseline_forbidden` before
+  `sf vault sync --mark --verify --ack "<summary>"`. Never use `--mark` or
+  `--force` merely to silence drift.
+
 ## Adaptive Capacity
 - Run `sf capacity` before sizing a wave. It measures live RAM/cgroup headroom,
   free worktree disk, and CPU, then reports `max_agents`, `max_worktrees`,
