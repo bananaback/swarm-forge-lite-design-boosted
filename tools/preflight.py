@@ -691,6 +691,83 @@ def _sidecar_leaks(root: Path, entry: dict) -> list[str]:
     return [rel for rel in _repo_files(root) if _is_sidecar_leak(rel, patterns)]
 
 
+def _read_sidecar_sync_state(sidecar_path: Path) -> dict:
+    """Read ``<sidecar_root>/sync.json`` best-effort; malformed means empty."""
+    path = sidecar_path / "sync.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clean_sidecar_rel(path: str) -> str:
+    cleaned = str(path).replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _repo_tracked_dirty(root: Path) -> tuple[set[str], set[str]]:
+    """Return tracked and dirty/untracked paths relative to *root*."""
+    root = root.resolve()
+    tracked_set: set[str] = set()
+    dirty_set: set[str] = set()
+    git_root = _git_root(root)
+    if git_root is None:
+        return tracked_set, dirty_set
+
+    def add(raw: str, bucket: set[str]) -> None:
+        if not raw:
+            return
+        absolute = git_root / raw
+        try:
+            rel = absolute.relative_to(root).as_posix()
+        except ValueError:
+            try:
+                rel = absolute.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                return
+        if rel and rel != ".":
+            bucket.add(rel)
+
+    try:
+        tracked = subprocess.run(
+            ["git", "-C", str(git_root), "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        tracked = None
+    if tracked is not None and tracked.returncode == 0:
+        for raw in tracked.stdout.split(b"\0"):
+            if raw:
+                add(os.fsdecode(raw), tracked_set)
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(git_root), "status", "--porcelain", "-z", "-uall"],
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        status = None
+    if status is not None and status.returncode == 0:
+        fields = os.fsdecode(status.stdout).split("\0")
+        index = 0
+        while index < len(fields):
+            row = fields[index]
+            index += 1
+            if len(row) < 4:
+                continue
+            code, raw_path = row[:2], row[3:]
+            add(raw_path, dirty_set)
+            if "R" in code or "C" in code:
+                if index < len(fields):
+                    add(fields[index], dirty_set)
+                    index += 1
+    return tracked_set, dirty_set
+
+
 def check_sidecar_isolation(entry: dict, root: Path, pack: Path) -> dict:
     """Verify the sidecar vault exists and the app repo stays leak-free."""
     check_id = "sidecar-isolation"
@@ -706,8 +783,31 @@ def check_sidecar_isolation(entry: dict, root: Path, pack: Path) -> dict:
             "sidecar_root is not configured for a sidecar-mode project",
             fix="set sidecar_root to the sidecar vault directory",
         )
+    state = _read_sidecar_sync_state(sidecar_path)
     missing = not sidecar_path.is_dir()
     leaks = _sidecar_leaks(root, entry)
+    if leaks:
+        raw_baseline = state.get("repo_baseline_forbidden")
+        baseline = (
+            {
+                _clean_sidecar_rel(item)
+                for item in raw_baseline
+                if isinstance(item, str) and item.strip()
+            }
+            if isinstance(raw_baseline, list)
+            else set()
+        )
+        if baseline:
+            tracked, dirty = _repo_tracked_dirty(root)
+            leaks = [
+                rel
+                for rel in leaks
+                if not (
+                    _clean_sidecar_rel(rel) in baseline
+                    and _clean_sidecar_rel(rel) in tracked
+                    and _clean_sidecar_rel(rel) not in dirty
+                )
+            ]
     if leaks:
         shown = ", ".join(leaks[:8]) + (" …" if len(leaks) > 8 else "")
         detail = f"zero-leak: leaked files in repo: {shown}"
@@ -731,6 +831,22 @@ def check_sidecar_isolation(entry: dict, root: Path, pack: Path) -> dict:
             f"sidecar_root missing: {sidecar_path}",
             fix=f"create the sidecar vault at {sidecar_path} or fix sidecar_root",
         )
+    last_synced = str(state.get("last_synced_sha") or "").strip()
+    if last_synced:
+        code, out, _ = _run_git(
+            root, "rev-list", "--count", f"{last_synced}..HEAD", timeout=5
+        )
+        if code == 0 and out.strip().isdigit():
+            count = int(out.strip())
+            if count > 0:
+                return _result(
+                    check_id,
+                    title,
+                    WARN,
+                    f"sidecar watermark {last_synced[:10]} is {count} commit(s) behind HEAD",
+                    fix="run `sf vault sync` to inspect affected specs/features, then "
+                    "`sf vault sync --mark`",
+                )
     return _result(
         check_id,
         title,
