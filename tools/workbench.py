@@ -67,6 +67,7 @@ import runtimeenv
 import slots as slots_tool
 
 DEFAULT_MAX_AGENTS = 3
+DEFAULT_MAX_WORKTREES = 32
 DEFAULT_PYTEST_WORKERS = 3
 GIT = "git"
 DEFAULT_BASE_REF = "HEAD"
@@ -84,8 +85,11 @@ SCRATCH = "scratch"
 BUCKETS = (GATES, REPORTS, LOGS, SCRATCH)
 #: Tool-owned subdirectory of ``gates/`` that must exist before the first gate.
 RECEIPTS = "receipts"
-#: The only workbench-root entries that are not strays.
-TOOL_OWNED_ROOT = frozenset({GATES, REPORTS, LOGS, SCRATCH, "meta.json", "env.sh"})
+#: The only workbench-root entries that are not strays. ``venv`` is only present
+#: for an explicitly isolated workbench (``--isolated-venv``).
+TOOL_OWNED_ROOT = frozenset(
+    {GATES, REPORTS, LOGS, SCRATCH, "venv", "meta.json", "env.sh"}
+)
 #: Retired layout -> bucket it now belongs to; migrated on load or create.
 LEGACY_DIRS = (("artifacts", GATES), ("build", f"{SCRATCH}/build"))
 #: Files a project's ``tmp/<project>/`` directory may hold without a warning.
@@ -105,7 +109,7 @@ PROJECT_ALLOWLIST = frozenset(
 )
 #: ``tmp/`` entries that are tool state, never projects.
 TMP_TOOL_ENTRIES = frozenset(
-    {"wb", "wt", ".slots", ".cache", "latest", ".wtlock", "uvcache"}
+    {"wb", "wt", ".slots", ".cache", "latest", ".wtlock", "uvcache", "queue"}
 )
 CACHE_DIR = ".cache"
 LATEST_DIR = "latest"
@@ -469,10 +473,40 @@ def _expand_token(text: str, pack: Path, project_root: Path, artifacts: Path) ->
 
 
 def _concurrency_settings(config: dict) -> tuple[int, int]:
+    """Resolve ``(disk workbench cap, pytest workers per agent)``.
+
+    v4 scales to many concurrent agents, so an omitted/``"auto"``
+    ``max_agents`` no longer means the historical three-workbench demo cap:
+    it opens the disk cap to :data:`DEFAULT_MAX_WORKTREES` (32) and flattens
+    pytest parallelism to one worker per agent when the cap is above two
+    (avoiding twenty agents × three xdist workers).  An explicit
+    ``max_worktrees`` or positive integer ``max_agents`` still wins, which is
+    how a small wave pins ``concurrency.max_agents: 2``.  A config with no
+    ``concurrency`` section at all keeps the historical 3/3 defaults, so
+    legacy fixtures that never configured concurrency stay backward
+    compatible.
+    """
+    if "concurrency" not in config:
+        return DEFAULT_MAX_AGENTS, DEFAULT_PYTEST_WORKERS
     conc = config.get("concurrency") or {}
-    max_agents = max(1, int(conc.get("max_agents", DEFAULT_MAX_AGENTS)))
-    workers = max(1, int(conc.get("pytest_workers_per_agent", DEFAULT_PYTEST_WORKERS)))
-    return max_agents, workers
+    if not isinstance(conc, dict):
+        conc = {}
+
+    def _positive_int(value) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value if value > 0 else None
+
+    max_worktrees = _positive_int(conc.get("max_worktrees"))
+    if max_worktrees is None:
+        max_worktrees = _positive_int(conc.get("max_agents"))
+    if max_worktrees is None:
+        max_worktrees = DEFAULT_MAX_WORKTREES
+
+    workers = _positive_int(conc.get("pytest_workers_per_agent"))
+    if workers is None:
+        workers = 1 if max_worktrees > 2 else DEFAULT_PYTEST_WORKERS
+    return max_worktrees, workers
 
 
 def _select_project(pack: Path, project: str = "") -> tuple[dict, str, dict, Path]:
@@ -906,10 +940,18 @@ def resolve_env_map(
         runtimeenv.runtime_env(pack, project_name, entry, worktree=worktree_path)
     )
 
-    shared_venv = _shared_venv(entry, pack, project_root, gates)
-    if shared_venv is not None:
-        env["VIRTUAL_ENV"] = str(shared_venv)
-        env["UV_PROJECT_ENVIRONMENT"] = str(shared_venv)
+    isolated_venv = bool(meta.get("isolated_venv"))
+    if isolated_venv:
+        venv_dir = (wdir / "venv").resolve()
+        env["VIRTUAL_ENV"] = str(venv_dir)
+        env["UV_PROJECT_ENVIRONMENT"] = env["VIRTUAL_ENV"]
+        env["SWARM_VENV_MODE"] = "isolated"
+    else:
+        shared_venv = _shared_venv(entry, pack, project_root, gates)
+        if shared_venv is not None:
+            env["VIRTUAL_ENV"] = str(shared_venv)
+            env["UV_PROJECT_ENVIRONMENT"] = str(shared_venv)
+            env["SWARM_VENV_MODE"] = "readonly"
 
     uv_cache = tc.get("uv_cache") or (entry.get("gate_env") or {}).get("UV_CACHE_DIR")
     env["UV_CACHE_DIR"] = (
@@ -935,6 +977,10 @@ def resolve_env_map(
         for item in extra_items
         if str(item).strip()
     ]
+    if isolated_venv:
+        venv_bin = str((wdir / "venv").resolve() / "bin")
+        if venv_bin not in extra_paths:
+            extra_paths = [venv_bin, *extra_paths]
     if extra_paths:
         current_path = (base_env if base_env is not None else os.environ).get(
             "PATH", ""
@@ -944,6 +990,29 @@ def resolve_env_map(
             if current_path
             else os.pathsep.join(extra_paths)
         )
+
+    # Prevent editable-install poisoning of the shared venv: the tree the
+    # workbench actually points at must be first on PYTHONPATH.  Preserve any
+    # existing path (base_env and/or project gate_env) without duplicating the
+    # workdir when the caller already exported it.
+    py_entries: list[str] = []
+
+    def _add_pythonpath(raw_value: object) -> None:
+        for part in str(raw_value or "").split(os.pathsep):
+            if part and part not in py_entries:
+                py_entries.append(part)
+
+    _add_pythonpath(env.get("SWARM_WORKDIR", ""))
+    project_gate_env = entry.get("gate_env") or {}
+    if isinstance(project_gate_env, dict) and project_gate_env.get("PYTHONPATH"):
+        _add_pythonpath(
+            _expand_token(
+                str(project_gate_env["PYTHONPATH"]), pack, project_root, gates
+            )
+        )
+    _add_pythonpath(source.get("PYTHONPATH", ""))
+    if py_entries:
+        env["PYTHONPATH"] = os.pathsep.join(py_entries)
     if tc.get("cxx"):
         env["CXX"] = _expand_token(str(tc["cxx"]), pack, project_root, gates)
     if tc.get("cmake"):
@@ -1011,6 +1080,43 @@ def _evict_oldest_inactive(
     return evicted
 
 
+def _create_isolated_venv(venv_dir: Path) -> None:
+    """Create one workbench-local virtualenv (idempotent).
+
+    Prefer ``uv venv`` when uv is installed because it is dramatically faster
+    for high-concurrency waves; fall back to the stdlib ``venv`` module when
+    uv is absent.  An existing usable environment is left untouched so a
+    repeated ``create`` never wipes an agent's installed packages.
+    """
+    if venv_dir.is_dir() and (
+        (venv_dir / "bin" / "python").exists()
+        or (venv_dir / "Scripts" / "python.exe").exists()
+    ):
+        return
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    uv = shutil.which("uv")
+    attempts: list[list[str]] = []
+    if uv:
+        attempts.append([uv, "venv", str(venv_dir)])
+    attempts.append([sys.executable, "-m", "venv", str(venv_dir)])
+    last_reason = ""
+    for command in attempts:
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+        except OSError as error:
+            last_reason = str(error)
+            continue
+        if result.returncode == 0:
+            return
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        last_reason = detail[-1] if detail else f"exited {result.returncode}"
+    raise WorkbenchError(
+        f"cannot create isolated virtualenv {venv_dir}: {last_reason}"
+    )
+
+
 def create_workbench(
     pack: Path,
     wb_id: str,
@@ -1021,12 +1127,15 @@ def create_workbench(
     evict_inactive: bool = False,
     worktree: bool = False,
     base_ref: str = "",
+    isolated_venv: bool = False,
 ) -> dict:
     """Create a workbench directory (and optionally a git worktree) with ``meta.json``.
 
     ``worktree`` requests a detached checkout under ``<PACK PARENT>/.wt-<wb-id>``;
     a project configured ``worktree_mode: true`` implies it. ``base_ref`` is the
-    commit-ish to check out and defaults to ``HEAD``.
+    commit-ish to check out and defaults to ``HEAD``.  ``isolated_venv`` creates
+    a per-workbench virtualenv at ``<wb>/venv`` instead of sharing the
+    project's venv read-only.
     """
     clean_id = validate_wb_id(wb_id)
     config, project_name, entry, project_root = _select_project(pack, project)
@@ -1059,6 +1168,8 @@ def create_workbench(
     wdir = wb_dir(pack, clean_id)
     migrated = migrate_workbench(pack, clean_id)
     ensure_buckets(pack, clean_id)
+    if isolated_venv:
+        _create_isolated_venv((wdir / "venv").resolve())
 
     meta_path = wdir / "meta.json"
     created_at = _utc_now()
@@ -1081,6 +1192,8 @@ def create_workbench(
     if worktree_path is not None:
         meta["worktree_path"] = str(worktree_path)
         meta["base_head"] = base_head
+    if isolated_venv:
+        meta["isolated_venv"] = True
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     env, extra_paths = resolve_env_map(pack, meta, config=config)
@@ -1274,6 +1387,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="commit-ish the worktree checks out (default: HEAD)",
     )
+    p_create.add_argument(
+        "--isolated-venv",
+        action="store_true",
+        help="create a per-workbench virtualenv at <wb>/venv",
+    )
     p_create.add_argument("--json", action="store_true", help="output JSON")
 
     p_env = sub.add_parser("env", help="print resolved workbench environment")
@@ -1320,6 +1438,7 @@ def main(argv: list[str] | None = None) -> int:
                 evict_inactive=args.evict_inactive,
                 worktree=args.worktree,
                 base_ref=args.base_ref,
+                isolated_venv=args.isolated_venv,
             )
             if args.json:
                 print(json.dumps(result, indent=2))

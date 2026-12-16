@@ -50,6 +50,13 @@ Three composite gates exist so an agent never has to guess the order:
   ``timing_ran``; a standalone ``timing`` run writes ``timing.json``, whose
   ``timing_ran`` records the explicit run.
 
+- ``verify-task`` — the focused high-concurrency pre-commit tier:
+  ``lint`` -> ``format_check`` -> ``unit`` -> ``crap --changed`` ->
+  ``dry --changed``.  With ``--tag <tag>`` it appends the configured
+  ``acceptance`` gate (when enabled), exporting ``SWARM_ACCEPTANCE_TAG=<tag>``
+  to the acceptance subprocess and appending ``-m <tag>`` when that command
+  runs pytest; other runners read the tag from the environment.
+
 The gate's exit code is returned unchanged, so a caller can trust it exactly as
 it would trust the underlying tool.  Only codes the runner raises on its own are
 its own: ``124`` (subprocess timeout, receipt carries ``timed_out: true``),
@@ -151,7 +158,9 @@ CAPABILITY = {
 # Admission tiers. Anything the pack has never heard of — a native build, a
 # project-specific soak test — is assumed heavy: the cost of over-throttling is
 # a short wait, the cost of under-throttling is a dead box.
-FAST_TIER_GATES = frozenset({"lint", "format_check", "unit", "fast", "dry", "crap"})
+FAST_TIER_GATES = frozenset(
+    {"lint", "format_check", "unit", "fast", "verify-task", "dry", "crap"}
+)
 HEAVY_TIER_GATES = frozenset(
     {
         "coverage",
@@ -181,6 +190,7 @@ EXIT_NOT_EXECUTABLE = 126
 # The composite gate order is data, not control flow, so it can be asserted.
 COMPOSITE_STEPS: dict[str, tuple[str, ...]] = {
     "fast": ("lint", "format_check", "unit", "crap", "dry"),
+    "verify-task": ("lint", "format_check", "unit", "crap", "dry"),
     "full": (
         "lint",
         "format_check",
@@ -196,6 +206,7 @@ COMPOSITE_STEPS: dict[str, tuple[str, ...]] = {
 # Extra argument each composite adds to a step it inherits unchanged.
 COMPOSITE_MODIFIERS: dict[str, dict[str, str]] = {
     "fast": {"crap": "--changed", "dry": "--changed"},
+    "verify-task": {"crap": "--changed", "dry": "--changed"},
     "full": {"crap": "--strict-changed"},
 }
 # A step that runs a subset of the suite must be visibly narrowed in its receipt.
@@ -601,6 +612,14 @@ def _pytest_workers(config: dict | None) -> int:
     worker; a value that is not a non-negative integer at all is not a budget
     and the config decides.
     """
+    # In swarm mode many agents run pytest at once; nested xdist workers
+    # multiply RAM use and thrash the box.  Flatten to one worker unless the
+    # caller explicitly pinned SWARM_WORKERS in the environment.
+    if (
+        os.environ.get("SWARM_SWARM_MODE", "").strip() == "1"
+        and "SWARM_WORKERS" not in os.environ
+    ):
+        return 1
     raw_env = os.environ.get("SWARM_WORKERS", "").strip()
     if raw_env.lstrip("+").isdigit():
         return max(1, int(raw_env))
@@ -1767,6 +1786,7 @@ class GateContext:
     """Everything one ``gate.py`` invocation needs, resolved once."""
 
     __slots__ = (
+        "acceptance_tag",
         "artifacts",
         "checkout",
         "config",
@@ -1814,6 +1834,7 @@ class GateContext:
         timing_required: bool = False,
         timing_matches: Sequence[str] = (),
         timing_explicit: bool = False,
+        acceptance_tag: str = "",
     ) -> None:
         self.pack = pack
         self.project_name = project_name
@@ -1842,6 +1863,8 @@ class GateContext:
         #: The ``timing`` gate is requested explicitly, so ``full`` must not
         #: schedule the same tier a second time in one invocation.
         self.timing_explicit = bool(timing_explicit)
+        #: ``--tag <tag>`` forwarded to acceptance as env + pytest ``-m``.
+        self.acceptance_tag = str(acceptance_tag or "").strip()
 
 
 def _environment(
@@ -1952,6 +1975,7 @@ def make_context(
     receipt_file: str = "",
     with_timing: bool = False,
     timing_explicit: bool = False,
+    acceptance_tag: str = "",
 ) -> GateContext:
     """Resolve one run into a :class:`GateContext` (no side effects).
 
@@ -2011,6 +2035,12 @@ def make_context(
             pack=Path(pack),
         )
     )
+    resolved_tag = str(acceptance_tag or "").strip()
+    if resolved_tag:
+        # The acceptance runner may be behave, a bespoke python script, or
+        # pytest: the env variable reaches all of them, and pytest also gets
+        # `-m <tag>` appended in the plan (see _apply_acceptance_tag).
+        resolved_env["SWARM_ACCEPTANCE_TAG"] = resolved_tag
     # Every gate subprocess inherits the same budget, however `env` arrived.
     _export_worker_budget(resolved_env, config)
     _pin_cov_plugin_data_file(resolved_gates, resolved_env, resolved_artifacts)
@@ -2045,6 +2075,7 @@ def make_context(
         timing_required=bool(with_timing or timing_matches),
         timing_matches=timing_matches,
         timing_explicit=timing_explicit,
+        acceptance_tag=resolved_tag,
     )
 
 
@@ -2295,10 +2326,29 @@ def _timing_failure(ctx: GateContext, gate_name: str) -> tuple[str, str] | None:
     return None
 
 
+def _apply_acceptance_tag(command: Sequence[str], tag: str) -> list[str]:
+    """Forward ``--tag`` to an acceptance command.
+
+    Every acceptance runner receives ``SWARM_ACCEPTANCE_TAG`` through the
+    environment (set in :func:`make_context`); when the command itself invokes
+    pytest, the tag is also passed as its marker expression via ``-m <tag>``.
+    """
+    resolved = list(command)
+    if not tag:
+        return resolved
+    if _pytest_index(resolved) is not None:
+        resolved.extend(["-m", tag])
+    return resolved
+
+
 def plan_gate(ctx: GateContext, gate_name: str) -> list[PlannedStep]:
     """Expand *gate_name* into the ordered subprocesses it will run."""
     if gate_name in COMPOSITE_STEPS:
         sequence = list(COMPOSITE_STEPS[gate_name])
+        if gate_name == "verify-task" and ctx.acceptance_tag:
+            # --tag turns verify-task into a tagged acceptance run too; the
+            # loop below still skips it when unconfigured or capability-disabled.
+            sequence.append("acceptance")
         if gate_name == "full" and ctx.timing_required and not ctx.timing_explicit:
             # Append the timing tier: it is additive proof, never a replacement
             # for any release step that was already in the plan.  When the
@@ -2324,6 +2374,8 @@ def plan_gate(ctx: GateContext, gate_name: str) -> list[PlannedStep]:
             modifier = COMPOSITE_MODIFIERS.get(gate_name, {}).get(sub_gate)
             if modifier and modifier not in command:
                 command = [*command, modifier]
+            if sub_gate == "acceptance" and ctx.acceptance_tag:
+                command = _apply_acceptance_tag(command, ctx.acceptance_tag)
             narrowed = False
             receipt_names: tuple[tuple[str, str], ...] = ((sub_gate, ""),)
             if sub_gate == "unit" and gate_name == "fast":
@@ -2354,6 +2406,8 @@ def plan_gate(ctx: GateContext, gate_name: str) -> list[PlannedStep]:
         return steps
 
     command, origin = ctx.gates[gate_name]
+    if gate_name == "acceptance" and ctx.acceptance_tag:
+        command = _apply_acceptance_tag(command, ctx.acceptance_tag)
     prepared = _prepare_command(ctx, command, passthrough=ctx.passthrough)
     narrowed = bool(ctx.passthrough) or command_is_narrowed(prepared)
     return _steps_for_gate(
@@ -2457,14 +2511,37 @@ def _execute_step(
     """Run one step inside an admission slot; propagate slot timeouts."""
     timeout_s = timeout_for(ctx, step.tier)
     started = time.monotonic()
-    with slots.acquire_slot(
-        ctx.pack,
-        step.tier,
-        max_slots=slots.max_slots_for(step.tier, ctx.limits),
-        wait_seconds=ctx.limits["slot_wait_seconds"],
-        gate=step.gate,
-        wb_id=_wb_id(),
+    weighted_limits: dict | None = None
+    if hasattr(slots, "weighted_limits_from_config"):
+        try:
+            candidate = slots.weighted_limits_from_config(ctx.config)
+        except Exception:  # noqa: BLE001 - optional admission mode
+            candidate = None
+        if isinstance(candidate, dict):
+            weighted_limits = candidate
+    if (
+        weighted_limits is not None
+        and weighted_limits.get("weighted") is True
+        and hasattr(slots, "acquire_weighted_slot")
     ):
+        slot_context = slots.acquire_weighted_slot(
+            ctx.pack,
+            step.gate,
+            max_weight=weighted_limits.get("max_weight"),
+            memory_floor_mb=weighted_limits.get("memory_floor_mb"),
+            wait_seconds=weighted_limits.get("slot_wait_seconds"),
+            wb_id=_wb_id(),
+        )
+    else:
+        slot_context = slots.acquire_slot(
+            ctx.pack,
+            step.tier,
+            max_slots=slots.max_slots_for(step.tier, ctx.limits),
+            wait_seconds=ctx.limits["slot_wait_seconds"],
+            gate=step.gate,
+            wb_id=_wb_id(),
+        )
+    with slot_context:
         code, timed_out, out, err = run_command(
             step.command, ctx.workdir, ctx.env, timeout_s
         )
@@ -2814,6 +2891,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="force the timing tier into the full gate plan",
     )
+    parser.add_argument(
+        "--tag",
+        default="",
+        metavar="TAG",
+        help=(
+            "acceptance tag/marker: with verify-task appends acceptance and "
+            "exports SWARM_ACCEPTANCE_TAG (pytest commands also get -m TAG)"
+        ),
+    )
     args = parser.parse_args(cli_args)
 
     try:
@@ -2822,6 +2908,11 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["PACK_PROJECT"] = args.project
         name, _ = packconfig.select(config, pack=PACK)
     except packconfig.ConfigError as error:
+        if args.list:
+            # Listing the built-in composite gates needs no project config;
+            # `--list` stays usable before `sf install` has written one.
+            print("\n".join(sorted(COMPOSITE_STEPS)))
+            return 0
         print(f"gate: {error}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -2864,6 +2955,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt_file=args.receipt_file,
         with_timing=bool(args.with_timing),
         timing_explicit=timing_explicit,
+        acceptance_tag=args.tag,
     )
 
     for gate_name in args.gates:

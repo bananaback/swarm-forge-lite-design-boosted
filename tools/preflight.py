@@ -30,6 +30,7 @@ import argparse
 import concurrent.futures
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -122,6 +123,42 @@ def _git_root(path: Path) -> Path | None:
     return Path(out).resolve() if code == 0 and out else None
 
 
+def estimate_worktree_mb(repo: Path) -> int:
+    """Estimate the disk cost of one worktree of *repo*, in MiB.
+
+    Sums the on-disk size of every tracked regular file, multiplies by 1.5
+    (git objects/overhead plus the worktree's own copies), and floors at 50 MB
+    so a tiny repository still reserves meaningful headroom.  A non-git tree or
+    a failed git call degrades to the historical 256 MB fallback rather than
+    blocking preflight.
+    """
+    root = Path(repo)
+    if not root.is_dir():
+        return 256
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"],
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 256
+    if completed.returncode != 0:
+        return 256
+    total_bytes = 0
+    for raw_entry in completed.stdout.split(b"\0"):
+        if not raw_entry:
+            continue
+        candidate = root / os.fsdecode(raw_entry)
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                total_bytes += candidate.stat().st_size
+        except OSError:
+            continue
+    estimated_mb = int(total_bytes * 1.5 / (1024 * 1024))
+    return max(50, estimated_mb)
+
+
 def _load_project(pack: Path, requested: str = "") -> tuple[dict, str, dict, Path]:
     """Load the pack config and resolve ``(config, project_name, entry, root)``."""
     try:
@@ -146,6 +183,29 @@ def _load_project(pack: Path, requested: str = "") -> tuple[dict, str, dict, Pat
         raise PreflightError(f"project {name!r} has no project_root")
     root = (pack / str(entry["project_root"])).resolve()
     return config, name, entry, root
+
+
+def _capacity_recommendation(
+    pack: Path, project: str, config: dict
+) -> dict | None:
+    """Best-effort call into the optional :mod:`capacity` recommender.
+
+    ``capacity.py`` is owned by a separate workstream and may not exist in
+    every checkout, so preflight treats it as optional: any import or runtime
+    failure simply means "no recommendation", never a failed preflight.
+    """
+    try:
+        import capacity  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - capacity is optional for preflight
+        return None
+    recommender = getattr(capacity, "recommend_capacity", None)
+    if not callable(recommender):
+        return None
+    try:
+        result = recommender(pack, project=project, config=config)
+    except Exception:  # noqa: BLE001 - a broken recommender must not block a wave
+        return None
+    return result if isinstance(result, dict) else None
 
 
 def _protected_paths(entry: dict) -> list[str]:
@@ -555,13 +615,18 @@ def check_storage(
     *,
     worktrees: int,
     min_free_gb: float = DEFAULT_MIN_FREE_GB,
-    per_worktree_mb: int = DEFAULT_PER_WORKTREE_MB,
+    per_worktree_mb: int | None = None,
     mounts: list[tuple[str, str]] | None = None,
     allow_fuse: bool = False,
 ) -> dict:
     """Guard against worktrees on FUSE/SSHFS, thin disks, and missing venvs."""
     check_id = "storage"
     title = "storage & resources"
+    resolved_per_mb = (
+        estimate_worktree_mb(root)
+        if per_worktree_mb is None
+        else max(1, int(per_worktree_mb))
+    )
     details: list[str] = []
     fixes: list[str] = []
     status = PASS
@@ -585,7 +650,7 @@ def check_storage(
         details.append("worktree_mode=off (no worktree storage needed)")
 
     free_at_pack = _free_gb(pack)
-    need_gb = max(min_free_gb, worktrees * per_worktree_mb / 1024)
+    need_gb = max(min_free_gb, worktrees * resolved_per_mb / 1024)
     if free_at_pack < 0:
         details.append("free space unknown")
     else:
@@ -701,12 +766,37 @@ def run_preflight(
             ],
             "duration_seconds": round(time.monotonic() - started, 3),
         }
+    capacity_summary = _capacity_recommendation(pack, project, config)
     if worktrees <= 0:
         concurrency = config.get("concurrency") or {}
-        try:
-            worktrees = max(1, int(concurrency.get("max_agents", 4)))
-        except (TypeError, ValueError):
-            worktrees = 4
+        if not isinstance(concurrency, dict):
+            concurrency = {}
+        raw_agents = concurrency.get("max_agents")
+        parsed: int | None = None
+        if isinstance(raw_agents, int) and not isinstance(raw_agents, bool):
+            parsed = max(1, raw_agents)
+        elif isinstance(raw_agents, str):
+            text = raw_agents.strip()
+            if text.lstrip("+").isdigit():
+                parsed = max(1, int(text))
+        if parsed is not None:
+            worktrees = parsed
+        else:
+            # ``"auto"`` or omitted: ask the optional capacity recommender,
+            # otherwise keep the historical conservative fallback of four.
+            recommended = (
+                capacity_summary.get("max_agents")
+                if isinstance(capacity_summary, dict)
+                else None
+            )
+            if (
+                isinstance(recommended, int)
+                and not isinstance(recommended, bool)
+                and recommended > 0
+            ):
+                worktrees = recommended
+            else:
+                worktrees = 4
 
     # The checks are independent, so run them together: preflight's budget is
     # the *slowest* check (a bounded scan or a bounded fetch), not their sum.
@@ -740,7 +830,7 @@ def run_preflight(
 
     failed = [c for c in checks if c["status"] == FAIL]
     warned = [c for c in checks if c["status"] == WARN]
-    return {
+    report = {
         "ok": not failed,
         "project": project_name,
         "project_root": str(root),
@@ -751,6 +841,9 @@ def run_preflight(
         "failed": len(failed),
         "duration_seconds": round(time.monotonic() - started, 3),
     }
+    if capacity_summary is not None:
+        report["capacity"] = capacity_summary
+    return report
 
 
 _MARKS = {PASS: "PASS", WARN: "WARN", FAIL: "FAIL", SKIP: "SKIP"}
