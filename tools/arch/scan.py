@@ -14,9 +14,12 @@ Scans a set of source roots once, resolving:
 from __future__ import annotations
 
 import ast
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .cache import default_cache_dir, file_sha256, read_entry, write_entry
 
 SKIP_PARTS = frozenset(
     {"__pycache__", ".git", ".venv", "node_modules", "build", "dist"}
@@ -134,7 +137,41 @@ class _ParsedFile:
     path: Path
     is_init: bool
     is_empty_init: bool
-    tree: ast.Module
+    data: dict
+
+
+def _sig_to_data(sig: MethodSig) -> dict:
+    return {
+        "name": sig.name,
+        "is_async": sig.is_async,
+        "min_pos": sig.min_pos,
+        "max_pos": sig.max_pos,
+        "has_vararg": sig.has_vararg,
+        "kwonly_req": sorted(sig.kwonly_req),
+        "kwonly_all": sorted(sig.kwonly_all),
+        "has_kwarg": sig.has_kwarg,
+        "param_annotations": list(sig.param_annotations),
+        "return_annotation": sig.return_annotation,
+        "is_abstractmethod": sig.is_abstractmethod,
+        "is_property": sig.is_property,
+    }
+
+
+def _sig_from_data(data: dict) -> MethodSig:
+    return MethodSig(
+        name=data["name"],
+        is_async=data["is_async"],
+        min_pos=data["min_pos"],
+        max_pos=data["max_pos"],
+        has_vararg=data["has_vararg"],
+        kwonly_req=frozenset(data["kwonly_req"]),
+        kwonly_all=frozenset(data["kwonly_all"]),
+        has_kwarg=data["has_kwarg"],
+        param_annotations=tuple(data["param_annotations"]),
+        return_annotation=data["return_annotation"],
+        is_abstractmethod=data["is_abstractmethod"],
+        is_property=data["is_property"],
+    )
 
 
 def _is_empty_init_tree(tree: ast.Module) -> bool:
@@ -367,11 +404,287 @@ def _is_type_checking_if(node: ast.If) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
-def _discover_files(roots: Sequence[Path]) -> tuple[list[_ParsedFile], dict[str, str]]:
+def _collect_ops_raw(
+    body: list[ast.stmt],
+) -> tuple[list[str], list[str], list[str]]:
+    """Collect module-level functions, qualified ops and top-level class names."""
+    funcs: list[str] = []
+    ops: list[str] = []
+    class_names: list[str] = []
+
+    def walk(stmts: list[ast.stmt], prefix: str) -> None:
+        for item in stmts:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                ops.append(f"{prefix}{item.name}")
+                if not prefix:
+                    funcs.append(item.name)
+            elif isinstance(item, ast.ClassDef):
+                if not prefix:
+                    class_names.append(item.name)
+                walk(item.body, f"{prefix}{item.name}.")
+
+    walk(body, "")
+    return funcs, ops, class_names
+
+
+def _extract_context_events(tree: ast.Module) -> list[list]:
+    """Capture ordered import/attribute events for _scan_module_context.
+
+    Events are location-independent so a cached entry can be replayed against
+    the caller's current module name, package and resolved path.
+    """
+    events: list[list] = []
+
+    def visit_expr(node: ast.AST, in_tc: bool, in_func: bool) -> None:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                events.append(["attr", sub.value.id, sub.attr, in_tc, in_func])
+
+    def visit_exprs(nodes: list[ast.expr], in_tc: bool, in_func: bool) -> None:
+        for node in nodes:
+            visit_expr(node, in_tc, in_func)
+
+    def visit_stmts(stmts: list[ast.stmt], in_tc: bool, in_func: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                if _is_type_checking_if(stmt):
+                    visit_stmts(stmt.body, in_tc=True, in_func=in_func)
+                    visit_stmts(stmt.orelse, in_tc=in_tc, in_func=in_func)
+                else:
+                    visit_stmts(stmt.body, in_tc=in_tc, in_func=in_func)
+                    visit_stmts(stmt.orelse, in_tc=in_tc, in_func=in_func)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit_exprs(stmt.decorator_list, in_tc=in_tc, in_func=in_func)
+                visit_stmts(stmt.body, in_tc=in_tc, in_func=True)
+            elif isinstance(stmt, ast.ClassDef):
+                visit_exprs(stmt.decorator_list, in_tc=in_tc, in_func=in_func)
+                visit_exprs(stmt.bases, in_tc=in_tc, in_func=in_func)
+                visit_stmts(stmt.body, in_tc=in_tc, in_func=in_func)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local = alias.asname or alias.name.split(".", 1)[0]
+                    events.append(
+                        ["import", local, alias.name, in_tc, in_func]
+                    )
+            elif isinstance(stmt, ast.ImportFrom):
+                names = [[alias.name, alias.asname] for alias in stmt.names]
+                events.append(
+                    [
+                        "from",
+                        stmt.level,
+                        stmt.module or "",
+                        names,
+                        in_tc,
+                        in_func,
+                    ]
+                )
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.stmt):
+                        visit_stmts([child], in_tc=in_tc, in_func=in_func)
+                    elif isinstance(child, ast.expr):
+                        visit_expr(child, in_tc=in_tc, in_func=in_func)
+
+    visit_stmts(tree.body, in_tc=False, in_func=False)
+    return events
+
+
+def _extract_class_facts(stmt: ast.ClassDef) -> dict:
+    """Extract all path-independent facts for one top-level class."""
+    method_sigs: dict[str, dict] = {}
+    methods: list[str] = []
+    for item in stmt.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            not item.name.startswith("_")
+        ):
+            methods.append(item.name)
+            method_sigs[item.name] = _sig_to_data(extract_method_sig(item))
+    raw_bases = [
+        name
+        for name in (
+            _leaf_name(b.value if isinstance(b, ast.Subscript) else b)
+            for b in stmt.bases
+        )
+        if name
+    ]
+    stereotype = _stereotype(stmt, raw_bases)
+
+    base_entries: list[list] = []
+    for base in stmt.bases:
+        base_main = base.value if isinstance(base, ast.Subscript) else base
+        base_name = _dotted_name(base_main) or _leaf_name(base_main)
+        arg_refs = (
+            extract_type_refs(base.slice) if isinstance(base, ast.Subscript) else []
+        )
+        base_entries.append([base_name, arg_refs])
+
+    init = next(
+        (
+            x
+            for x in stmt.body
+            if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and x.name == "__init__"
+        ),
+        None,
+    )
+    params: list[list] = []
+    init_events: list[list] = []
+    if init is not None:
+        param_types: dict[str, list[str]] = {}
+        for arg in (*init.args.posonlyargs, *init.args.args, *init.args.kwonlyargs):
+            param_types[arg.arg] = extract_type_refs(arg.annotation)
+        params = [[name, refs] for name, refs in param_types.items()]
+
+        def call_target(node: ast.AST | None) -> str | None:
+            if not isinstance(node, ast.Call):
+                return None
+            return _dotted_name(node.func) or _leaf_name(node.func)
+
+        for node in ast.walk(init):
+            targets: list[ast.AST] = []
+            value: ast.AST | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets, value = [node.target], node.value
+            if value is None:
+                continue
+            for target in targets:
+                if not _is_self_attr(target):
+                    continue
+                if isinstance(value, ast.IfExp):
+                    injected_name = _leaf_name(value.body)
+                    if injected_name and injected_name in param_types:
+                        init_events.append(["agg_injected", injected_name])
+                    else:
+                        target_ref = call_target(value.orelse)
+                        if target_ref:
+                            init_events.append(["compose", target_ref])
+                    continue
+                target_ref = call_target(value)
+                if target_ref:
+                    init_events.append(["compose", target_ref])
+                    continue
+                if isinstance(value, ast.Name) and value.id in param_types:
+                    init_events.append(["agg_param", value.id])
+
+    refs = [[ref, bool(is_ann)] for ref, is_ann in _walk_expr_refs(stmt)]
+    return {
+        "name": stmt.name,
+        "stereotype": stereotype,
+        "methods": methods,
+        "method_sigs": method_sigs,
+        "bases": base_entries,
+        "params": params,
+        "init_events": init_events,
+        "refs": refs,
+    }
+
+
+def _extract_file_facts(tree: ast.Module) -> dict:
+    """Extract every path-independent, cross-file-resolvable fact from *tree*."""
+    defs: set[str] = set()
+    all_list: list[str] | None = None
+    export_events: list[list] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    defs.add(target.id)
+                    if target.id == "__all__" and isinstance(
+                        stmt.value, (ast.List, ast.Tuple)
+                    ):
+                        all_list = [
+                            elt.value
+                            for elt in stmt.value.elts
+                            if isinstance(elt, ast.Constant)
+                            and isinstance(elt.value, str)
+                        ]
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            defs.add(stmt.target.id)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                export_events.append(["import", local, alias.name])
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "__future__":
+                continue
+            for alias in stmt.names:
+                export_events.append(
+                    [
+                        "from",
+                        stmt.level,
+                        stmt.module or "",
+                        alias.name,
+                        alias.asname,
+                    ]
+                )
+
+    funcs, ops, class_names = _collect_ops_raw(tree.body)
+    return {
+        "is_empty_tree": _is_empty_init_tree(tree),
+        "defs": sorted(defs),
+        "all_list": all_list,
+        "export_events": export_events,
+        "context_events": _extract_context_events(tree),
+        "classes": [
+            _extract_class_facts(stmt)
+            for stmt in tree.body
+            if isinstance(stmt, ast.ClassDef)
+        ],
+        "functions": funcs,
+        "ops": ops,
+        "class_names": class_names,
+    }
+
+
+_FACT_KEYS = (
+    "is_empty_tree",
+    "defs",
+    "all_list",
+    "export_events",
+    "context_events",
+    "classes",
+    "functions",
+    "ops",
+    "class_names",
+)
+
+
+def _valid_file_facts(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if not all(key in data for key in _FACT_KEYS):
+        return False
+    if not isinstance(data.get("is_empty_tree"), bool):
+        return False
+    for key in (
+        "defs",
+        "export_events",
+        "context_events",
+        "classes",
+        "functions",
+        "ops",
+        "class_names",
+    ):
+        if not isinstance(data.get(key), list):
+            return False
+    return data.get("all_list") is None or isinstance(data.get("all_list"), list)
+
+
+def _discover_files(
+    roots: Sequence[Path],
+    *,
+    use_cache: bool = True,
+    cache_dir: Path | None = None,
+) -> tuple[list[_ParsedFile], dict[str, str]]:
     """Parse every Python file under roots once and build package->__init__ map."""
     parsed: list[_ParsedFile] = []
     pkg_to_init: dict[str, str] = {}
     seen_paths: set[Path] = set()
+    cache_root = cache_dir if cache_dir is not None else default_cache_dir()
 
     for raw_root in roots:
         root = raw_root.resolve()
@@ -405,10 +718,25 @@ def _discover_files(roots: Sequence[Path]) -> tuple[list[_ParsedFile], dict[str,
                 package = mod_name.rsplit(".", 1)[0] if "." in mod_name else mod_name
                 rel_path = "/".join(parts)
 
-            tree = ast.parse(
-                resolved.read_text(encoding="utf-8"), filename=str(resolved)
-            )
-            empty_init = is_init and _is_empty_init_tree(tree)
+            data: dict | None = None
+            digest: str | None = None
+            if use_cache:
+                try:
+                    digest = file_sha256(resolved)
+                except OSError:
+                    digest = None
+                if digest is not None:
+                    cached = read_entry(cache_root, digest)
+                    if _valid_file_facts(cached):
+                        data = cached
+            if data is None:
+                tree = ast.parse(
+                    resolved.read_text(encoding="utf-8"), filename=str(resolved)
+                )
+                data = _extract_file_facts(tree)
+                if use_cache and digest is not None:
+                    write_entry(cache_root, digest, data)
+            empty_init = is_init and bool(data["is_empty_tree"])
             if is_init and package:
                 pkg_to_init[package] = mod_name
             parsed.append(
@@ -419,7 +747,7 @@ def _discover_files(roots: Sequence[Path]) -> tuple[list[_ParsedFile], dict[str,
                     path=resolved,
                     is_init=is_init,
                     is_empty_init=empty_init,
-                    tree=tree,
+                    data=data,
                 )
             )
     return parsed, pkg_to_init
@@ -441,54 +769,38 @@ def _collect_exports(
     all_lists: dict[str, list[str]] = {}
 
     for pf in parsed:
-        defs: set[str] = set()
+        defs = set(pf.data["defs"])
         exports: dict[str, tuple[str, str | None]] = {}
         stars: list[str] = []
-        for stmt in pf.tree.body:
-            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                defs.add(stmt.name)
-            elif isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        defs.add(target.id)
-                        if target.id == "__all__" and isinstance(
-                            stmt.value, (ast.List, ast.Tuple)
-                        ):
-                            all_lists[pf.mod_name] = [
-                                elt.value
-                                for elt in stmt.value.elts
-                                if isinstance(elt, ast.Constant)
-                                and isinstance(elt.value, str)
-                            ]
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                defs.add(stmt.target.id)
-            elif isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    local = alias.asname or alias.name.split(".", 1)[0]
-                    exports[local] = (alias.name, None)
-            elif isinstance(stmt, ast.ImportFrom):
-                if stmt.module == "__future__":
-                    continue
-                base = (
-                    _resolve_relative(pf.package, stmt.level, stmt.module or "")
-                    if stmt.level
-                    else (stmt.module or "")
-                )
-                if not base:
-                    continue
-                for alias in stmt.names:
-                    if alias.name == "*":
-                        stars.append(base)
-                        continue
-                    local = alias.asname or alias.name
-                    cand = f"{base}.{alias.name}"
-                    if cand in known_modules or cand in pkg_to_init:
-                        exports[local] = (cand, None)
-                    else:
-                        exports[local] = (base, alias.name)
+        for event in pf.data["export_events"]:
+            if event[0] == "import":
+                _, local, target_name = event
+                exports[local] = (target_name, None)
+                continue
+            _, level, module, name, asname = event
+            if module == "__future__":
+                continue
+            base = (
+                _resolve_relative(pf.package, level, module)
+                if level
+                else module
+            )
+            if not base:
+                continue
+            if name == "*":
+                stars.append(base)
+                continue
+            local = asname or name
+            cand = f"{base}.{name}"
+            if cand in known_modules or cand in pkg_to_init:
+                exports[local] = (cand, None)
+            else:
+                exports[local] = (base, name)
         defined_symbols[pf.mod_name] = defs
         raw_exports[pf.mod_name] = exports
         star_exports[pf.mod_name] = stars
+        if pf.data.get("all_list") is not None:
+            all_lists[pf.mod_name] = list(pf.data["all_list"])
 
     return defined_symbols, raw_exports, star_exports, all_lists
 
@@ -664,103 +976,75 @@ def _scan_module_context(pf: _ParsedFile, resolver: _SymbolResolver) -> _ModuleC
             )
         )
 
-    def visit_stmts(stmts: list[ast.stmt], *, in_tc: bool, in_func: bool) -> None:
-        for stmt in stmts:
-            if isinstance(stmt, ast.If):
-                if _is_type_checking_if(stmt):
-                    visit_stmts(stmt.body, in_tc=True, in_func=in_func)
-                    visit_stmts(stmt.orelse, in_tc=in_tc, in_func=in_func)
-                else:
-                    visit_stmts(stmt.body, in_tc=in_tc, in_func=in_func)
-                    visit_stmts(stmt.orelse, in_tc=in_tc, in_func=in_func)
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit_exprs(stmt.decorator_list, in_tc=in_tc, in_func=in_func)
-                visit_stmts(stmt.body, in_tc=in_tc, in_func=True)
-            elif isinstance(stmt, ast.ClassDef):
-                visit_exprs(stmt.decorator_list, in_tc=in_tc, in_func=in_func)
-                visit_exprs(stmt.bases, in_tc=in_tc, in_func=in_func)
-                visit_stmts(stmt.body, in_tc=in_tc, in_func=in_func)
-            elif isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    local = alias.asname or alias.name.split(".", 1)[0]
-                    if resolver.is_internal_name(alias.name):
-                        res_mod, _ = resolver.resolve_symbol(alias.name, None)
-                        if res_mod:
-                            record_internal(res_mod, type_only=in_tc, lazy=in_func)
-                        ctx.mod_aliases.setdefault(local, (alias.name, in_tc, in_func))
-                    else:
-                        record_foreign(alias.name, type_only=in_tc, lazy=in_func)
-            elif isinstance(stmt, ast.ImportFrom):
-                base = (
-                    _resolve_relative(pf.package, stmt.level, stmt.module or "")
-                    if stmt.level
-                    else (stmt.module or "")
-                )
-                if not base:
-                    continue
-                if resolver.is_internal_name(base):
-                    for alias in stmt.names:
-                        if alias.name == "*":
-                            for sym_name, target_mod in resolver.expand_star(base):
-                                record_internal(
-                                    target_mod, type_only=in_tc, lazy=in_func
+    for event in pf.data["context_events"]:
+        kind = event[0]
+        if kind == "import":
+            _, local, target_name, in_tc, in_func = event
+            if resolver.is_internal_name(target_name):
+                res_mod, _ = resolver.resolve_symbol(target_name, None)
+                if res_mod:
+                    record_internal(res_mod, type_only=in_tc, lazy=in_func)
+                ctx.mod_aliases.setdefault(local, (target_name, in_tc, in_func))
+            else:
+                record_foreign(target_name, type_only=in_tc, lazy=in_func)
+        elif kind == "from":
+            _, level, module, names, in_tc, in_func = event
+            base = (
+                _resolve_relative(pf.package, level, module)
+                if level
+                else module
+            )
+            if not base:
+                continue
+            if resolver.is_internal_name(base):
+                for name, asname in names:
+                    if name == "*":
+                        for sym_name, target_mod in resolver.expand_star(base):
+                            record_internal(
+                                target_mod, type_only=in_tc, lazy=in_func
+                            )
+                            if sym_name:
+                                ctx.sym_map.setdefault(
+                                    sym_name, (target_mod, sym_name, in_tc, in_func)
                                 )
-                                if sym_name:
-                                    ctx.sym_map.setdefault(
-                                        sym_name, (target_mod, sym_name, in_tc, in_func)
-                                    )
-                            continue
-                        local = alias.asname or alias.name
-                        res_mod, res_sym = resolver.resolve_symbol(base, alias.name)
-                        if res_mod:
-                            record_internal(res_mod, type_only=in_tc, lazy=in_func)
-                            if res_sym is not None:
-                                _update_sym_map(
-                                    ctx.sym_map, local, res_mod, res_sym, in_tc, in_func
+                        continue
+                    local = asname or name
+                    res_mod, res_sym = resolver.resolve_symbol(base, name)
+                    if res_mod:
+                        record_internal(res_mod, type_only=in_tc, lazy=in_func)
+                        if res_sym is not None:
+                            _update_sym_map(
+                                ctx.sym_map, local, res_mod, res_sym, in_tc, in_func
+                            )
+                        else:
+                            pkg_target = f"{base}.{name}"
+                            if (
+                                pkg_target in resolver.pkg_to_init
+                                or pkg_target in resolver.known_modules
+                            ):
+                                ctx.mod_aliases.setdefault(
+                                    local, (pkg_target, in_tc, in_func)
                                 )
                             else:
-                                pkg_target = f"{base}.{alias.name}"
-                                if (
-                                    pkg_target in resolver.pkg_to_init
-                                    or pkg_target in resolver.known_modules
-                                ):
-                                    ctx.mod_aliases.setdefault(
-                                        local, (pkg_target, in_tc, in_func)
-                                    )
-                                else:
-                                    ctx.mod_aliases.setdefault(
-                                        local, (res_mod, in_tc, in_func)
-                                    )
-                        elif base in resolver.known_modules:
-                            record_internal(base, type_only=in_tc, lazy=in_func)
-                else:
-                    record_foreign(base, type_only=in_tc, lazy=in_func)
+                                ctx.mod_aliases.setdefault(
+                                    local, (res_mod, in_tc, in_func)
+                                )
+                    elif base in resolver.known_modules:
+                        record_internal(base, type_only=in_tc, lazy=in_func)
             else:
-                for child in ast.iter_child_nodes(stmt):
-                    if isinstance(child, ast.stmt):
-                        visit_stmts([child], in_tc=in_tc, in_func=in_func)
-                    elif isinstance(child, ast.expr):
-                        visit_expr(child, in_tc=in_tc, in_func=in_func)
-
-    def visit_exprs(nodes: list[ast.expr], *, in_tc: bool, in_func: bool) -> None:
-        for node in nodes:
-            visit_expr(node, in_tc=in_tc, in_func=in_func)
-
-    def visit_expr(node: ast.AST, *, in_tc: bool, in_func: bool) -> None:
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
-                alias_entry = ctx.mod_aliases.get(sub.value.id)
-                if alias_entry is not None:
-                    mod_target, alias_tc, alias_lazy = alias_entry
-                    res_mod, _ = resolver.resolve_symbol(mod_target, sub.attr)
-                    if res_mod:
-                        record_internal(
-                            res_mod,
-                            type_only=in_tc or alias_tc,
-                            lazy=in_func or alias_lazy,
-                        )
-
-    visit_stmts(pf.tree.body, in_tc=False, in_func=False)
+                record_foreign(base, type_only=in_tc, lazy=in_func)
+        else:
+            _, alias_name, attr, in_tc, in_func = event
+            alias_entry = ctx.mod_aliases.get(alias_name)
+            if alias_entry is not None:
+                mod_target, alias_tc, alias_lazy = alias_entry
+                res_mod, _ = resolver.resolve_symbol(mod_target, attr)
+                if res_mod:
+                    record_internal(
+                        res_mod,
+                        type_only=in_tc or alias_tc,
+                        lazy=in_func or alias_lazy,
+                    )
     return ctx
 
 
@@ -907,7 +1191,7 @@ def _walk_expr_refs(
 
 
 def _extract_class_relations(
-    cls: ast.ClassDef,
+    fact: dict,
     sym: ClassSymbol,
     ctx: _ModuleContext,
     resolver: _SymbolResolver,
@@ -927,9 +1211,7 @@ def _extract_class_relations(
 
     # 1. Bases -> extends / implements (plus generic type arg deps on Subscript bases)
     resolved_bases: list[str] = []
-    for base in cls.bases:
-        base_main = base.value if isinstance(base, ast.Subscript) else base
-        base_name = _dotted_name(base_main) or _leaf_name(base_main)
+    for base_name, arg_refs in fact["bases"]:
         if base_name:
             cid, _b_tc, b_lz = _resolve_class_ref(
                 base_name, ctx, resolver, classes_by_id, classes_by_name, preferred_ids
@@ -937,10 +1219,36 @@ def _extract_class_relations(
             if cid and cid != sym.id:
                 resolved_bases.append(cid)
                 record_flag(cid, False, b_lz)
-        if isinstance(base, ast.Subscript):
-            for arg_ref in extract_type_refs(base.slice):
-                cid, a_tc, a_lz = _resolve_class_ref(
-                    arg_ref,
+        for arg_ref in arg_refs:
+            cid, a_tc, a_lz = _resolve_class_ref(
+                arg_ref,
+                ctx,
+                resolver,
+                classes_by_id,
+                classes_by_name,
+                preferred_ids,
+            )
+            if cid and cid != sym.id:
+                if cid not in sym.depended:
+                    sym.depended.append(cid)
+                record_flag(cid, a_tc, a_lz)
+    sym.bases = resolved_bases
+
+    # 2. __init__ -> composition & aggregation
+    params = {name: refs for name, refs in fact["params"]}
+    for event in fact["init_events"]:
+        kind = event[0]
+        if kind == "compose":
+            built_cid, _, b_lz = _resolve_class_ref(
+                event[1], ctx, resolver, classes_by_id, classes_by_name, preferred_ids
+            )
+            if built_cid and built_cid != sym.id:
+                sym.composed.append(built_cid)
+                record_flag(built_cid, False, b_lz)
+        elif kind == "agg_injected":
+            for type_ref in params.get(event[1], []):
+                cid, _p_tc, p_lz = _resolve_class_ref(
+                    type_ref,
                     ctx,
                     resolver,
                     classes_by_id,
@@ -948,91 +1256,25 @@ def _extract_class_relations(
                     preferred_ids,
                 )
                 if cid and cid != sym.id:
-                    if cid not in sym.depended:
-                        sym.depended.append(cid)
-                    record_flag(cid, a_tc, a_lz)
-    sym.bases = resolved_bases
-
-    # 2. __init__ -> composition & aggregation
-    init = next(
-        (
-            x
-            for x in cls.body
-            if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and x.name == "__init__"
-        ),
-        None,
-    )
-    if init is not None:
-        params: dict[str, list[str]] = {}
-        for arg in (*init.args.posonlyargs, *init.args.args, *init.args.kwonlyargs):
-            params[arg.arg] = extract_type_refs(arg.annotation)
-
-        def resolve_call_cid(node: ast.AST | None) -> tuple[str | None, bool, bool]:
-            if not isinstance(node, ast.Call):
-                return None, False, False
-            target = _dotted_name(node.func) or _leaf_name(node.func)
-            if not target:
-                return None, False, False
-            return _resolve_class_ref(
-                target, ctx, resolver, classes_by_id, classes_by_name, preferred_ids
-            )
-
-        for node in ast.walk(init):
-            targets: list[ast.AST] = []
-            value: ast.AST | None = None
-            if isinstance(node, ast.Assign):
-                targets, value = list(node.targets), node.value
-            elif isinstance(node, ast.AnnAssign):
-                targets, value = [node.target], node.value
-            if value is None:
-                continue
-            for target in targets:
-                if not _is_self_attr(target):
-                    continue
-                if isinstance(value, ast.IfExp):
-                    injected_name = _leaf_name(value.body)
-                    if injected_name and injected_name in params:
-                        for type_ref in params[injected_name]:
-                            cid, p_tc, p_lz = _resolve_class_ref(
-                                type_ref,
-                                ctx,
-                                resolver,
-                                classes_by_id,
-                                classes_by_name,
-                                preferred_ids,
-                            )
-                            if cid and cid != sym.id:
-                                sym.aggregated.append(cid)
-                                record_flag(cid, False, p_lz)
-                    else:
-                        built_cid, _, b_lz = resolve_call_cid(value.orelse)
-                        if built_cid and built_cid != sym.id:
-                            sym.composed.append(built_cid)
-                            record_flag(built_cid, False, b_lz)
-                    continue
-                built_cid, _, b_lz = resolve_call_cid(value)
-                if built_cid and built_cid != sym.id:
-                    sym.composed.append(built_cid)
-                    record_flag(built_cid, False, b_lz)
-                    continue
-                if isinstance(value, ast.Name) and value.id in params:
-                    for type_ref in params[value.id]:
-                        cid, p_tc, p_lz = _resolve_class_ref(
-                            type_ref,
-                            ctx,
-                            resolver,
-                            classes_by_id,
-                            classes_by_name,
-                            preferred_ids,
-                        )
-                        if cid and cid != sym.id:
-                            sym.aggregated.append(cid)
-                            record_flag(cid, p_tc, p_lz)
+                    sym.aggregated.append(cid)
+                    record_flag(cid, False, p_lz)
+        else:
+            for type_ref in params.get(event[1], []):
+                cid, p_tc, p_lz = _resolve_class_ref(
+                    type_ref,
+                    ctx,
+                    resolver,
+                    classes_by_id,
+                    classes_by_name,
+                    preferred_ids,
+                )
+                if cid and cid != sym.id:
+                    sym.aggregated.append(cid)
+                    record_flag(cid, p_tc, p_lz)
 
     # 3. Remaining references inside class body -> dependency
     seen = set(sym.bases) | set(sym.composed) | set(sym.aggregated) | {sym.id}
-    for ref_str, is_ann in _walk_expr_refs(cls):
+    for ref_str, is_ann in fact["refs"]:
         cid, r_tc, r_lz = _resolve_class_ref(
             ref_str, ctx, resolver, classes_by_id, classes_by_name, preferred_ids
         )
@@ -1156,80 +1398,66 @@ def _extract_classes_from_files(
     dict[str, ClassSymbol],
     dict[str, _ModuleContext],
     dict[str, list[ClassSymbol]],
-    dict[str, ast.ClassDef],
+    dict[str, dict],
 ]:
     classes_by_id: dict[str, ClassSymbol] = {}
     classes_by_name: dict[str, list[ClassSymbol]] = {}
     contexts: dict[str, _ModuleContext] = {}
-    class_asts: dict[str, ast.ClassDef] = {}
+    class_facts: dict[str, dict] = {}
 
     for pf in parsed:
         ctx = _scan_module_context(pf, resolver)
         contexts[pf.mod_name] = ctx
-        for stmt in pf.tree.body:
-            if not isinstance(stmt, ast.ClassDef):
-                continue
-            method_sigs: dict[str, MethodSig] = {}
-            methods: list[str] = []
-            for item in stmt.body:
-                if isinstance(
-                    item, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ) and not item.name.startswith("_"):
-                    methods.append(item.name)
-                    method_sigs[item.name] = extract_method_sig(item)
-            raw_bases = [
-                name
-                for name in (
-                    _leaf_name(b.value if isinstance(b, ast.Subscript) else b)
-                    for b in stmt.bases
-                )
-                if name
-            ]
+        for fact in pf.data["classes"]:
+            stmt_name = fact["name"]
             mod_prefix = (
                 pf.rel_path.replace("/", ".") if id_mode == "rel" else pf.mod_name
             )
-            cid = f"{mod_prefix}.{stmt.name}" if mod_prefix else stmt.name
+            cid = f"{mod_prefix}.{stmt_name}" if mod_prefix else stmt_name
+            method_sigs = {
+                name: _sig_from_data(sig_data)
+                for name, sig_data in fact["method_sigs"].items()
+            }
             sym = ClassSymbol(
                 id=cid,
-                name=stmt.name,
+                name=stmt_name,
                 module=pf.mod_name,
                 module_path=pf.rel_path,
                 package=pf.package,
                 group=_group_of(pf.rel_path, group_prefix),
-                stereotype=_stereotype(stmt, raw_bases),
+                stereotype=fact["stereotype"],
                 layer_override=layer_override,
-                methods=methods,
+                methods=list(fact["methods"]),
                 method_sigs=method_sigs,
             )
             classes_by_id[cid] = sym
-            classes_by_name.setdefault(stmt.name, []).append(sym)
-            class_asts[cid] = stmt
-    return classes_by_id, contexts, classes_by_name, class_asts
+            classes_by_name.setdefault(stmt_name, []).append(sym)
+            class_facts[cid] = fact
+    return classes_by_id, contexts, classes_by_name, class_facts
 
 
 def _collect_module_ops(
     body: list[ast.stmt], mod_name: str
 ) -> tuple[list[str], list[str], list[str]]:
-    funcs: list[str] = []
-    ops: list[str] = []
-    mod_classes: list[str] = []
-
-    def walk(stmts: list[ast.stmt], prefix: str) -> None:
-        for item in stmts:
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                ops.append(f"{prefix}{item.name}")
-                if not prefix:
-                    funcs.append(item.name)
-            elif isinstance(item, ast.ClassDef):
-                if not prefix:
-                    mod_classes.append(f"{mod_name}.{item.name}")
-                walk(item.body, f"{prefix}{item.name}.")
-
-    walk(body, "")
+    funcs, ops, class_names = _collect_ops_raw(body)
+    mod_classes = [f"{mod_name}.{name}" for name in class_names]
     return funcs, ops, mod_classes
 
 
-def scan_sources(roots: Sequence[Path] | Path) -> ScanResult:
+def _resolve_cache_options(
+    use_cache: bool | None, cache_dir: Path | None
+) -> tuple[bool, Path]:
+    if use_cache is None:
+        use_cache = os.environ.get("SWARM_ARCH_CACHE", "1").strip() != "0"
+    resolved_dir = cache_dir if cache_dir is not None else default_cache_dir()
+    return bool(use_cache), resolved_dir
+
+
+def scan_sources(
+    roots: Sequence[Path] | Path,
+    use_cache: bool | None = None,
+    cache_dir: Path | None = None,
+) -> ScanResult:
     """Scan one or more Python source roots into a unified ScanResult."""
     root_list = [roots] if isinstance(roots, Path) else list(roots)
     root_packages = {
@@ -1237,22 +1465,25 @@ def scan_sources(roots: Sequence[Path] | Path) -> ScanResult:
         for r in root_list
         if r.resolve().exists() and r.resolve().name != "src"
     }
-    parsed, pkg_to_init = _discover_files(root_list)
+    cache_enabled, resolved_cache_dir = _resolve_cache_options(use_cache, cache_dir)
+    parsed, pkg_to_init = _discover_files(
+        root_list, use_cache=cache_enabled, cache_dir=resolved_cache_dir
+    )
     if not parsed:
         return ScanResult()
 
     resolver = _SymbolResolver(parsed, pkg_to_init, root_packages)
-    classes_by_id, contexts, classes_by_name, class_asts = _extract_classes_from_files(
-        parsed, resolver, id_mode="dotted"
+    classes_by_id, contexts, classes_by_name, class_facts = (
+        _extract_classes_from_files(parsed, resolver, id_mode="dotted")
     )
 
     # Also build class_id index keyed by dotted module name so _resolve_class_ref matches.
     per_class_flags: dict[str, dict[str, tuple[bool, bool]]] = {}
-    for cid, cls_node in class_asts.items():
+    for cid, class_fact in class_facts.items():
         sym = classes_by_id[cid]
         ctx = contexts[sym.module]
         flags, _ = _extract_class_relations(
-            cls_node, sym, ctx, resolver, classes_by_id, classes_by_name
+            class_fact, sym, ctx, resolver, classes_by_id, classes_by_name
         )
         per_class_flags[cid] = flags
 
@@ -1263,7 +1494,9 @@ def scan_sources(roots: Sequence[Path] | Path) -> ScanResult:
             continue
         ctx = contexts[pf.mod_name]
         all_mod_edges.extend(ctx.raw_edges)
-        funcs, ops, mod_classes = _collect_module_ops(pf.tree.body, pf.mod_name)
+        funcs = list(pf.data["functions"])
+        ops = list(pf.data["ops"])
+        mod_classes = [f"{pf.mod_name}.{name}" for name in pf.data["class_names"]]
         modules[pf.mod_name] = ModuleInfo(
             name=pf.mod_name,
             rel_path=pf.rel_path,
@@ -1301,10 +1534,15 @@ def scan_sources(roots: Sequence[Path] | Path) -> ScanResult:
 
 def prepare_tree(
     root: Path,
+    use_cache: bool | None = None,
+    cache_dir: Path | None = None,
 ) -> tuple[list[_ParsedFile], dict[str, str], _SymbolResolver]:
     """Parse all Python files under *root* once for reuse across subsystem scans."""
     resolved = root.resolve()
-    parsed, pkg_to_init = _discover_files([resolved])
+    cache_enabled, resolved_cache_dir = _resolve_cache_options(use_cache, cache_dir)
+    parsed, pkg_to_init = _discover_files(
+        [resolved], use_cache=cache_enabled, cache_dir=resolved_cache_dir
+    )
     root_packages = {resolved.name} if resolved.name != "src" else set()
     resolver = _SymbolResolver(parsed, pkg_to_init, root_packages)
     return parsed, pkg_to_init, resolver
@@ -1316,6 +1554,8 @@ def scan_class_packages(
     *,
     layer: str | None = None,
     prepared: tuple[list[_ParsedFile], dict[str, str], _SymbolResolver] | None = None,
+    use_cache: bool | None = None,
+    cache_dir: Path | None = None,
 ) -> tuple[dict[str, ClassSymbol], list[ClassEdge]]:
     """Scan specific subsystem packages under *root*, resolving __init__ re-exports.
 
@@ -1325,7 +1565,9 @@ def scan_class_packages(
     root = root.resolve()
     prefix = packages[0].split("/")[0] if packages else ""
     if prepared is None:
-        parsed, _pkg_to_init, resolver = prepare_tree(root)
+        parsed, _pkg_to_init, resolver = prepare_tree(
+            root, use_cache=use_cache, cache_dir=cache_dir
+        )
     else:
         parsed, _pkg_to_init, resolver = prepared
     if not parsed:
@@ -1345,8 +1587,14 @@ def scan_class_packages(
     if not selected_paths:
         return {}, []
 
-    classes_by_id, contexts, classes_by_name, class_asts = _extract_classes_from_files(
-        parsed, resolver, id_mode="rel", layer_override=layer, group_prefix=prefix
+    classes_by_id, contexts, classes_by_name, class_facts = (
+        _extract_classes_from_files(
+            parsed,
+            resolver,
+            id_mode="rel",
+            layer_override=layer,
+            group_prefix=prefix,
+        )
     )
 
     # Note: _resolve_class_ref joins mod_name + sym_name, whereas id_mode="rel" omits root.name.
@@ -1366,7 +1614,7 @@ def scan_class_packages(
         sym = classes_by_id[cid]
         ctx = contexts[sym.module]
         flags, _ = _extract_class_relations(
-            class_asts[cid],
+            class_facts[cid],
             sym,
             ctx,
             resolver,
