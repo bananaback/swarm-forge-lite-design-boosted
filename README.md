@@ -146,6 +146,9 @@ integrated batch on `swarm/<goal-id>` or standalone for a final branch, with
 
 ## Quick Start
 
+Full install, sidecar layout templates, and legacy-to-v0.5.0 migration guide:
+[INSTALL.md](INSTALL.md).
+
 ### In-Repo Mode
 
 ```sh
@@ -235,7 +238,10 @@ constitution.md              entry point
 constitution/articles/       engineering, workflow, communication
 protocol/                    role pipeline and role cards
 harnesses/                   optional per-harness runner guides, overlays, and stream helpers
-config/pack.example.json     config template (live wiring: config/pack.local.json)
+config/pack.example.json     in-repo config template (live wiring: config/pack.local.json)
+examples/pack.sidecar.example.json  sidecar config template (strictly schema-valid)
+examples/design/             canonical design templates (policy, overlay, runtime)
+examples/sidecar-vault/      tracked reference layout for private gitignored sidecar vaults
 tools/sf.py                  unified CLI
 tools/capacity.py            adaptive pool sizing
 tools/task_queue.py          POSIX atomic DAG queue

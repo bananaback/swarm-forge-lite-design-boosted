@@ -1,13 +1,51 @@
-# Install
+# Install & Migration
 
 SwarmForge Lite ships project-neutral. Place the pack inside or alongside a
-workspace and drive setup through `sf` (`python3 tools/sf.py`). Install writes
-only gitignored local wiring (`config/pack.local.json`, `PROJECT.md`, `tmp/`)
-plus optional project or sidecar files; never edit the tracked legacy
-`config/pack.json` (read-only fallback).
+workspace and drive setup through `sf` (`python3 tools/sf.py`). Local wiring
+and private project state live inside gitignored pack paths so the pack
+repository stays clean and target team repos receive zero unwanted files.
+
+Never edit tracked `config/pack.json` (read-only legacy fallback only). Live
+project wiring lives in gitignored `config/pack.local.json`.
+
+## Tracked Templates vs Gitignored Local State
+
+Agents creating private project files MUST match these tracked schemas and
+layouts instead of inventing file names or locations:
+
+| Purpose | Tracked template in `<PACK>` | Gitignored live location |
+|---|---|---|
+| Local pack wiring (In-Repo) | [config/pack.example.json](config/pack.example.json) | `config/pack.local.json` |
+| Local pack wiring (Sidecar) | [examples/pack.sidecar.example.json](examples/pack.sidecar.example.json) | `config/pack.local.json` |
+| Environment record | [PROJECT.md.example](PROJECT.md.example) or [PROJECT.example.md](examples/sidecar-vault/PROJECT.example.md) | `<PACK>/PROJECT.md` or `<PACK>/local/vault/<project>/PROJECT.md` |
+| Design JSON models | [examples/design/](examples/design/policy.json) (`policy.json`, `overlay.json`, `runtime.json`) | `<PROJECT>/design/` or `<PACK>/local/vault/<project>/design/` |
+| Sidecar vault directory tree | [examples/sidecar-vault/](examples/sidecar-vault/README.md) | `<PACK>/local/vault/<project>/` |
+| Structural spec (`NN-<slug>.md`) | [01-example-subsystem.md](examples/sidecar-vault/docs/specs/01-example-subsystem.md) | `<docs_root>/specs/NN-<slug>.md` |
+| Gherkin feature (`<topic>.feature`) | [example_behavior.feature](examples/sidecar-vault/features/example_behavior.feature) | `<features>/<topic>.feature` |
+| Sidecar drift watermark | [sync.example.json](examples/sidecar-vault/sync.example.json) | `<PACK>/local/vault/<project>/sync.json` (tool-managed by `sf vault sync --mark`) |
+
+Everything under `<PACK>/config/pack.local.json`, `<PACK>/PROJECT.md`,
+`<PACK>/local/`, and `<PACK>/tmp/` is gitignored and local to this workspace.
+
+## Step 0 — Project Mode Preflight (Auto-Detect)
+
+Before scaffolding or modifying anything on an unfamiliar repository, run the
+shallow O(1) inspector:
+
+```sh
+python3 tools/sf.py install inspect --root ../myproject --json
+```
+
+`inspect` checks only known depth-0 and immediate depth-1 service paths (skipping
+dependency/build directories) and reports `recommended_mode`:
+
+- **`in-repo`** — repo already hosts SwarmForge artifacts and no sidecar vault exists -> use Track A.
+- **`hybrid`** — both in-repo artifacts and `<PACK>/local/vault/<project>` exist -> maintain both intentionally without drift and run `sf vault sync --diff` before edits.
+- **`sidecar`** — SwarmForge artifacts are absent in the repo -> treat as a shared/restricted repository and use Track B (stealth underground).
+
 ## Track A — In-Repo Mode (personal or harness-adopted repos)
 
-Use this when `design/`, `docs/specs/`, and features may live inside the
+Use this when `design/`, `docs/specs/`, and features belong inside the target
 project repository.
 
 ```sh
@@ -16,59 +54,115 @@ python3 tools/sf.py install apply --root ../myproject --name myproject --dry-run
 python3 tools/sf.py install apply --root ../myproject --name myproject
 python3 tools/sf.py init-docs --project myproject
 python3 tools/sf.py doctor --project myproject
+python3 tools/sf.py preflight --project myproject --no-fetch
 ```
-`inspect` writes `tmp/install-brief.md` with `workspace_mode` (`existing`,
-`multi_project`, or `greenfield`), tooling, and missing fields. `apply` writes
-untracked `config/pack.local.json` and `PROJECT.md`; add `--scaffold` only for a
-greenfield folder. `init-docs` writes tracked `AGENTS.md` and `PROJECT.md`
-(existing files are never overwritten without `--force`). If `doctor` reports a
-`fail` row, fix the named key in `config/pack.local.json` and rerun.
-## Track B — Sidecar Vault Mode (Zero-Leak)
 
-Use this for shared or team repositories where zero SwarmForge files may ever
-land in the application repo. The vault lives at `sidecar_root` (default
-`<PACK>/local/vault/<project>`) and holds `design/`, `docs/specs/`, features,
-policy, baseline, and sidecar acceptance state. **Zero files are written into
-the target repo.**
+`inspect` writes `tmp/install-brief.md` with `workspace_mode` (`existing`,
+`multi_project`, or `greenfield`), detected artifacts, tooling, and missing fields.
+`apply` writes gitignored `config/pack.local.json` and `PROJECT.md`; add
+`--scaffold` only for a greenfield folder. `init-docs` writes neutral project
+docs when in In-Repo Mode (never overwrites without `--force`). If `doctor`
+reports a `fail` row, fix the named key in `config/pack.local.json` and rerun.
+
+## Track B — Sidecar Vault Mode (Private Gitignored Workspace)
+
+Use this for shared or team repositories where zero SwarmForge or `.feature`
+files may enter the application repository. Compare every path against
+[examples/pack.sidecar.example.json](examples/pack.sidecar.example.json) and
+[examples/sidecar-vault/](examples/sidecar-vault/README.md).
 
 ```sh
 python3 tools/sf.py install apply --root <repo> --name <p> --sidecar
 python3 tools/sf.py vault init <p> --git
-python3 tools/sf.py vault sync --mark
-python3 tools/sf.py vault audit
-python3 tools/sf.py doctor
+python3 tools/sf.py vault sync --project <p> --mark
+python3 tools/sf.py vault audit --project <p>
+python3 tools/sf.py doctor --project <p>
+python3 tools/sf.py preflight --project <p> --no-fetch
 ```
-`sf init-docs` and `sf export-contract` refuse to write into a sidecar-mode
-repository without `--force`. `sf doctor`, `sf preflight`, and
-`sf integrate commit-wb` mechanically fail on any leaked sidecar or feature
-file in the app repo.
-## Updating a sidecar vault from upstream changes
 
-When teammates push upstream changes, sync the vault before dispatching work:
+1. **Private layout created at `<PACK>/local/vault/<p>/`:**
+   - `design/{policy.json,overlay.json,runtime.json}`
+   - `docs/specs/NN-<slug>.md` (six required sections; see template)
+   - `features/<topic>.feature` (tagged scenarios for `sf gate verify-task --tag`)
+   - `acceptance/run_acceptance.py` (worktree-aware stdlib runner generated by `sf vault init`)
+   - `sync.json` (git watermark + `repo_baseline_forbidden`, tool-managed only)
+   - `PROJECT.md` (optional private environment record; zero `PROJECT.md` or `AGENTS.md` is written into `<repo>`)
+2. **Mechanical zero-leak guards:** `sf init-docs` and `sf export-contract` refuse a sidecar repository without `--force`. `sf doctor`, `sf preflight`, and `sf integrate commit-wb` fail on any untracked or newly dirtied file matching `sidecar_forbidden_paths` or `*.feature` inside `<repo>`.
+3. **Teammate baseline resilience:** pre-existing clean tracked files inside `<repo>` (for example a teammate's `AGENTS.md` or SDD `docs/specs/`) are recorded in `sync.json -> repo_baseline_forbidden` on initial `--mark` so `sf vault audit` stays green while any file your agents add or dirty still fails closed.
+
+### Upstream Drift Sync & Reconciliation (Sidecar Mode)
+
+When teammates advance `<repo>`, reconcile drift before marking `sync.json`:
 
 ```sh
-python3 tools/sf.py vault sync --fetch
+python3 tools/sf.py vault sync --project <p> --fetch --diff
+python3 tools/sf.py vault audit --project <p>
 ```
 
-Inspect the affected specs, features, and tests that `vault sync` reports,
-update the vault files, then record the reviewed state and re-check:
+1. Inspect `status` (`code_drift` or `history_diverged`), `upstream_doc_changes`,
+   `new_baseline_forbidden`, and `arch_diff` (`sf arch classes diff`).
+2. Classify each mismatch as **Adopt** (update vault spec/feature/design),
+   **Defect** (preserve vault intent and report to operator), or **Ambiguous**
+   (ask operator before adopting or expanding `repo_baseline_forbidden`).
+3. Verify the vault cleanly (`sf arch check`, `sf spec check`) and advance the
+   watermark with an audit summary:
 
 ```sh
-python3 tools/sf.py vault sync --mark
-python3 tools/sf.py vault audit
-python3 tools/sf.py doctor
+python3 tools/sf.py vault sync --project <p> --mark --verify --ack "<concise reconciliation summary>"
 ```
-Pass `--strict` to treat unmarked drift as a failure. `vault audit` exits `1` on
-any leak in tracked or untracked repo paths and `0` when clean.
-## Adaptive concurrency
 
-For large waves, let the pool size follow live machine capacity instead of a
-fixed integer. In `config/pack.local.json`:
+Never run `--mark` without reconciling or pass `--force` just to silence
+`sf preflight`, which fails closed (`FAIL`) whenever an initialized watermark is
+behind or diverged from `HEAD`.
+
+## Track C — Migrating an Existing Project to v0.5.0
+
+When bringing a repository configured for v3 or an earlier pack version up to
+v0.5.0, obey the **preservation rule first**:
+
+> **Never rewrite proven unit/acceptance test assertions or touch application production logic during a harness migration.** Migrate only `config/pack.local.json` and the thin test/acceptance runner wiring.
+
+1. **Update local wiring (`config/pack.local.json`):**
+   - Enable `worktree_mode: true`, adaptive pool (`concurrency.max_agents: "auto"`, `max_worktrees: 32`), and weighted admission (`admission.weighted: true`, `memory_floor_mb: 1500`).
+   - Optionally point `sidecar_root` (see [examples/pack.sidecar.example.json](examples/pack.sidecar.example.json)) if converting a shared project from In-Repo Mode to stealth sidecar mode.
+   - Define a dedicated `verify-task` / `acceptance` gate command or let `sf gate verify-task` compose `lint -> format_check -> unit -> crap --changed -> dry --changed -> acceptance`.
+2. **Migrate acceptance runner wiring (`<tests>/acceptance/run_acceptance.py`):**
+   - Replace legacy external parser commands with SwarmForge's built-in pure-Python APS modules imported from `<PACK>/tools` (`aps.gherkin.parse_string`, `aps.gherkin.write_json`, `aps.dry.check_ir_dry`, `aps.dry.write_json`).
+   - Add `SWARM_ACCEPTANCE_TAG` support: normalize `@<tag>`, filter `*.feature` files only when no explicit feature stems were passed, and exit `0` when 0 features match a task tag.
+   - Honor `SWARM_WORKERS` (run single-worker when `SWARM_WORKERS=1` or `SWARM_SWARM_MODE=1`, and pass parallel worker flags only if supported).
+   - Keep test-runner caches under `<artifacts_root>` or disable local cache writes inside the repo so git status stays clean.
+   - Validate `SWARM_CONFIG`-derived pack paths by checking `(candidate / "tools").is_dir()` before accepting `SWARM_CONFIG.parent.parent` (falling back to `SWARM_PACK` or the sibling pack directory when an external temp config path is passed).
+3. **Verify worktree provenance:** confirm your test bootstrap derives checkout root from its own file location or git toplevel and rejects mismatched `SWARM_WORKDIR` or leaked `PYTHONPATH`.
+4. **Verify end-to-end after migration:**
+   ```sh
+   python3 tools/sf.py install inspect --root ../myproject --json
+   python3 tools/sf.py doctor --project <p>
+   python3 tools/sf.py preflight --project <p> --no-fetch
+   python3 tools/sf.py gate verify-task --project <p>
+   python3 tools/sf.py gate acceptance --project <p>
+   python3 tools/sf.py gate verify-task --project <p> --tag nonexistent_tag_xyz
+   ```
+
+## Adaptive Concurrency Config
+
+In `config/pack.local.json`, set adaptive limits aligned with
+`config/pack.schema.json`:
 
 ```json
-{"concurrency": {"max_agents": "auto", "max_worktrees": 32},
- "admission": {"weighted": true, "memory_floor_mb": 1500}}
+{
+  "concurrency": {
+    "max_agents": "auto",
+    "max_worktrees": 32,
+    "agent_ram_mb": 350
+  },
+  "admission": {
+    "weighted": true,
+    "max_weight": 8,
+    "memory_floor_mb": 1500
+  }
+}
 ```
+
 `sf capacity --json` reports the resulting `max_agents`, available slots, and
 `limiting_factor`. With `weighted: true`, gates reserve weighted admission slots
-and pause new holders when free memory drops below the floor.
+and pause new holders when free memory drops below `memory_floor_mb`.

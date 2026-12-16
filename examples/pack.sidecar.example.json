@@ -1,0 +1,129 @@
+{
+  "selector_env": "PACK_PROJECT",
+  "default_project": "<project>",
+  "projects": {
+    "<project>": {
+      "project_root": "../<project-dir>",
+      "source_roots": [
+        "app"
+      ],
+      "class_root": "app",
+      "test_paths": [
+        "tests"
+      ],
+      "unit_paths": "tests/unit",
+      "lint_paths": ".",
+      "features": "<PACK>/local/vault/<project>/features",
+      "docs_root": "<PACK>/local/vault/<project>/docs",
+      "design_root": "<PACK>/local/vault/<project>/design",
+      "specs": {
+        "01-example-subsystem.md": "<subsystem>"
+      },
+      "subsystems": [
+        {
+          "number": "01",
+          "label": "<subsystem>",
+          "packages": [
+            "<package>"
+          ]
+        }
+      ],
+      "acceptance_command": "python3 <PACK>/local/vault/<project>/acceptance/run_acceptance.py",
+      "artifacts_root": "<PACK>/tmp/<project>",
+      "baseline_file": "<PACK>/local/vault/<project>/baseline.json",
+      "policy_file": "<PACK>/local/vault/<project>/design/policy.json",
+      "sidecar_root": "<PACK>/local/vault/<project>",
+      "sidecar_forbidden_paths": [
+        "design/",
+        "docs/specs/",
+        "tests/features/",
+        "AGENTS.md",
+        "PROJECT.md",
+        ".swarmforge.json",
+        ".swarmforge/"
+      ],
+      "gates": {
+        "lint": [
+          "ruff",
+          "check",
+          "."
+        ],
+        "format_check": [
+          "ruff",
+          "format",
+          "--check",
+          "."
+        ],
+        "unit": [
+          "python3",
+          "-m",
+          "pytest",
+          "-q",
+          "tests/unit"
+        ],
+        "acceptance": [
+          "python3",
+          "<PACK>/local/vault/<project>/acceptance/run_acceptance.py"
+        ]
+      },
+      "capabilities": {
+        "gherkin": true,
+        "duplication": true,
+        "crap": true
+      },
+      "gates_cwd": ".",
+      "gate_env": {},
+      "toolchain": "default",
+      "crap_args": [],
+      "dry_args": [],
+      "worktree_mode": true,
+      "shared_venv": "<PROJECT>/.venv",
+      "layer_rules": {
+        "core_paths": [
+          "domain",
+          "core"
+        ],
+        "shell_paths": [
+          "adapters",
+          "http",
+          "workers",
+          "cli"
+        ]
+      },
+      "protected_paths": [
+        "design/",
+        "docs/specs/",
+        "tests/features/",
+        "CODEOWNERS",
+        "AGENTS.md",
+        "Makefile",
+        ".pre-commit-config.yaml"
+      ]
+    }
+  },
+  "toolchains": {
+    "default": {
+      "python": "python3",
+      "ruff": "ruff",
+      "extra_path": []
+    }
+  },
+  "concurrency": {
+    "max_agents": "auto",
+    "pytest_workers_per_agent": 2,
+    "max_worktrees": 32,
+    "agent_ram_mb": 350
+  },
+  "admission": {
+    "weighted": true,
+    "max_weight": 8,
+    "memory_floor_mb": 1500,
+    "max_fast_gates": 6,
+    "max_heavy_gates": 2,
+    "slot_wait_seconds": 300
+  },
+  "gate_timeouts": {
+    "fast": 120,
+    "heavy": 600
+  }
+}

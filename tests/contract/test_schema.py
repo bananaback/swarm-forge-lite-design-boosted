@@ -92,3 +92,53 @@ def test_concurrency_minimum_is_enforced():
     errors, _ = packschema.validate(cfg, packschema.load(PACK))
 
     assert any("max_agents" in err for err in errors)
+
+
+def test_sidecar_example_config_and_vault_templates_are_valid():
+    import importlib.util
+    import json
+
+    schema = packschema.load(PACK)
+    sidecar_cfg = json.loads(
+        (PACK / "examples" / "pack.sidecar.example.json").read_text(encoding="utf-8")
+    )
+    errors, warnings = packschema.validate(sidecar_cfg, schema)
+    assert errors == []
+    assert warnings == []
+
+    vault_dir = PACK / "examples" / "sidecar-vault"
+    sync_state = json.loads(
+        (vault_dir / "sync.example.json").read_text(encoding="utf-8")
+    )
+    assert sync_state["schema_version"] == 1
+    assert isinstance(sync_state["last_synced_sha"], str)
+    assert isinstance(sync_state["synced_at"], str)
+    assert isinstance(sync_state["base_ref"], str)
+    assert isinstance(sync_state["repo_baseline_forbidden"], list)
+    assert all(isinstance(x, str) for x in sync_state["repo_baseline_forbidden"])
+
+    spec_text = (
+        vault_dir / "docs" / "specs" / "01-example-subsystem.md"
+    ).read_text(encoding="utf-8")
+    for heading in (
+        "## Responsibility",
+        "## Structure",
+        "## Classes",
+        "## Flow",
+        "## Design rules",
+        "## Rejected",
+    ):
+        assert heading in spec_text
+
+    gherkin_spec = importlib.util.spec_from_file_location(
+        "aps_gherkin_template_check", PACK / "tools" / "aps" / "gherkin.py"
+    )
+    assert gherkin_spec is not None and gherkin_spec.loader is not None
+    gherkin = importlib.util.module_from_spec(gherkin_spec)
+    gherkin_spec.loader.exec_module(gherkin)
+    feature_text = (vault_dir / "features" / "example_behavior.feature").read_text(
+        encoding="utf-8"
+    )
+    parsed = gherkin.parse_string(feature_text)
+    assert parsed["scenarios"]
+
