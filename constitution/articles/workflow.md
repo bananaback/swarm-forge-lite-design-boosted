@@ -1,109 +1,90 @@
-# Workflow — Keeping the Workshop Fast & Collision-Free!!
+# Workflow
+Isolate writes, cap expensive work, and leave git integration to the operator.
 
-Isolated worktrees and capped expensive work, with git integration left to the
-operator. When everyone keeps their bench spotless, the whole swarm flies at 10x
-speed!
+## Adaptive Capacity
+- Run `sf capacity` before sizing a wave. It measures live RAM/cgroup headroom,
+  free worktree disk, and CPU, then reports `max_agents`, `max_worktrees`,
+  `limiting_factor`, and a recommended test-worker count. With
+  `concurrency.max_agents: "auto"`, the pool adapts to the live machine instead
+  of thrashing past its memory or disk ceiling.
+- `sf preflight` checks upstream drift, base health, storage, and zero-leak state.
 
-## Isolated Worktrees
-- Every role works on the project directory resolved from
-  `config/pack.local.json` -> `project_root` (legacy `config/pack.json` fallback
-  is strictly read-only). In `worktree_mode` projects, a task's real working
-  tree is its own ephemeral git worktree at `<PACK PARENT>/.wt-<wb-id>`, created
-  from a base ref with `sf wb create <wb-id> --worktree [--base-ref <ref>]`.
-- **`SWARM_WORKDIR` names the tree I edit.** Every gate, spec check, and design
-  command reads that variable, so my work never leaks into another worker's
-  tree or into the main checkout.
-- **One environment, many trees.** Worktrees are thin: the workbench exports
-  `VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`, `UV_CACHE_DIR`, and `CCACHE_DIR`, so
-  a wave of ten to twenty workers shares one virtualenv and one build cache
-  instead of duplicating them. Git metadata operations are serialized by an
-  `fcntl` lock under `tmp/.wtlock/`, so concurrent creates and removals cannot
-  corrupt the repository.
-- **Expensive work is capped, not scheduled by hand.** Every gate subprocess
-  takes a slot from the `fcntl` admission pool: `fast` (default cap `6`) for
-  lint, format check, unit, CRAP, and DRY; `heavy` (default cap `2`) for
-  coverage, LCOV, acceptance, property, and native builds. Twenty workers may be
-  live while six cheap gates and two expensive ones actually run.
-- **Integration belongs to the operator.** The pack never merges. A worktree is
-  a detached checkout, so an accepted task is still a tree on disk until the
-  operator commits it and integrates it with ordinary git — a branch, a patch, a
-  cherry-pick, or a fast-forward. Roles never commit, merge, or push.
-- **Design is locked before the wave.** Protected paths (`design/`,
-  `docs/specs/`, `tests/features/`, `CODEOWNERS`, `AGENTS.md`, `Makefile`,
-  `.pre-commit-config.yaml`) are authored in Wave 0 and never by a worker; the
-  planner hands out `write_scope`s that exclude them.
-- **Why the single-checkout rule went away.** It kept every worker in one tree
-  and paid for it in token cost and wall clock: one gate run at a time,
-  half-finished edits shared between workers, and collisions prevented in
-  advance by hand-written scopes. Isolating the writes per worker and capping
-  the expensive work with a real lock pool removes the collision; the merge is
-  the operator's ordinary git step.
-- **Smooth sequential relay:** Inside a single task, roles pass the baton in
-  order (`builder` -> `verifier`, or the standalone `coder` -> `test-reviewer`
-  -> `refactorer` -> `architect` cards)—the exact files and the exact worktree
-  one role polishes are the exact files the next role reads.
-- **Respect your teammate's bench:** Touch only files inside my assigned
-  `write_scope` / `test_scope`. Another task's or owner's changes aren't mine
-  to fix, revert, or reformat.
-- **Spot real-world surprises fast:** If the project directory is missing, or a
-  file I'm about to edit already has unexpected edits outside this task's
-  scope, I stop right there and report it cleanly! Unrelated edits elsewhere
-  don't slow me down, and read-only tasks never block on them.
+## MVCC Worktrees and Merge Train
+- Each task works in its own ephemeral worktree at `<PACK PARENT>/.wt-<wb-id>`,
+  created from `swarm/<goal-id>`:
+  `sf wb create <wb-id> --worktree --base-ref swarm/<goal-id>`.
+- `SWARM_WORKDIR` names the tree to edit. Every gate, spec check, and design
+  command reads it so work never leaks into another worker's tree or the main
+  checkout.
+- Worktrees share one environment (`VIRTUAL_ENV`, `UV_PROJECT_ENVIRONMENT`,
+  `UV_CACHE_DIR`, `CCACHE_DIR`). Mutating git calls are serialized by an `fcntl`
+  lock under `tmp/.wtlock/`.
+- Accepted workbench trees are committed by `sf integrate commit-wb` and batched
+  by `sf integrate train` onto the staging branch `swarm/<goal-id>` in an
+  isolated integration worktree. The train gates once per batch, isolates
+  combination-only regressions by binary-search bisect in `O(log K)` runs, and
+  records or skips conflicting cherry-picks without stopping the batch.
+- `sf run` drives the deterministic supervisor loop over the goal DAG,
+  dispatching configured workers and reconcilers with timeouts and batch sizes.
+- **The operator performs the single final merge** from `swarm/<goal-id>` to
+  `main` with ordinary git. Roles never merge into `main`, commit, or push
+  unless the operator explicitly asks in the current request.
+
+## POSIX Atomic DAG Queue
+- `sf queue` stores the goal DAG under `<PACK>/tmp/queue/<goal-id>/`. Workers
+  claim ready tasks by atomically renaming a task file from `ready/` to
+  `active/`; a lost race tries the next ready task, and claims take the deepest
+  critical-path task first.
+- Tasks move through `pending -> ready -> active -> merge_queue -> landed`, with
+  `failed` and `requeue` paths. Every state update is written to a sibling temp
+  file and installed atomically. Workers never share a checkout and never
+  coordinate through a mutable shared file.
+
+## Admission Slots
+- Every gate subprocess takes a slot from the `fcntl` pool: `fast` for lint,
+  format check, unit, complexity, and duplication; `heavy` for coverage, LCOV,
+  acceptance, property, full, timing, and native builds.
+- When weighted admission is enabled, summed gate weight is capped and new
+  holders are refused below `memory_floor_mb`.
+- A gate that cannot get a slot exits `75`; a timeout exits `124`. Both are fixed
+  at the cause, never by bypassing the pool or raising thresholds.
+
+## Sidecar Vault Mode
+- In Sidecar Vault Mode, `sidecar_root` (default
+  `<PACK>/local/vault/<project>`) holds `design/`, `docs/specs/`, `.feature`
+  files, `policy.json`, `baseline.json`, and the sidecar acceptance runner
+  outside the target repository. Only production code and ordinary unit tests
+  land in the target repo; zero harness, spec, or feature files leak into git.
+- `sf vault audit` checks the target repo for leaks; `sf vault sync --mark`
+  records a git watermark for drift tracking. `sf doctor`, `sf preflight`, and
+  `sf integrate commit-wb` fail on leaked files.
+- `sf init-docs` and `sf export-contract` refuse to write into a sidecar repo
+  without `--force`. In-repo projects keep design knowledge in the repository
+  and may export the neutral quality contract.
+
+## Protected Paths and Scope
+- Wave 0 locks protected paths (`design/`, `docs/specs/`, `tests/features/`,
+  `CODEOWNERS`, `AGENTS.md`, `Makefile`, `.pre-commit-config.yaml`) before
+  workers start; the planner assigns scopes that exclude them.
+- Touch only files inside your assigned `write_scope` / `test_scope`. A missing
+  project directory, or unexpected edits outside scope in a file you are about
+  to change, is a stop-and-report condition.
 
 ## Commits (Operator Owns Git History)
-- **The operator owns every commit.** I never run `git commit` or `git push`
-  unless the operator explicitly asks for it in the current request.
-- Handoffs are pure—no commits, no copies, no manual branch juggling. The next
-  role reads the scoped files in the same worktree. The operator is the only one
-  who turns an accepted tree into history.
-- When the operator *does* ask for a commit, I craft a razor-clean Angular
-  commit message:
+- The operator owns every commit. Roles do not commit, merge, or push unless
+  explicitly asked in the current request.
+- When asked to commit, use a clean Angular message:
+  `<type>(<scope>): <subject>`, with a body explaining why when needed.
+- Types: `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `build`, `ci`,
+  `chore`, `revert`. Subject: imperative, lowercase, no trailing period, 72
+  characters or fewer. Add `BREAKING CHANGE: <what breaks>` as the last
+  paragraph when applicable.
+- One focused commit per task. Zero role attribution; no bylines.
 
-  ```text
-  <type>(<scope>): <subject>
-
-  <why this change was needed>
-  ```
-
-  | type | use for |
-  |---|---|
-  | `feat` | new behavior |
-  | `fix` | corrected behavior |
-  | `refactor` | structure changed, behavior unchanged |
-  | `perf` | a measured speed or resource win |
-  | `docs` | specs, design views, comments |
-  | `test` | tests or the acceptance pipeline |
-  | `build`, `ci` | dependencies, tooling, pipeline |
-  | `chore` | housekeeping with no behavior change |
-  | `revert` | undoing an earlier commit |
-
-  - **Subject:** imperative, lowercase, no trailing period, 72 chars or fewer.
-  - **Scope:** lowercase subsystem or area — `auth`, `docs`, `tools`, `parser`.
-  - **Body:** explain *why*, not *what*, wrapped at 72 chars (skip if the subject already says it all).
-  - **Breaking change:** add `BREAKING CHANGE: <what breaks>` as the last paragraph.
-  - **Zero role attribution:** This commit belongs to the operator—name the change, never the agent, no bylines.
-
-- One focused commit per task—never mix unrelated changes.
-- Undoing a role's uncommitted work means reverting *only* the files that role
-  reported, never touching another role's work.
-
-## Ephemeral Hot State & Clean Teardown
-- `$SWARM_WB` workbenches (`<PACK>/tmp/wb/<wb-id>/`), worktrees
-  (`<PACK PARENT>/.wt-<wb-id>/`), coverage data, gate receipts, and scratch
-  reports are **ephemeral hot working state**, never permanent history.
-- Once the operator signs off, we sweep the bench clean with
-  `python3 tools/sf.py clean --all` (use `sf wb clean <wb-id>` for individual
-  workbenches and worktrees)—never piling up stale state or deleting random
-  ad-hoc paths.
-- Keep scratch out of the system temp directory and completely out of tracked
-  project directories.
-
-## Honest Failure Handling
-- When the spec and tests genuinely disagree, when a gate fails outside my
-  ownership, or when a real operator decision is needed, I stop cleanly and
-  surface the exact proof.
-- A `75` means I never got an admission slot and nothing ran; a `124` means the
-  subprocess hit `gate_timeouts` and the receipt says `timed_out: true`. Both
-  are fixed at the cause—never by raising the ceiling or bypassing the pool.
-- **Never paper over a failure** to fake a green gate—real truth is way cooler
-  than fake green!
+## Ephemeral Hot State and Failure Handling
+- Workbenches (`tmp/wb/<wb-id>/`), worktrees (`<PACK PARENT>/.wt-<wb-id>/`),
+  coverage data, receipts, and scratch reports are ephemeral hot state. After
+  sign-off, clean with `sf wb clean <wb-id>` or `sf clean --all`; keep scratch
+  out of system temp and out of tracked project directories.
+- On a spec/test disagreement, a gate failure outside ownership, or a required
+  operator decision, stop and report exact proof. Never paper over a failure.

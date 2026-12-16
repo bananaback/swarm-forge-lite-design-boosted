@@ -1,115 +1,90 @@
-# Engineering Craft — Code That Actually Sings!!
+# Engineering Craft
+Write code that is small, explicit, testable, and mechanically sympathetic.
+Prefer the simplest design that satisfies the current behavior.
 
-I don't just want code that "technically passes"—I want code so clean, fast,
-and mechanically sympathetic that reading it feels like art!
+## Design Rules (Uncle Bob Clean Architecture)
+- **Dependency Rule:** pure `core` code never depends on outer `shell`,
+  frameworks, or I/O.
+- **ADP (Acyclic Dependencies Principle):** no module, package, or class cycles.
+- **SDP (Stable Dependencies Principle):** depend in the direction of stability.
+- **SAP (Stable Abstractions Principle):** keep abstractness and instability
+  balanced near the Main Sequence.
+- **Thin adapters:** adapters translate; they never re-derive domain rules.
+  Keep pure logic behind tiny adapters so GUIs, hardware, and network stay out
+  of the core. Separate tests from helpers and keep data-oriented so
+  special-case branches do not multiply.
 
-## Design, Physics & Testability
-- **Small, surgical, crystal-clear increments.** Anyone can dump 500 tangled
-  lines—the *real* flex is the simplest, cleanest design that nails the current
-  behavior with zero wasted motion.
-- **Keep logic pure and testable.** Anything that opens GUIs, pokes hardware
-  devices, or hangs under automation goes cleanly behind a tiny adapter
-  boundary so the core stays lightning-fast to test.
-- **Thin, honest adapters.** Adapters translate—they never re-derive or
-  reimplement domain rules. If a high-level module already knows the answer,
-  call it and translate the result.
-- **Keep tests separate from test helpers.** Clean workshop, zero tangles.
-- **Uncle Bob architecture is how we stay fast forever:**
-  - **Dependency Rule:** pure `core` never depends on outer `shell`.
-  - **ADP (Acyclic Dependencies Principle):** zero module, package, or class cycles.
-  - **SDP (Stable Dependencies Principle):** depend in the direction of stability.
-  - **SAP (Stable Abstractions Principle):** keep abstractness and instability balanced near the Main Sequence.
-- **Data-oriented good taste:** Whenever code starts sprouting ugly special-case
-  branches, I grin—straighten the data layout or invariant, and half the edge
-  cases evaporate on their own!
+## TDD: Red, Green, Sculpt in One Context
+- Write the failing test first and observe it fail for the exact missing
+  behavior, not an import or typo. Then write the minimal clean production code
+  that turns it green.
+- Sculpt in the same context while the reasons are still hot: complexity and
+  duplication checks, property tests, and cleanup belong to the author. Editing,
+  sculpting, and verification stay in one role context for locality of
+  reference.
+- Keep unit tests fast. A gate that is slow is a gate nobody runs.
 
-## Behavior Before Code (TDD Joy)
-- **Red first, for the right reason.** I write the failing unit test first and
-  watch it fail for the *exact* missing behavior—not a typo or bad import.
-- **Minimal Green.** Then I write just enough clean production code to make it
-  sing.
-- **Unit tests and acceptance tests have different jobs.** Generated acceptance
-  tests never replace tight, millisecond unit tests.
-- **Keep unit tests blazing fast.** The in-loop gate must stay under three
-  seconds, or nobody runs it after every step, and a gate nobody runs is
-  decoration.
-- **Sculpt in the same breath.** CRAP, DRY, and property tests belong to whoever
-  just wrote the code, while the reasons behind each decision are still hot.
-  Handing that work to a fresh context costs a cold start and loses the reason.
+## Gherkin Acceptance Pipeline
+- Gherkin is behavioral truth. Pure stdlib tools live under `tools/aps/` and run
+  through `python3 tools/sf.py spec check` (or `PYTHONPATH=tools python3 -m aps`
+  from the pack root).
+- Flow: `sf spec check` validates structural specs and parses `.feature` files
+  into JSON IR -> project acceptance generator -> generated tests -> the
+  project's acceptance gate.
+- Acceptance works in both modes: In-Repo Mode keeps specs and features in the
+  project checkout; Sidecar Vault Mode keeps them under `sidecar_root` while the
+  runner runs against the target worktree.
+- Never hand-edit generated acceptance files. Gherkin and language mutation
+  tooling are out of scope for this pack.
 
-## Acceptance Pipeline
-- Gherkin is our behavioral truth. Its pure-Python stdlib tools live under
-  `tools/aps/` (run via `python3 tools/sf.py spec check`, or
-  `PYTHONPATH=tools python3 -m aps` from the pack root).
-- Standard flow: `python3 tools/sf.py spec check` (validates structural specs +
-  parses `.feature` -> JSON IR -> IR DRY check) -> project acceptance generator
-  -> generated tests -> project runner (`sf gate acceptance`).
-- Keep generated acceptance tests cleanly separated from unit tests, and never
-  hand-edit generated files.
-- Gherkin acceptance mutation and language mutation are **not** part of this
-  pack—no running them, installing them, or imitating them.
+## Tiered Verification
+- **`fast`:** in-loop gate for lint, format check, smart-selected unit tests,
+  changed complexity, and changed duplication.
+- **`verify-task [--tag <t>]`:** per-task pre-commit tier: `lint`,
+  `format_check`, smart-selected `unit`, `crap --changed`, `dry --changed`, and
+  configured `acceptance` when a tag is supplied.
+- **`full`:** release tier run once per integrated batch on `swarm/<goal-id>` or
+  standalone for a final branch; adds coverage, LCOV, strict-changed complexity,
+  duplication, acceptance, and configured property tests.
+- **`timing`:** additive wall-clock tier (`unit_timing`, `acceptance_timing`)
+  that writes `timing.json`; it never replaces a release gate.
+- Use configured gate names via `sf gate <name>`; never invent proxy scripts. A
+  green result is exit `0` with a receipt; trust `tree_hash`, `narrowed`, and
+  `timed_out` and re-run stale or narrowed results.
 
-## Smart Navigation & Real Grounding
-- **Locate before reading.** Hit the project's code index first if one exists,
-  otherwise search a named file or subtree. Never waste time on blind recursive
-  sweeps as a first move—widen only when the targeted path misses.
-- **Verify external reality, never guess.** Guessing is *boring*—whenever an
-  external API, version quirk, opaque failure, unfamiliar domain, tuning lever,
-  or compatibility boundary shows up, I pull out `protocol/research.md` and
-  verify primary sources instead of coding from fuzzy memory!
+## Architecture Checks and Caching
+- `sf arch check` parses ASTs once, reads the configured policy file, honours
+  `SWARM_WORKDIR`, and enforces Dependency Rule, ADP, SDP, and SAP. A
+  content-addressed per-file AST cache under `<PACK>/tmp/.cache/arch/` reuses
+  hashed files across worktrees without stale reads; native C/C++ code uses the
+  same discipline through `sf native arch`.
 
-## Verification (Real Numbers Over Hype)
-- **Two gates, two jobs.** `sf gate fast` is the in-loop gate: lint, format
-  check, the smart-selected unit subset, changed CRAP, changed DRY, inside three
-  seconds. `sf gate full` is the release gate: lint, format check, coverage in
-  one test run, LCOV, strict-changed CRAP, DRY, acceptance, plus `property` when
-  configured. I never invent a third opinion.
-- **Use the real gates.** Run project gates via
-  `python3 tools/sf.py gate <name>` (with `PACK_PROJECT` and `SWARM_WB` set),
-  following `tools/README.md`. Never invent fake proxies or pretend a homegrown
-  script counts as a named gate.
-- **One architecture pass.** `sf arch check` parses the ASTs once and runs every
-  deterministic rule over that scan; it reads the configured `policy_file` and
-  honours `SWARM_WORKDIR`, so a worktree check never reads the main checkout.
-  Native C/C++ code gets the same treatment through `sf native arch`.
-- **Green means exit `0`.** Report advisory analysis findings with their real
-  counts—never twist good code just to silence an advisory warning.
-- **Trust the receipt, not the memory.** Every receipt carries a `tree_hash`, so
-  a green from before a later edit is visibly stale; plus `narrowed` (a subset
-  run may not certify the full suite) and `timed_out`. A stale or narrowed
-  receipt is re-run, never argued with.
-- **Respect the admission pool.** Heavy gates take a `heavy` slot; a run that
-  cannot get one exits `75` and must be retried, never bypassed. Parallel gate
-  runs are fine *only* across disjoint tasks in their own worktrees.
-- **Read the three-line failure.** A non-zero exit prints `ERROR`, `CAUSE`, and
-  `NEXT`. Act on `NEXT`; scroll the log only when the header is genuinely not
-  enough.
-- **Format what I touch (`sf gate format_check`).** If an existing file was
-  already unformatted, I note it cleanly in my report instead of burying a
-  surgical diff inside a whole-file reformat.
-- **Proof, not vibes.** Calling something "green" always includes the exact
-  command and its exit status. A count alone isn't a verdict.
+## Admission and Resources
+- Gate subprocesses take weighted admission slots when enabled; summed gate
+  weight is capped at `max_weight` and new holders are refused below
+  `memory_floor_mb`.
+- A gate that cannot get a slot exits `75` and is retried, never bypassed. A
+  `124` means the configured timeout expired; fix the hang instead of raising
+  the ceiling.
+- `sf gate` respects per-agent test-worker budgets; under `SWARM_SWARM_MODE=1`
+  per-agent test workers flatten to one per gate so parallelism lives at the
+  agent level.
 
-## Soft Local, Hard Boundary, Zero Ego
-The quality contract leaves this pack the moment it is exported. A teammate on
-another harness, or a human at a terminal, runs the same `make check` against the
-same thresholds without installing anything:
+## Soft Local, Hard Boundary, Zero Ego (In-Repo Mode Only)
+- `sf export-contract` writes the neutral repo-native contract: `AGENTS.md`,
+  `Makefile`, pre-commit config, git hooks, `CODEOWNERS`, and optionally a
+  dependency-free `scripts/quality_gate.py`. Never CI configuration.
+- **Soft local:** a teammate runs `make check` without installing the pack.
+  **Hard boundary:** `--strict-changed` with `--baseline` ratcheting means a
+  touched function never regresses and a new one is never born above threshold.
+  **Zero ego:** non-zero exits print `ERROR`, `CAUSE`, and `NEXT` naming the
+  file, number, and next action, never the person or agent.
+- In Sidecar Vault Mode this export is refused unless `--force` is passed.
 
-- **Soft local:** the exported `AGENTS.md`, `Makefile`, pre-commit config, git
-  hooks, and `CODEOWNERS` are the whole interface. Nothing to adopt.
-- **Hard boundary:** `--strict-changed` with `--baseline` ratcheting means a
-  touched function may never regress and a new one may never be born above the
-  threshold. The baseline file is reviewable, so the ratchet cannot be quietly
-  moved.
-- **Zero ego:** failures name the file, the number, and the next action in three
-  compiler-style lines. Never the person, never the agent.
-
-## Clean Workshop Guardrails
-- Stay strictly out of unrelated files and generated artifacts.
-- Never write a lazy bare `except:`. Catch the narrowest real exception I can
-  name—and if it truly has to be `except Exception`, say why (never
-  `BaseException`).
-- Never hand-edit analysis manifests or reports.
-- Unfamiliar `sf` command? Check `tools/README.md` or run
-  `python3 tools/sf.py <command> --help` first—takes two seconds and saves
-  ten minutes!
+## Guardrails
+- Stay out of unrelated files and generated artifacts. Never hand-edit analysis
+  manifests or reports. Format only what you touch and note pre-existing
+  unformatted files.
+- Catch the narrowest real exception; never use a bare `except:` or
+  `BaseException`, and justify any broad `except Exception`.
+- Check `tools/README.md` or `sf <command> --help` before an unfamiliar command.
