@@ -9,11 +9,49 @@ This captures the exact profile, cache plugin, model ID, effort overlays, and
 streaming conventions so a fresh external session can orchestrate a `dsh` team
 cleanly with full reasoning/output visibility and zero quota waste.
 
+## 0. Running `planner-lead` Inside `dsh web` (Board-Driven `sf swarm` Workflow)
+
+When you are working directly inside normal interactive **`dsh web`** with a
+DeepSeek `planner-lead`, you do **not** need an external coordinator or MCP
+server to run a parallel multi-agent team. Use the built-in pure-Python
+`sf swarm` CLI and Markdown rules in [protocol/swarm-board.md](../protocol/swarm-board.md):
+
+```sh
+# 1. Launch the live SSE Task Board Web UI in a terminal (prints http://127.0.0.1:4177)
+python3 tools/sf.py swarm watch
+
+# 2. Check configured providers/models (secrets are redacted)
+python3 tools/sf.py swarm models
+
+# 3. Create a swarm, add isolated headless workers, and wait for results
+python3 tools/sf.py swarm reset --title "my-goal" --cwd /path/to/repo
+python3 tools/sf.py swarm add w1 --model opencode-go/deepseek-v4.1-flash:low --workspace share --brief "Own src/a/*. Implement A, test, commit, post @coordinator [done]."
+python3 tools/sf.py swarm add w2 --model opencode-go/deepseek-v4.1-flash:low --workspace share --brief "Own src/b/*. Implement B, test, commit, post @coordinator [done]."
+python3 tools/sf.py swarm wait --since 0 --timeout 110
+python3 tools/sf.py swarm status
+
+# 4. Follow up, switch models, inspect raw JSONL stream, or clean up
+python3 tools/sf.py swarm post "@w1 Fix edge case noted in #3."
+python3 tools/sf.py swarm model w1 opencode-go/deepseek-v4.1-flash:high --resume
+python3 tools/sf.py swarm logs w1 --tail 40
+python3 tools/sf.py swarm kill all
+```
+
+`sf swarm` reuses `$DSH_HOME/profiles/{web,headless}/cordis.patch.yml` to
+discover all configured providers (for example `opencode-go`, `marin`,
+`deepseek-official`), generates per-worker `--patch` overlays preserving all
+providers for mid-session switching, and spawns detached
+`dsh --profile headless --json` worker processes that auto-post final replies
+to the shared task board and wake `@mentioned` peers.
+
 ## 1. Hard Model, Profile & Quota Rules
 
 - **Provider & exact model ID:** `opencode-go` / `deepseek-v4.1-flash`
   (`DeepSeek V4.1 Flash 1214`, `1,000,000` context / `384,000` output,
-  `compat.thinkingFormat: openai`).
+  `compat.thinkingFormat: openai`). When additional providers are configured in
+  `$DSH_HOME/profiles/{web,headless}/cordis.patch.yml` (such as `marin` or
+  `deepseek-official`), inspect the exact `provider/model[:effort]` strings with
+  `python3 tools/sf.py swarm models`.
 - **NEVER use `-fast` or `-ultra-fast` variants:** those burn higher-cost/lower-efficiency
   quota rapidly. Only use exact `deepseek-v4.1-flash`.
 - **Always use `--profile headless`:** the interactive `web` profile cannot run

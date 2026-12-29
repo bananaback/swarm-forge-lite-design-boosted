@@ -130,6 +130,13 @@ end to end: dispatch workers, reap them, commit accepted workbenches, run the me
 train, and bisect regressions. It sizes workers from `sf capacity` with `--workers auto`, exports `SWARM_SWARM_MODE=1`, and branches every worker worktree from
 `swarm/<goal-id>`.
 
+**Board-driven `dsh` swarm (`sf swarm`):** when running `planner-lead` directly
+inside interactive `dsh web` (without an external MCP coordinator), use
+`python3 tools/sf.py swarm ...` and launch `python3 tools/sf.py swarm watch` for
+the live SSE Task Board Web UI (`http://127.0.0.1:4177`). See
+[swarm-board.md](swarm-board.md) for `@mention` routing, anti-echo rules,
+isolated worktrees, and model switching.
+
 **Manual MVCC worktree dispatch:**
 
 1. Create the task worktree before anyone touches code:

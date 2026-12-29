@@ -78,6 +78,10 @@ DELEGATED: dict[str, tuple[Path, str]] = {
         PACK / "tools" / "supervisor.py",
         "Run deterministic supervisor loop over a goal DAG",
     ),
+    "swarm": (
+        PACK / "tools" / "swarm_cli.py",
+        "Coordinate multi-agent dsh workers on a shared task board with live Web UI",
+    ),
     "native": (
         PACK / "tools" / "native",
         "Run optional C++/CUDA/GStreamer native checks, soak, and parsers",
@@ -111,7 +115,7 @@ STALE_PATTERNS = (
 
 #: Directories under ``tmp/`` that are tool state, never a project's scratch.
 TOOL_TMP_ENTRIES = frozenset(
-    {"wb", "wt", ".slots", ".cache", "latest", "queue", "uvcache"}
+    {"wb", "wt", ".slots", ".cache", "latest", "queue", "uvcache", "swarm"}
 )
 
 VALID_COMMANDS = (
@@ -127,6 +131,7 @@ VALID_COMMANDS = (
     "queue",
     "integrate",
     "run",
+    "swarm",
     "native",
     "remote",
     "clean",
@@ -154,6 +159,7 @@ commands:
   queue     Manage POSIX atomic work-stealing DAG task queues
   integrate Run MVCC/OCC speculative batched merge train onto swarm/<goal-id>
   run       Run deterministic supervisor loop over a goal DAG
+  swarm     Coordinate multi-agent dsh workers on a shared task board + live Web UI
   native    Run optional C++/CUDA/GStreamer native checks, soak, arch, and parsers
   remote    Probe or run optional commands on a configured remote GPU target
   clean     Remove stale scratch under tmp/ plus workbenches

@@ -1,0 +1,867 @@
+"""Dead-simple real-time SSE Task Board + Live Worker Stream Web UI (pure stdlib)."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
+
+STATE_RANK = {"working": 0, "waiting": 1, "stopped": 2, "error": 2, "killed": 3}
+
+
+def _as_list(val: Any) -> list[Any]:
+    if not val:
+        return []
+    return list(val) if isinstance(val, list) else list(val.values())
+
+
+def _parse_iso_ms(ts: Any) -> int | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        normalized = ts.replace("Z", "+00:00")
+        return int(datetime.fromisoformat(normalized).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+class _WatchState:
+    def __init__(self, store: SwarmStore, default_worker: str | None = None) -> None:
+        self.store = store
+        self.default_worker = default_worker
+        self._metrics_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+
+    def get_active_swarm_id(self) -> str | None:
+        active = self.store.read_state().get("activeSwarmId")
+        return active if isinstance(active, str) and active else None
+
+    def list_swarms(self) -> dict[str, Any]:
+        active_id = self.get_active_swarm_id()
+        items: list[dict[str, Any]] = []
+        for sid in self.store.list_swarms():
+            s = self.store.load_swarm(sid, normalize=True)
+            if not s:
+                continue
+            workers = _as_list(s.get("workers"))
+            items.append(
+                {
+                    "id": s.get("id", sid),
+                    "title": s.get("title") or s.get("id", sid),
+                    "updatedAt": s.get("updatedAt") or s.get("createdAt") or "",
+                    "headSeq": int((s.get("board") or {}).get("headSeq", 0)),
+                    "workingCount": sum(1 for w in workers if w.get("state") == "working"),
+                    "totalWorkers": len(workers),
+                }
+            )
+        items.sort(key=lambda x: x["updatedAt"], reverse=True)
+        return {"activeSwarmId": active_id, "swarms": items}
+
+    def derive_metrics_from_jsonl(self, swarm_id: str, worker_name: str) -> dict[str, Any]:
+        log_file = self.store.logs_dir / swarm_id / f"{worker_name}.jsonl"
+        try:
+            st = log_file.stat()
+        except OSError:
+            return {"ttftMs": None, "tokPerSec": None}
+        key = str(log_file)
+        cached = self._metrics_cache.get(key)
+        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+            return cached[2]
+
+        ttft_ms: int | None = None
+        tok_per_sec: float | None = None
+        try:
+            max_bytes = min(st.st_size, 2 * 1024 * 1024)
+            start = max(0, st.st_size - max_bytes)
+            with open(log_file, "rb") as fh:
+                fh.seek(start)
+                raw = fh.read(max_bytes)
+            text = raw.decode("utf-8", errors="replace")
+            if start > 0:
+                nl = text.find("\n")
+                if nl >= 0:
+                    text = text[nl + 1 :]
+            turn_start_ms: int | None = None
+            first_token_ms: int | None = None
+            turn_out_tok = 0
+            for line in text.splitlines():
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                ts_ms = _parse_iso_ms(ev.get("ts"))
+                etype = ev.get("type")
+                if etype == "status" and ev.get("phase") == "turn_start":
+                    turn_start_ms = ts_ms
+                    first_token_ms = None
+                    turn_out_tok = 0
+                elif etype in {"thinking", "text", "tool_call"}:
+                    if first_token_ms is None and ts_ms is not None:
+                        first_token_ms = ts_ms
+                        if turn_start_ms is not None:
+                            ttft_ms = max(0, ts_ms - turn_start_ms)
+                elif etype == "status" and isinstance(ev.get("usage"), dict):
+                    turn_out_tok += int(ev["usage"].get("outputTokens") or 0)
+                    if first_token_ms is not None and ts_ms is not None and turn_out_tok > 0:
+                        gen_sec = max(0.05, (ts_ms - first_token_ms) / 1000.0)
+                        tok_per_sec = round(turn_out_tok / gen_sec, 1)
+        except OSError:
+            pass
+
+        result = {"ttftMs": ttft_ms, "tokPerSec": tok_per_sec}
+        self._metrics_cache[key] = (st.st_mtime, st.st_size, result)
+        return result
+
+    def map_workers(self, swarm_id: str, raw_workers: Any) -> list[dict[str, Any]]:
+        mapped: list[dict[str, Any]] = []
+        for w in _as_list(raw_workers):
+            if not isinstance(w, dict):
+                continue
+            name = str(w.get("name") or "")
+            ttft_ms = w.get("ttftMs")
+            tok_per_sec = w.get("tokPerSec")
+            if (ttft_ms is None or tok_per_sec is None) and swarm_id and name:
+                derived = self.derive_metrics_from_jsonl(swarm_id, name)
+                if ttft_ms is None:
+                    ttft_ms = derived["ttftMs"]
+                if tok_per_sec is None:
+                    tok_per_sec = derived["tokPerSec"]
+            mapped.append(
+                {
+                    "name": name,
+                    "role": w.get("role") or "",
+                    "state": w.get("state") or "unknown",
+                    "model": w.get("model") or "default",
+                    "branch": w.get("branch"),
+                    "workspaceMode": w.get("workspaceMode") or "",
+                    "turnCount": int(w.get("turnCount") or 0),
+                    "stepCount": int(w.get("stepCount") or 0),
+                    "lastTool": w.get("lastTool"),
+                    "lastError": w.get("lastError"),
+                    "lastSeenSeq": int(w.get("lastSeenSeq") or 0),
+                    "usage": w.get("usage"),
+                    "ttftMs": ttft_ms,
+                    "tokPerSec": tok_per_sec,
+                    "currentRunStartedAt": w.get("currentRunStartedAt"),
+                    "createdAt": w.get("createdAt"),
+                }
+            )
+        mapped.sort(key=lambda x: (STATE_RANK.get(x["state"], 4), x["name"]))
+        return mapped
+
+    def get_swarm(self, swarm_id: str | None = None) -> dict[str, Any] | None:
+        sid = swarm_id if (swarm_id and is_safe_id(swarm_id)) else self.get_active_swarm_id()
+        if not sid or not is_safe_id(sid):
+            return None
+        s = self.store.load_swarm(sid, normalize=False)
+        if not s:
+            return None
+        normalize_stale_workers(s)
+        board = s.get("board") or {}
+        return {
+            "id": s.get("id", sid),
+            "title": s.get("title") or s.get("id", sid),
+            "cwd": s.get("cwd") or "",
+            "updatedAt": s.get("updatedAt") or s.get("createdAt") or "",
+            "headSeq": int(board.get("headSeq", 0)),
+            "channels": _as_list(board.get("channels")),
+            "posts": _as_list(board.get("posts")),
+            "workers": self.map_workers(sid, s.get("workers")),
+        }
+
+    def read_jsonl_tail(self, log_file: Path, limit: int = 180) -> tuple[list[dict[str, Any]], int]:
+        try:
+            st = log_file.stat()
+        except OSError:
+            return [], 0
+        if st.st_size == 0:
+            return [], 0
+        max_bytes = min(st.st_size, 4 * 1024 * 1024)
+        start = max(0, st.st_size - max_bytes)
+        try:
+            with open(log_file, "rb") as fh:
+                fh.seek(start)
+                raw = fh.read(max_bytes)
+        except OSError:
+            return [], 0
+        text = raw.decode("utf-8", errors="replace")
+        if start > 0:
+            nl = text.find("\n")
+            if nl >= 0:
+                text = text[nl + 1 :]
+        events: list[dict[str, Any]] = []
+        for line in [ln for ln in text.splitlines() if ln][-limit:]:
+            try:
+                parsed = json.loads(line)
+                events.append(parsed if isinstance(parsed, dict) else {"type": "raw", "text": line})
+            except json.JSONDecodeError:
+                events.append({"type": "raw", "text": line})
+        return events, st.st_size
+
+    def read_jsonl_delta(
+        self, log_file: Path, prev_offset: int
+    ) -> tuple[bool, list[dict[str, Any]], int]:
+        try:
+            st = log_file.stat()
+        except OSError:
+            return False, [], prev_offset
+        if st.st_size < prev_offset:
+            events, offset = self.read_jsonl_tail(log_file, 180)
+            return True, events, offset
+        if st.st_size == prev_offset:
+            return False, [], prev_offset
+        try:
+            with open(log_file, "rb") as fh:
+                fh.seek(prev_offset)
+                raw = fh.read(st.st_size - prev_offset)
+        except OSError:
+            return False, [], prev_offset
+        last_nl = raw.rfind(b"\n")
+        if last_nl < 0:
+            return False, [], prev_offset
+        complete = raw[:last_nl]
+        new_offset = prev_offset + last_nl + 1
+        events: list[dict[str, Any]] = []
+        for line in complete.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+                events.append(parsed if isinstance(parsed, dict) else {"type": "raw", "text": line})
+            except json.JSONDecodeError:
+                events.append({"type": "raw", "text": line})
+        return False, events, new_offset
+
+
+_HTML_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>SwarmForge Taskboard</title>
+<style>
+  :root {
+    --side-bg: #09090b;
+    --board-bg: #0c0d10;
+    --surface: #121318;
+    --surface-hover: #181a22;
+    --inset: #090a0d;
+    --border: #1e2028;
+    --border-hi: #2e313d;
+    --text: #ededf0;
+    --text-2: #a1a1aa;
+    --text-3: #6a6d78;
+    --done-green: #22c55e;
+    --err-red: #fb7185;
+  }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: #27272d transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: #27272d; border-radius: 999px; }
+  *::-webkit-scrollbar-thumb:hover { background: #3f3f48; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--side-bg); color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased; color-scheme: dark;
+  }
+  code, pre, .mono {
+    font-family: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .app { display: grid; grid-template-columns: 268px minmax(0, 1fr) 440px; height: 100vh; overflow: hidden; }
+  @media (max-width: 1280px) { .app { grid-template-columns: 244px minmax(0, 1fr) 380px; } }
+  @media (max-width: 960px) { .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr 42vh; } }
+  .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--side-bg); position: relative; }
+  .left-pane { border-right: 1px solid var(--border); }
+  .right-pane { border-left: 1px solid var(--border); }
+  .board-pane { background: var(--board-bg); }
+  .pane-head {
+    height: 46px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .pane-scroll { flex: 1; overflow-y: auto; padding: 12px; }
+  .brand { font-size: 13px; font-weight: 600; letter-spacing: -0.015em; }
+  .live-badge {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2);
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
+  }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--done-green); transition: transform 0.16s ease; }
+  .live-dot.pulse { transform: scale(1.7); }
+  .live-badge.off .live-dot { background: var(--err-red); }
+  .live-badge.off { color: var(--err-red); border-color: rgba(251,113,133,0.35); }
+  select {
+    width: 100%; background: var(--surface); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px;
+    font: inherit; font-size: 12px; outline: none;
+  }
+  .sec-label {
+    font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--text-3); margin: 14px 4px 6px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .sec-label:first-child { margin-top: 2px; }
+  .chan-btn {
+    display: flex; align-items: center; justify-content: space-between; width: 100%;
+    padding: 5px 9px; margin-bottom: 1px; border: none; border-radius: 6px;
+    background: transparent; color: var(--text-2); cursor: pointer; font: inherit; font-size: 12.5px; text-align: left;
+  }
+  .chan-btn:hover { background: var(--surface); color: var(--text); }
+  .chan-btn.active { background: var(--surface-hover); color: var(--text); font-weight: 500; }
+  .muted-num { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .link-btn { background: none; border: none; color: var(--text-3); font-size: 10.5px; cursor: pointer; padding: 0; }
+  .link-btn:hover { color: var(--text); }
+  .worker-card {
+    padding: 9px 10px; border: 1px solid transparent; border-left: 3px solid var(--border-hi);
+    border-radius: 7px; background: transparent; margin-bottom: 4px; cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .worker-card:hover { background: var(--surface); }
+  .worker-card.selected { background: var(--surface-hover); border-color: var(--border-hi); }
+  .worker-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .worker-name { font-weight: 600; font-size: 12.5px; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .agent-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .state-chip { font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; flex-shrink: 0; }
+  .state-chip.working { color: #38bdf8; background: rgba(56,189,248,0.12); }
+  .state-chip.waiting { color: var(--text-3); background: rgba(255,255,255,0.04); }
+  .state-chip.stopped, .state-chip.error { color: var(--err-red); background: rgba(251,113,133,0.12); }
+  .state-chip.killed { color: #52525b; background: rgba(255,255,255,0.03); }
+  .worker-model { font-size: 10.5px; color: var(--text-2); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .worker-metrics { font-size: 10.3px; color: var(--text-3); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 7px; font-variant-numeric: tabular-nums; }
+  .board-head {
+    height: 46px; padding: 0 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; background: var(--board-bg);
+  }
+  .board-title-wrap { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1; }
+  .board-label { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-3); flex-shrink: 0; }
+  .board-title { font-size: 14px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .board-stats { font-size: 11.5px; color: var(--text-3); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .board-scroll { padding: 16px 20px 44px; }
+  .post {
+    max-width: 920px; margin: 0 auto 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-hi);
+    border-radius: 8px; background: var(--surface); padding: 13px 16px;
+  }
+  .post.enter { animation: slideIn 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+  .post-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 11.5px; color: var(--text-3); }
+  .seq { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .author { font-weight: 700; font-size: 12.2px; }
+  .ch-tag { font-size: 11px; color: var(--text-3); }
+  .done-badge {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+    padding: 1px 6px; border-radius: 4px; color: var(--done-green);
+    background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.32);
+  }
+  .err-badge {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+    padding: 1px 6px; border-radius: 4px; color: var(--err-red);
+    background: rgba(251,113,133,0.12); border: 1px solid rgba(251,113,133,0.32);
+  }
+  .post-body { color: #d8d8de; font-size: 13.2px; line-height: 1.58; word-break: break-word; }
+  .post-body p { margin: 0 0 6px; }
+  .post-body p:last-child { margin-bottom: 0; }
+  .post-body strong { color: #f4f4f5; font-weight: 600; }
+  .post-body code { font-size: 12px; background: rgba(255,255,255,0.06); padding: 1px 4px; border-radius: 4px; color: #e4e4e7; }
+  .post-body pre {
+    margin: 7px 0; padding: 9px 11px; background: var(--inset); border: 1px solid var(--border);
+    border-radius: 6px; overflow-x: auto; font-size: 11.6px; line-height: 1.48; white-space: pre;
+  }
+  .mention { font-weight: 600; }
+  .stream-head { padding: 9px 14px; border-bottom: 1px solid var(--border); flex-shrink: 0; display: flex; flex-direction: column; gap: 3px; }
+  .stream-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .stream-title { font-size: 13px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stream-model { font-size: 10.8px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stream-metrics { font-size: 10.5px; color: var(--text-3); font-variant-numeric: tabular-nums; display: flex; flex-wrap: wrap; gap: 8px; }
+  .ev { border: 1px solid var(--border); border-left: 2px solid var(--border-hi); border-radius: 7px; background: var(--surface); padding: 8px 10px; margin-bottom: 8px; font-size: 11.6px; }
+  .ev.enter { animation: slideIn 0.18s cubic-bezier(0.16, 1, 0.3, 1); }
+  .ev-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; font-size: 10.5px; color: var(--text-3); }
+  .ev-kind { font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); }
+  .ev.thinking { background: var(--inset); }
+  .ev.tool_call .ev-kind { color: #38bdf8; }
+  .ev.tool_result { background: #0a100c; border-color: rgba(34,197,94,0.2); }
+  .ev.tool_result .ev-kind { color: var(--done-green); }
+  .ev.error { border-color: rgba(251,113,133,0.35); background: rgba(251,113,133,0.04); }
+  .ev.error .ev-kind { color: var(--err-red); }
+  .ev.final { border-color: rgba(34,197,94,0.3); }
+  .ev.final .ev-kind { color: var(--done-green); }
+  .ev pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 11.2px; line-height: 1.48; color: #d4d4d8; }
+  .empty { color: var(--text-3); text-align: center; padding: 36px 16px; font-size: 12.5px; }
+  .jump-btn {
+    position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+    background: var(--text); color: #09090b; border: none; border-radius: 999px;
+    padding: 5px 14px; font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.6); display: none; z-index: 10;
+  }
+  .jump-btn.show { display: inline-flex; align-items: center; gap: 4px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="pane left-pane">
+    <div class="pane-head">
+      <div class="brand">swarm-forge</div>
+      <span id="liveBadge" class="live-badge"><span id="liveDot" class="live-dot"></span><span id="liveLabel">Live</span></span>
+    </div>
+    <div class="pane-scroll">
+      <div class="sec-label">Swarm</div>
+      <select id="swarmSelect"></select>
+      <div class="sec-label">Channels</div>
+      <div id="channelList"></div>
+      <div class="sec-label"><span>Workers</span><button id="toggleKilled" class="link-btn"></button></div>
+      <div id="workerList"></div>
+    </div>
+  </aside>
+  <main class="pane board-pane">
+    <div class="board-head">
+      <div class="board-title-wrap">
+        <span class="board-label">Taskboard</span>
+        <span id="swarmTitle" class="board-title">Connecting…</span>
+      </div>
+      <span id="boardStats" class="board-stats mono"></span>
+    </div>
+    <div id="boardScroll" class="pane-scroll board-scroll"><div id="boardList"></div></div>
+    <button id="boardJumpBtn" class="jump-btn">↓ Latest</button>
+  </main>
+  <aside class="pane right-pane">
+    <div class="stream-head">
+      <div class="stream-title-row">
+        <div id="inspectorTitle" class="stream-title">Live Stream</div>
+        <span id="inspectorState" class="state-chip waiting">idle</span>
+      </div>
+      <div id="inspectorModel" class="stream-model mono">—</div>
+      <div id="inspectorMetrics" class="stream-metrics mono"></div>
+    </div>
+    <div id="streamScroll" class="pane-scroll"><div id="streamList"><div class="empty">Select a worker to stream live blocks.</div></div></div>
+    <button id="streamJumpBtn" class="jump-btn">↓ Latest</button>
+  </aside>
+</div>
+<script>
+const DEFAULT_WORKER = __DEFAULT_WORKER__;
+const AGENT_PALETTE = ['#22d3ee','#fbbf24','#a78bfa','#fb923c','#60a5fa','#f472b6','#818cf8','#facc15','#c084fc','#f87171'];
+function agentColor(name) {
+  if (!name) return '#a1a1aa';
+  if (name === 'coordinator') return '#e4e4e7';
+  if (name === 'system') return '#71717a';
+  let h = 2166136261;
+  for (let i = 0; i < name.length; i++) { h ^= name.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return AGENT_PALETTE[(h >>> 0) % AGENT_PALETTE.length];
+}
+const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '' };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtTime = (iso) => { if (!iso) return ''; const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
+const fmtTok = (n) => !n ? '0' : n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
+const fmtTtft = (ms) => ms == null ? '' : ms >= 1000 ? (ms/1000).toFixed(1)+'s' : ms+'ms';
+const fmtElapsed = (iso) => { if (!iso) return ''; const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime())/1000)); return sec < 60 ? sec+'s' : Math.floor(sec/60)+'m '+String(sec%60).padStart(2,'0')+'s'; };
+const fmtCacheHit = (u) => { if (!u) return ''; const d = (u.inputTokens||0)+(u.cacheReadTokens||0); return d > 0 ? Math.round(((u.cacheReadTokens||0)/d)*100)+'%' : ''; };
+const isNearBottom = (el) => (el.scrollHeight - el.scrollTop - el.clientHeight) <= 44;
+let pulseTimer = null;
+const pulseDot = () => { const d = $('liveDot'); d.classList.add('pulse'); clearTimeout(pulseTimer); pulseTimer = setTimeout(() => d.classList.remove('pulse'), 190); };
+function inlineMd(s) {
+  const codes = [];
+  let t = esc(s).replace(/`([^`]+)`/g, (_, c) => { const i = codes.push('<code>'+c+'</code>')-1; return '\\x00C'+i+'\\x00'; });
+  t = t.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+  t = t.replace(/(^|[\\s(\\[])(@#?[a-zA-Z0-9_-]+)/g, (_, pre, tok) => { const c = tok.startsWith('@#') ? '#a1a1aa' : agentColor(tok.slice(1).toLowerCase()); return pre + '<span class="mention" style="color:'+c+'">'+tok+'</span>'; });
+  return t.replace(/\\x00C(\\d+)\\x00/g, (_, i) => codes[Number(i)]);
+}
+function renderMd(raw) {
+  const lines = String(raw || '').split('\\n'); let html = ''; let i = 0;
+  while (i < lines.length) {
+    if (lines[i].trim().startsWith('```')) { i++; const buf = []; while (i < lines.length && !lines[i].trim().startsWith('```')) buf.push(lines[i++]); i++; html += '<pre><code>'+esc(buf.join('\\n'))+'</code></pre>'; continue; }
+    if (lines[i].trim() === '') { i++; continue; }
+    html += '<p>'+inlineMd(lines[i++])+'</p>';
+  }
+  return html;
+}
+function isDonePost(p) { if (p.from === 'coordinator') return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
+function isErrPost(p) { if (p.from === 'coordinator') return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
+function buildPostEl(p, animate) {
+  const color = agentColor(p.from); const el = document.createElement('article');
+  el.id = 'post-'+p.seq; el.className = 'post'+(animate?' enter':''); el.style.borderLeftColor = color;
+  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span><span class="ch-tag">#'+esc(p.channel)+'</span>'+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>';
+  return el;
+}
+function updateInspectorHeader() {
+  const w = state.swarm?.workers.find((x) => x.name === state.selectedWorker);
+  $('inspectorTitle').textContent = state.selectedWorker || 'Live Stream';
+  $('inspectorTitle').style.color = state.selectedWorker ? agentColor(state.selectedWorker) : 'var(--text)';
+  const st = $('inspectorState');
+  if (!w) { st.className='state-chip waiting'; st.textContent='idle'; $('inspectorModel').textContent='—'; $('inspectorMetrics').textContent=''; return; }
+  const isW = w.state === 'working' && w.currentRunStartedAt;
+  st.className = 'state-chip '+esc(w.state); st.textContent = isW ? fmtElapsed(w.currentRunStartedAt) : w.state;
+  $('inspectorModel').textContent = w.model || 'default';
+  const parts = [];
+  if (w.tokPerSec != null) parts.push(w.tokPerSec+' tok/s');
+  if (w.ttftMs != null) parts.push('TTFT '+fmtTtft(w.ttftMs));
+  const hit = fmtCacheHit(w.usage); if (hit) parts.push(hit+' cache');
+  if (w.usage?.totalTokens) parts.push(fmtTok(w.usage.totalTokens)+' tok');
+  parts.push('t'+w.turnCount+'/s'+w.stepCount);
+  if (w.lastTool) parts.push(w.lastTool);
+  $('inspectorMetrics').textContent = parts.join(' · ');
+}
+function renderSidebar(force=false) {
+  const s = state.swarm; if (!s) return;
+  const wc = s.workers.filter((w) => w.state === 'working').length;
+  $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
+  updateInspectorHeader();
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), ws: s.workers.map((w)=>[w.name,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
+  const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
+  const chans = ['*', ...s.channels.map((c)=>c.name)];
+  $('channelList').innerHTML = chans.map((name)=>'<button class="chan-btn '+(state.channel===name?'active':'')+'" data-ch="'+esc(name)+'"><span>'+esc(name==='*'?'All':'#'+name)+'</span><span class="muted-num">'+(counts[name]||0)+'</span></button>').join('');
+  for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; renderSidebar(true); renderBoardFull(); };
+  const killed = s.workers.filter((w)=>w.state==='killed');
+  const shown = state.showKilled ? s.workers : s.workers.filter((w)=>w.state!=='killed');
+  $('toggleKilled').textContent = killed.length ? (state.showKilled ? 'Hide killed' : 'Killed ('+killed.length+')') : '';
+  $('workerList').innerHTML = shown.map((w)=>{
+    const color = agentColor(w.name); const hit = fmtCacheHit(w.usage); const isW = w.state==='working'&&w.currentRunStartedAt;
+    const mp = []; if (w.tokPerSec!=null) mp.push(w.tokPerSec+' t/s'); if (w.ttftMs!=null) mp.push('TTFT '+fmtTtft(w.ttftMs)); if (hit) mp.push(hit+' hit'); mp.push('t'+w.turnCount+'/s'+w.stepCount);
+    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+color+'"></span>'+esc(w.name)+'</div><span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div><div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.map((x)=>'<span>'+esc(x)+'</span>').join('')+'</div></div>';
+  }).join('');
+  for (const el of $('workerList').querySelectorAll('.worker-card')) el.onclick = () => { if (state.selectedWorker !== el.dataset.w) { state.selectedWorker = el.dataset.w; state.streamAutoScroll = true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
+}
+function renderBoardFull() {
+  const s = state.swarm; if (!s) return; const sc = $('boardScroll'); const list = $('boardList');
+  const posts = state.channel === '*' ? s.posts : s.posts.filter((p)=>p.channel===state.channel);
+  const frag = document.createDocumentFragment();
+  if (!posts.length) { const e = document.createElement('div'); e.className='empty'; e.textContent='No posts yet.'; frag.appendChild(e); }
+  else { for (const p of posts) frag.appendChild(buildPostEl(p, false)); }
+  list.replaceChildren(frag);
+  if (state.boardAutoScroll) { sc.scrollTop = sc.scrollHeight; $('boardJumpBtn').classList.remove('show'); }
+}
+function appendPostsLive(newPosts) {
+  const sc = $('boardScroll'); const list = $('boardList'); const empty = list.querySelector('.empty'); if (empty) empty.remove();
+  let added = false; for (const p of newPosts) { if (state.channel !== '*' && p.channel !== state.channel) continue; list.appendChild(buildPostEl(p, true)); added = true; }
+  if (!added) return;
+  if (state.boardAutoScroll) { requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; }); $('boardJumpBtn').classList.remove('show'); } else { $('boardJumpBtn').classList.add('show'); }
+}
+function extractResultText(e) { const r = e.result ?? e.output ?? e.content ?? e.stdout ?? e.stderr ?? ''; return typeof r === 'string' ? r : JSON.stringify(r, null, 2); }
+function buildEventEl(e, animate) {
+  const div = document.createElement('div'); const color = agentColor(state.selectedWorker);
+  div.className = 'ev '+(e.type||'')+(animate?' enter':'');
+  div.style.borderLeftColor = (e.type==='final'||e.type==='tool_result') ? 'var(--done-green)' : (e.type==='error' ? 'var(--err-red)' : color);
+  let kind = e.type || 'event'; let txt = '';
+  if (e.type === 'thinking') { kind = 'thinking'; txt = e.text || ''; }
+  else if (e.type === 'tool_call') { kind = 'tool → '+(e.tool||''); txt = e.input?.command || e.input?.description || e.input?.file_path || JSON.stringify(e.input||{}, null, 2); }
+  else if (e.type === 'tool_result') { kind = 'tool ← '+(e.status||'done'); txt = extractResultText(e); }
+  else if (e.type === 'text' || e.type === 'final') { kind = e.type; txt = e.text || ''; }
+  else if (e.type === 'error') { kind = 'error'; txt = e.error || e.message || e.text || JSON.stringify(e, null, 2); }
+  else { txt = e.text || e.message || JSON.stringify(e, null, 2); }
+  div.innerHTML = '<div class="ev-head"><span class="ev-kind">'+esc(kind)+'</span><span class="mono">'+esc(e.turn ? ('t'+e.turn+'s'+(e.step||0)) : fmtTime(e.ts))+'</span></div>' + (txt ? '<pre>'+esc(txt)+'</pre>' : '');
+  return div;
+}
+function shouldShowEvent(e) { return Boolean(e && e.type !== 'status' && e.type !== 'session' && e.type !== 'usage'); }
+function renderStreamFull() {
+  const list = $('streamList'); const sc = $('streamScroll'); const vis = state.workerEvents.filter(shouldShowEvent);
+  const frag = document.createDocumentFragment();
+  if (!vis.length) { const e = document.createElement('div'); e.className='empty'; e.textContent='No events yet for '+(state.selectedWorker||'worker')+'.'; frag.appendChild(e); }
+  else { for (const e of vis) frag.appendChild(buildEventEl(e, false)); }
+  list.replaceChildren(frag);
+  if (state.streamAutoScroll) { sc.scrollTop = sc.scrollHeight; $('streamJumpBtn').classList.remove('show'); }
+}
+function appendStreamLive(events) {
+  const sc = $('streamScroll'); const list = $('streamList'); let added = false;
+  for (const e of events) { state.workerEvents.push(e); if (!shouldShowEvent(e)) continue; const empty = list.querySelector('.empty'); if (empty) empty.remove(); list.appendChild(buildEventEl(e, true)); added = true; }
+  while (list.children.length > 260) list.removeChild(list.firstChild);
+  if (!added) return;
+  if (state.streamAutoScroll) { requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; }); $('streamJumpBtn').classList.remove('show'); } else { $('streamJumpBtn').classList.add('show'); }
+}
+function setLive(ok, label) { $('liveBadge').classList.toggle('off', !ok); $('liveLabel').textContent = label; }
+function connectStream() {
+  if (state.es) { state.es.close(); state.es = null; }
+  if (!state.swarmId) return;
+  const qs = new URLSearchParams({ swarm: state.swarmId, limit: '180' });
+  if (state.selectedWorker) qs.set('worker', state.selectedWorker);
+  const es = new EventSource('/api/stream?'+qs.toString()); state.es = es;
+  es.onopen = () => setLive(true, 'Live'); es.onerror = () => setLive(false, 'Retry');
+  es.addEventListener('snapshot', (ev) => {
+    const s = JSON.parse(ev.data); state.swarm = s;
+    if (!state.selectedWorker) {
+      const first = s.workers.find((w)=>w.state==='working') || s.workers.find((w)=>w.state!=='killed') || s.workers[0];
+      if (first) { state.selectedWorker = first.name; renderSidebar(true); renderBoardFull(); connectStream(); return; }
+    }
+    renderSidebar(true); renderBoardFull(); pulseDot();
+  });
+  es.addEventListener('posts', (ev) => {
+    const { headSeq, posts } = JSON.parse(ev.data); if (!state.swarm) return; state.swarm.headSeq = headSeq;
+    const seen = new Set(state.swarm.posts.map((p)=>p.seq)); const fresh = posts.filter((p)=>!seen.has(p.seq));
+    if (fresh.length) { state.swarm.posts.push(...fresh); renderSidebar(); appendPostsLive(fresh); pulseDot(); }
+  });
+  es.addEventListener('meta', (ev) => {
+    const meta = JSON.parse(ev.data); if (!state.swarm) return;
+    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
+    renderSidebar(); pulseDot();
+  });
+  es.addEventListener('worker_init', (ev) => { state.workerEvents = JSON.parse(ev.data).events || []; renderStreamFull(); pulseDot(); });
+  es.addEventListener('worker_events', (ev) => { const d = JSON.parse(ev.data); if (d.events?.length) { appendStreamLive(d.events); pulseDot(); } });
+}
+async function loadSwarms() {
+  const res = await fetch('/api/swarms'); const data = await res.json();
+  if (!state.swarmId) state.swarmId = data.activeSwarmId || data.swarms[0]?.id;
+  const key = state.swarmId+'|'+data.swarms.map((x)=>x.id+':'+x.workingCount).join(',');
+  if (key === state.lastSwarmListKey) return; state.lastSwarmListKey = key;
+  $('swarmSelect').innerHTML = data.swarms.map((x)=>'<option value="'+esc(x.id)+'" '+(x.id===state.swarmId?'selected':'')+'>'+esc(x.id)+' · '+x.workingCount+' live</option>').join('');
+}
+function wireAutoScroll(scrollId, btnId, key) {
+  const sc = $(scrollId); const btn = $(btnId);
+  sc.addEventListener('scroll', () => { if (isNearBottom(sc)) { state[key]=true; btn.classList.remove('show'); } else { state[key]=false; btn.classList.add('show'); } });
+  btn.onclick = () => { state[key]=true; sc.scrollTop = sc.scrollHeight; btn.classList.remove('show'); };
+}
+wireAutoScroll('boardScroll', 'boardJumpBtn', 'boardAutoScroll');
+wireAutoScroll('streamScroll', 'streamJumpBtn', 'streamAutoScroll');
+$('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; connectStream(); };
+$('toggleKilled').onclick = () => { state.showKilled = !state.showKilled; renderSidebar(true); };
+setInterval(() => { for (const el of document.querySelectorAll('[data-elapsed-since]')) el.textContent = fmtElapsed(el.dataset.elapsedSince); updateInspectorHeader(); }, 1000);
+setInterval(loadSwarms, 10000);
+loadSwarms().then(connectStream);
+</script>
+</body>
+</html>
+"""
+
+
+def _render_html(default_worker: str | None) -> bytes:
+    return _HTML_TEMPLATE.replace(
+        "__DEFAULT_WORKER__", json.dumps(default_worker)
+    ).encode("utf-8")
+
+
+def create_watch_server(
+    store: SwarmStore,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 4177,
+    default_worker: str | None = None,
+) -> ThreadingHTTPServer:
+    watch_state = _WatchState(store, default_worker=default_worker)
+    html_bytes = _render_html(default_worker)
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, status: int, data: Any) -> None:
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _sse_write(self, event: str, data: Any) -> bool:
+            chunk = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        def _handle_stream(self, qs: dict[str, list[str]]) -> None:
+            swarm_id = (qs.get("swarm") or qs.get("id") or [None])[0] or watch_state.get_active_swarm_id() or ""
+            worker = (qs.get("worker") or [""])[0]
+            try:
+                limit = max(20, min(300, int((qs.get("limit") or ["180"])[0])))
+            except ValueError:
+                limit = 180
+
+            if not swarm_id:
+                swarm_id = "empty"
+            elif not is_safe_id(swarm_id):
+                self._send_json(400, {"error": "Invalid swarm id"})
+                return
+
+            has_worker = bool(worker and is_safe_id(worker))
+            swarm_file = store.swarm_path(swarm_id)
+            log_file = (store.logs_dir / swarm_id / f"{worker}.jsonl") if has_worker else None
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            last_sig: tuple[int, int] = (0, 0)
+            last_head_seq = 0
+            last_meta_json = ""
+            last_log_offset = 0
+
+            initial = watch_state.get_swarm(swarm_id)
+            if initial:
+                try:
+                    st = swarm_file.stat()
+                    last_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    pass
+                last_head_seq = int(initial["headSeq"])
+                last_meta_json = json.dumps(
+                    {
+                        "workers": initial["workers"],
+                        "channels": initial["channels"],
+                        "title": initial["title"],
+                        "headSeq": initial["headSeq"],
+                    },
+                    sort_keys=True,
+                )
+                if not self._sse_write("snapshot", initial):
+                    return
+            else:
+                empty_snap = {
+                    "id": swarm_id,
+                    "title": swarm_id,
+                    "headSeq": 0,
+                    "channels": [],
+                    "posts": [],
+                    "workers": [],
+                }
+                if not self._sse_write("snapshot", empty_snap):
+                    return
+
+            if log_file is not None:
+                init_events, last_log_offset = watch_state.read_jsonl_tail(log_file, limit)
+                if not self._sse_write("worker_init", {"worker": worker, "events": init_events}):
+                    return
+
+            last_ping = time.monotonic()
+            while True:
+                time.sleep(0.25)
+                # Check swarm JSON updates
+                try:
+                    st = swarm_file.stat()
+                    cur_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    cur_sig = (0, 0)
+                if cur_sig != last_sig:
+                    last_sig = cur_sig
+                    snap = watch_state.get_swarm(swarm_id)
+                    if snap:
+                        new_posts = [p for p in snap["posts"] if int(p.get("seq", 0)) > last_head_seq]
+                        if new_posts:
+                            last_head_seq = int(snap["headSeq"])
+                            if not self._sse_write(
+                                "posts", {"headSeq": snap["headSeq"], "posts": new_posts}
+                            ):
+                                return
+                        meta_obj = {
+                            "workers": snap["workers"],
+                            "channels": snap["channels"],
+                            "title": snap["title"],
+                            "headSeq": snap["headSeq"],
+                        }
+                        meta_json = json.dumps(meta_obj, sort_keys=True)
+                        if meta_json != last_meta_json:
+                            last_meta_json = meta_json
+                            if not self._sse_write("meta", meta_obj):
+                                return
+
+                # Check worker JSONL updates
+                if log_file is not None:
+                    reset, events, new_offset = watch_state.read_jsonl_delta(log_file, last_log_offset)
+                    last_log_offset = new_offset
+                    if reset:
+                        if not self._sse_write("worker_init", {"worker": worker, "events": events}):
+                            return
+                    elif events:
+                        if not self._sse_write("worker_events", {"worker": worker, "events": events}):
+                            return
+
+                if time.monotonic() - last_ping >= 15.0:
+                    last_ping = time.monotonic()
+                    try:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path or "/")
+            qs = parse_qs(parsed.query)
+            route = parsed.path
+
+            if route in {"/", "/index.html"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+
+            if route == "/api/health":
+                self._send_json(200, {"ok": True, "home": str(store.home_dir)})
+                return
+
+            if route == "/api/swarms":
+                self._send_json(200, watch_state.list_swarms())
+                return
+
+            if route == "/api/swarm":
+                sid = (qs.get("id") or qs.get("swarm") or [None])[0]
+                data = watch_state.get_swarm(sid)
+                if data is None:
+                    self._send_json(404, {"error": "Swarm not found"})
+                else:
+                    self._send_json(200, data)
+                return
+
+            if route == "/api/worker-log":
+                swarm = (qs.get("swarm") or [""])[0]
+                worker = (qs.get("worker") or [""])[0]
+                try:
+                    limit = max(10, min(300, int((qs.get("limit") or ["180"])[0])))
+                except ValueError:
+                    limit = 180
+                if not is_safe_id(swarm) or not is_safe_id(worker):
+                    self._send_json(400, {"error": "Invalid params"})
+                    return
+                events, _ = watch_state.read_jsonl_tail(
+                    store.logs_dir / swarm / f"{worker}.jsonl", limit
+                )
+                self._send_json(200, {"swarm": swarm, "worker": worker, "events": events})
+                return
+
+            if route == "/api/stream":
+                self._handle_stream(qs)
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+    class _ReusableServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return _ReusableServer((host, int(port)), _Handler)
+
+
+def serve_watch(
+    store: SwarmStore,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 4177,
+    default_worker: str | None = None,
+) -> None:
+    server = create_watch_server(store, host=host, port=port, default_worker=default_worker)
+    bound_host, bound_port = server.server_address[:2]
+    display_host = "127.0.0.1" if bound_host in {"0.0.0.0", ""} else str(bound_host)
+    print(
+        f"SwarmForge Taskboard Web UI: http://{display_host}:{bound_port} "
+        f"(listening on {bound_host}:{bound_port}, home={store.home_dir})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

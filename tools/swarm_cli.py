@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""SwarmForge Lite multi-agent task board CLI (`sf swarm ...`).
+
+Provides the full `dsh-swarm` workflow over pure stdlib + Markdown rules so
+DeepSeek `planner-lead` inside `dsh web` can coordinate parallel `dsh` headless
+workers with a live SSE Task Board Web UI — zero MCP server required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+_TOOLS = Path(__file__).resolve().parent
+PACK = _TOOLS.parent
+for _candidate in (_TOOLS / "shared", _TOOLS):
+    if str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+import packconfig
+from swarm.board import DEFAULT_CHANNEL, format_post_line
+from swarm.manager import SwarmManager
+from swarm.store import SwarmStore, default_swarm_home
+from swarm.watch import serve_watch
+
+SUBCOMMANDS = (
+    "title",
+    "models",
+    "add",
+    "post",
+    "read",
+    "wait",
+    "status",
+    "logs",
+    "model",
+    "channel",
+    "kill",
+    "reset",
+    "watch",
+)
+
+
+def _err(detail: str, *, expected: str, next_cmd: str) -> int:
+    print(
+        packconfig.format_cli_error(
+            "swarm",
+            detail,
+            expected=expected,
+            next_cmd=next_cmd,
+        ),
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _emit(data: Any, *, as_json: bool, text: str) -> int:
+    if as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(text)
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sf.py swarm",
+        description="Coordinate parallel dsh workers on a shared task board with live SSE Web UI.",
+    )
+    parser.add_argument(
+        "--home",
+        default="",
+        help="override swarm board storage dir (default: SWARM_BOARD_HOME or <PACK>/tmp/swarm)",
+    )
+    parser.add_argument(
+        "--dsh-home",
+        default="",
+        help="override DSH_HOME for model discovery (default: $DSH_HOME or ~/.dsh)",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_title = sub.add_parser("title", help="set the active swarm title")
+    p_title.add_argument("text", help="short swarm title")
+    p_title.add_argument("--json", action="store_true")
+
+    p_models = sub.add_parser("models", help="list discovered dsh models (redacts secrets)")
+    p_models.add_argument("--all", action="store_true")
+    p_models.add_argument("--json", action="store_true")
+
+    p_add = sub.add_parser("add", help="spawn one or more dsh headless workers")
+    p_add.add_argument("name", help="lowercase worker or base group name")
+    p_add.add_argument("--brief", required=True, help="assignment brief for the worker")
+    p_add.add_argument("--role", default="", help="short role description")
+    p_add.add_argument("--model", default="", help="provider/model[:effort]")
+    p_add.add_argument(
+        "--workspace",
+        default="inherit",
+        choices=("inherit", "share", "branch"),
+        help="inherit cwd or isolate in a git worktree (share/branch)",
+    )
+    p_add.add_argument("--cwd", default="", help="target repository or working directory")
+    p_add.add_argument("--base-ref", default="HEAD", help="git ref for worktree creation")
+    p_add.add_argument(
+        "--permission-mode",
+        default="workspace-write",
+        help="dsh permission mode (read-only, workspace-write, danger-full-access)",
+    )
+    p_add.add_argument("--channel", action="append", default=[], help="channel to subscribe/post")
+    p_add.add_argument("--n", type=int, default=1, help="spawn N identical workers (<name>-1..N)")
+    p_add.add_argument("--task", action="append", default=[], help="per-worker slice (repeatable)")
+    p_add.add_argument("--fork", default="", help="include recent context from an existing worker")
+    p_add.add_argument("--json", action="store_true")
+
+    p_post = sub.add_parser("post", help="post a message to the board and wake @mentioned workers")
+    p_post.add_argument("text", help="message text (use @name, @group, @#channel, @all)")
+    p_post.add_argument("--channel", default=DEFAULT_CHANNEL)
+    p_post.add_argument("--from", dest="from_name", default="coordinator")
+    p_post.add_argument("--hop", type=int, default=0)
+    p_post.add_argument("--json", action="store_true")
+
+    p_read = sub.add_parser("read", help="read board posts since a sequence number")
+    p_read.add_argument("--since", type=int, default=0)
+    p_read.add_argument("--channel", default="*")
+    p_read.add_argument("--limit", type=int, default=100)
+    p_read.add_argument("--json", action="store_true")
+
+    p_wait = sub.add_parser("wait", help="wait for new board posts or all workers idle")
+    p_wait.add_argument("--since", type=int, default=0)
+    p_wait.add_argument("--timeout", type=float, default=110.0)
+    p_wait.add_argument("--until-idle", action="store_true")
+    p_wait.add_argument("--channel", default="*")
+    p_wait.add_argument("--json", action="store_true")
+
+    p_status = sub.add_parser("status", help="show active swarm status, workers, and metrics")
+    p_status.add_argument("--json", action="store_true")
+
+    p_logs = sub.add_parser("logs", help="inspect tail of a worker's JSONL event stream")
+    p_logs.add_argument("name", help="worker name")
+    p_logs.add_argument("--tail", type=int, default=40)
+    p_logs.add_argument("--json", action="store_true")
+
+    p_model = sub.add_parser("model", help="switch a worker/group/all model")
+    p_model.add_argument("name", help="worker name, group prefix, or all")
+    p_model.add_argument("model_spec", help="provider/model[:effort]")
+    p_model.add_argument("--resume", action="store_true", help="resume waiting/stopped workers")
+    p_model.add_argument("--json", action="store_true")
+
+    p_ch = sub.add_parser("channel", help="manage board channels")
+    p_ch.add_argument(
+        "op",
+        choices=("create", "list", "subscribe", "unsubscribe", "archive"),
+    )
+    p_ch.add_argument("channel", nargs="?", default="")
+    p_ch.add_argument("--topic", default="")
+    p_ch.add_argument("--worker", default="", help="worker name, group, or all")
+    p_ch.add_argument("--json", action="store_true")
+
+    p_kill = sub.add_parser("kill", help="terminate a worker/group/all and remove managed worktrees")
+    p_kill.add_argument("name", help="worker name, group prefix, or all")
+    p_kill.add_argument("--json", action="store_true")
+
+    p_reset = sub.add_parser("reset", help="start a fresh active swarm (preserves old history)")
+    p_reset.add_argument("--title", default="")
+    p_reset.add_argument("--cwd", default="")
+    p_reset.add_argument("--json", action="store_true")
+
+    p_watch = sub.add_parser("watch", help="start the live SSE Task Board Web UI server")
+    p_watch.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
+    p_watch.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 4177))
+    p_watch.add_argument("--worker", default="", help="pre-select a worker in the UI")
+
+    return parser
+
+
+def _format_status(st: dict[str, Any]) -> str:
+    lines = [
+        f"swarm: {st['swarmId']}  title={st['title']!r}  headSeq={st['headSeq']}",
+        f"watch: {st['watchCommand']}  home={st['homeDir']}",
+        "channels: " + ", ".join(f"#{c['name']}" for c in st["channels"]),
+    ]
+    if not st["members"]:
+        lines.append("workers: (none)")
+        return "\n".join(lines)
+    lines.append("workers:")
+    for m in st["members"]:
+        metrics = []
+        if m.get("tokPerSec") is not None:
+            metrics.append(f"{m['tokPerSec']} tok/s")
+        if m.get("ttftMs") is not None:
+            metrics.append(f"TTFT {m['ttftMs']}ms")
+        metrics.append(f"t{m.get('turnCount', 0)}/s{m.get('stepCount', 0)}")
+        if m.get("lastTool"):
+            metrics.append(str(m["lastTool"]))
+        br = f" branch={m['branch']}" if m.get("branch") else ""
+        lines.append(
+            f"  - {m['name']} [{m['state']}] {m['model']} ({', '.join(metrics)}){br}"
+        )
+    return "\n".join(lines)
+
+
+def _format_models(cat: dict[str, Any]) -> str:
+    default = (cat.get("defaultModel") or {}).get("spec") or "(none)"
+    lines = [
+        f"dshHome: {cat.get('dshHome')}  profiles: {', '.join(cat.get('profilesScanned') or [])}",
+        f"default: {default}",
+    ]
+    for m in cat.get("models") or []:
+        efforts = ",".join(m.get("efforts") or []) or "-"
+        lines.append(f"  - {m['id']}  efforts=[{efforts}]  ({m.get('sourceProfile')})")
+    return "\n".join(lines)
+
+
+def _format_posts(posts: list[dict[str, Any]]) -> str:
+    if not posts:
+        return "(no posts)"
+    return "\n".join(format_post_line(p) for p in posts)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # Provide helpful ERROR/EXPECTED/NEXT guidance for unknown subcommands before argparse exits.
+    if raw and not raw[0].startswith("-") and raw[0] not in SUBCOMMANDS:
+        matches = difflib.get_close_matches(raw[0], SUBCOMMANDS, n=2, cutoff=0.45)
+        hint = f" (did you mean: {', '.join(matches)}?)" if matches else ""
+        return _err(
+            f"unknown subcommand {raw[0]!r}{hint}",
+            expected="one of: " + ", ".join(SUBCOMMANDS),
+            next_cmd="python3 tools/sf.py swarm --help",
+        )
+
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(raw)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    home_dir = Path(args.home).expanduser().resolve() if args.home else default_swarm_home(PACK)
+    store = SwarmStore(home_dir)
+
+    if args.command == "watch":
+        serve_watch(
+            store,
+            host=args.host,
+            port=args.port,
+            default_worker=args.worker or None,
+        )
+        return 0
+
+    dsh_home = Path(args.dsh_home).expanduser() if args.dsh_home else None
+    mgr = SwarmManager(store, dsh_home=dsh_home)
+
+    try:
+        if args.command == "title":
+            res = mgr.set_title(args.text)
+            return _emit(res, as_json=args.json, text=f"title set: {res['swarmId']} -> {res['title']!r}")
+
+        if args.command == "models":
+            res = mgr.list_models(all_models=args.all)
+            return _emit(res, as_json=args.json, text=_format_models(res))
+
+        if args.command == "add":
+            res = mgr.add(
+                name=args.name,
+                brief=args.brief,
+                role=args.role,
+                model=args.model or None,
+                workspace=args.workspace,
+                cwd=args.cwd or None,
+                base_ref=args.base_ref,
+                permission_mode=args.permission_mode,
+                channels=args.channel or None,
+                n=args.n,
+                tasks=args.task or None,
+                fork=args.fork or None,
+            )
+            names = ", ".join(a["name"] for a in res["added"])
+            return _emit(res, as_json=args.json, text=f"added ({res['swarmId']}): {names}")
+
+        if args.command == "post":
+            res = mgr.post_message(
+                text=args.text,
+                from_name=args.from_name,
+                channel=args.channel,
+                hop=args.hop,
+            )
+            extra = []
+            if res.get("woken"):
+                extra.append(f"woken={','.join(res['woken'])}")
+            if res.get("queued"):
+                extra.append(f"queued={','.join(res['queued'])}")
+            if res.get("hopLimitReached"):
+                extra.append("hopLimitReached=true")
+            suffix = f" ({'; '.join(extra)})" if extra else ""
+            return _emit(res, as_json=args.json, text=f"posted #{res['post']['seq']}{suffix}")
+
+        if args.command == "read":
+            res = mgr.read_board(since=args.since, channel=args.channel, limit=args.limit)
+            return _emit(res, as_json=args.json, text=_format_posts(res["posts"]))
+
+        if args.command == "wait":
+            res = mgr.wait(
+                since=args.since,
+                timeout_s=args.timeout,
+                until_idle=args.until_idle,
+                channel=args.channel,
+            )
+            header = f"[{res['reason']}] headSeq={res['headSeq']} working={len(res['working'])}"
+            body = _format_posts(res["posts"])
+            return _emit(res, as_json=args.json, text=f"{header}\n{body}")
+
+        if args.command == "status":
+            res = mgr.status()
+            return _emit(res, as_json=args.json, text=_format_status(res))
+
+        if args.command == "logs":
+            res = mgr.logs(args.name, tail=args.tail)
+            lines = [f"{res['name']} [{res['state']}] model={res['model']} log={res['logPath']}"]
+            for ev in res["events"]:
+                lines.append(f"  {json.dumps(ev)}")
+            if res["stderr"]:
+                lines.append("stderr:\n" + res["stderr"].strip())
+            return _emit(res, as_json=args.json, text="\n".join(lines))
+
+        if args.command == "model":
+            res = mgr.switch_model(name=args.name, model=args.model_spec, resume=args.resume)
+            sw = ", ".join(f"{x['name']}->{x['model']}" for x in res["switched"])
+            return _emit(res, as_json=args.json, text=f"switched: {sw} (resumed={len(res['resumed'])})")
+
+        if args.command == "channel":
+            res = mgr.channel(
+                args.op,
+                channel=args.channel or None,
+                topic=args.topic,
+                name=args.worker or None,
+            )
+            if args.op == "list":
+                txt = "\n".join(
+                    f"  #{c['name']} ({c['subscriberCount']}) {c['topic']}".rstrip()
+                    for c in res["channels"]
+                )
+            else:
+                txt = json.dumps(res)
+            return _emit(res, as_json=args.json, text=txt)
+
+        if args.command == "kill":
+            res = mgr.kill(args.name)
+            names = ", ".join(x["name"] for x in res["killed"]) or "(none)"
+            return _emit(res, as_json=args.json, text=f"killed: {names}")
+
+        if args.command == "reset":
+            res = mgr.reset(title=args.title, cwd=args.cwd or None)
+            return _emit(res, as_json=args.json, text=f"new swarm: {res['swarmId']} title={res['title']!r}")
+
+    except (ValueError, RuntimeError) as exc:
+        return _err(
+            str(exc),
+            expected=f"valid arguments for `sf swarm {args.command}`",
+            next_cmd=f"python3 tools/sf.py swarm {args.command} --help",
+        )
+
+    return _err(
+        f"unhandled subcommand {args.command!r}",
+        expected="one of: " + ", ".join(SUBCOMMANDS),
+        next_cmd="python3 tools/sf.py swarm --help",
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

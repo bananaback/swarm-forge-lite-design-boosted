@@ -12,7 +12,10 @@ Share evidence, respect lanes, and keep reports short and factual.
   work.
 - Whichever split a task gets, each role reports back to the `planner-lead`.
   Roles do not call each other directly, and the operator is never asked to
-  relay messages between downstream roles.
+  relay messages between downstream roles. When using the optional board-driven
+  `sf swarm` workflow (`protocol/swarm-board.md`), workers communicate through
+  the shared task board with `@mention` routing, anti-echo rules, and hop
+  limits while `planner-lead` monitors via `sf swarm wait` / `sf swarm watch`.
 - Downstream roles run as delegated agents (subagent, task, or separate session
   depending on the platform). Role cards and `sf brief` packets stay
   host-neutral and plain prose.

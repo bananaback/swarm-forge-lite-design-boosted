@@ -78,6 +78,7 @@ run the exact command named in `NEXT` before continuing.
 | [architect](architect.md) | standalone Uncle Bob boundaries and terminal gate | scoped `write_scope` + `test_scope`; report in dispatch reply |
 | [native-plugin](native-plugin.md) | optional C/C++/GPU plugin and soak playbook (`native_mode` only) | scoped native `write_scope` + `test_scope` |
 | [research](research.md) | optional research-first playbook for external grounding | `$SWARM_REPORTS_DIR/research.md` in the task workbench |
+| [swarm-board](swarm-board.md) | board-driven multi-agent `dsh` workflow (`sf swarm` + live SSE Web UI) | `<PACK>/tmp/swarm/` state, logs, and worktrees |
 
 ## Dual-Mode Behavior
 

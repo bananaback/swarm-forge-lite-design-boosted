@@ -110,6 +110,7 @@ edit their own worktrees and never coordinate through a mutable shared file.
 | Ephemeral MVCC worktree | Isolate one worker's writes on local disk | `sf wb create <wb-id> --worktree [--base-ref <ref>]` |
 | Atomic DAG queue | Claim ready tasks race-free, critical-path first | `sf queue` |
 | Deterministic supervisor | Drive the worker/reconciler loop over the DAG | `sf run` |
+| Board-driven `dsh` swarm | Shared task board, `@mention` wakes, and live SSE Web UI for `dsh web` | `sf swarm` / `sf swarm watch` |
 | Weighted admission | Cap gate weight while preserving a free-memory floor | automatic per gate |
 | OCC merge train | Batch accepted commits onto `swarm/<goal-id>` and bisect regressions | `sf integrate` |
 | Final merge | Land the staging branch on `main` | operator, ordinary git, once |
@@ -248,6 +249,8 @@ tools/sf.py                  unified CLI
 tools/capacity.py            adaptive pool sizing
 tools/task_queue.py          POSIX atomic DAG queue
 tools/integrate.py           OCC batched merge train
+tools/swarm/                 pure-stdlib task board, detached dsh runner, and SSE Web UI
+tools/swarm_cli.py           `sf swarm` CLI entry point
 tools/supervisor.py          deterministic supervisor loop
 tools/vault.py               sidecar vault and zero-leak audits
 tools/arch/                  Clean Architecture scanner, metrics, AST cache
