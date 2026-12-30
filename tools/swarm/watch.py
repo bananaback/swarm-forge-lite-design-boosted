@@ -241,13 +241,15 @@ _HTML_TEMPLATE = """<!doctype html>
   code, pre, .mono {
     font-family: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
-  /* Swarm/Compute | Workers | Taskboard | Live Stream */
-  .app { display: grid; grid-template-columns: 250px 252px minmax(0, 1fr) 412px; height: 100vh; overflow: hidden; }
-  @media (max-width: 1440px) { .app { grid-template-columns: 228px 228px minmax(0, 1fr) 360px; } }
-  @media (max-width: 1180px) { .app { grid-template-columns: 208px 208px minmax(0, 1fr) 320px; } }
-  @media (max-width: 960px) { .app { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr 42vh; } }
+  /* Channels | Compute (GPU/CPU) | Workers | Taskboard | Live Stream */
+  .app { display: grid; grid-template-columns: 228px 238px 238px minmax(0, 1fr) 380px; height: 100vh; overflow: hidden; }
+  @media (max-width: 1500px) { .app { grid-template-columns: 205px 215px 215px minmax(0, 1fr) 340px; } }
+  @media (max-width: 1220px) { .app { grid-template-columns: 185px 195px 195px minmax(0, 1fr) 300px; } }
+  @media (max-width: 980px) { .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto 1fr 42vh; } }
   .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--side-bg); position: relative; }
   .left-pane { border-right: 1px solid var(--border); }
+  .compute-pane { border-right: 1px solid var(--border); }
+  .compute-pane .pane-scroll { padding: 8px; }
   .workers-pane { border-right: 1px solid var(--border); }
   .workers-pane .pane-scroll { padding: 8px; }
   .right-pane { border-left: 1px solid var(--border); }
@@ -345,6 +347,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .post-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 11.5px; color: var(--text-3); }
   .seq { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
   .author { font-weight: 700; font-size: 12.2px; }
+  .author-role { font-size: 9.5px; font-weight: 600; color: var(--text-2); background: rgba(255,255,255,0.05); border: 1px solid var(--border-hi); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
   .ch-tag { font-size: 11px; color: var(--text-3); }
   .done-badge {
     font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
@@ -406,7 +409,14 @@ _HTML_TEMPLATE = """<!doctype html>
       <select id="swarmSelect"></select>
       <div class="sec-label">Channels</div>
       <div id="channelList"></div>
-      <div class="sec-label">Compute Board</div>
+    </div>
+  </aside>
+  <aside class="pane compute-pane">
+    <div class="pane-head">
+      <div class="brand">Compute Board</div>
+      <span class="muted-num mono">GPU · CPU</span>
+    </div>
+    <div class="pane-scroll">
       <div id="resourceList"></div>
       <div id="activityList"></div>
     </div>
@@ -496,12 +506,21 @@ function renderMd(raw) {
   }
   return html;
 }
+function authorRole(name) {
+  if (!name) return '';
+  if (name === 'coordinator') return 'Coordinator';
+  if (name === 'system') return 'System';
+  const w = (state.swarm?.workers || []).find((x) => x.name === name);
+  return w?.role || '';
+}
 function isDonePost(p) { if (p.from === 'coordinator') return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
 function isErrPost(p) { if (p.from === 'coordinator') return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
 function buildPostEl(p, animate) {
   const color = agentColor(p.from); const el = document.createElement('article');
   el.id = 'post-'+p.seq; el.className = 'post'+(animate?' enter':''); el.style.borderLeftColor = color;
-  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span><span class="ch-tag">#'+esc(p.channel)+'</span>'+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>';
+  const role = authorRole(p.from);
+  const roleHtml = role ? '<span class="author-role mono">'+esc(role)+'</span>' : '';
+  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span>'+roleHtml+'<span class="ch-tag">#'+esc(p.channel)+'</span>'+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>';
   return el;
 }
 function updateInspectorHeader() {
