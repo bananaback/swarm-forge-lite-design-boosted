@@ -267,3 +267,109 @@ def test_cli_resource_smoke(tmp_path: Path) -> None:
         check=True,
     )
     assert json.loads(res_def.stdout)["slot"]["id"] == "gpu-0"
+
+
+def test_native_workbench_fusion_builder_verifier_and_kill_preserves_wb(tmp_path: Path) -> None:
+    import workbench as wb_tool
+
+    # Minimal isolated fake pack + git project
+    pack_dir = tmp_path / "pack"
+    (pack_dir / "config").mkdir(parents=True)
+    proj_dir = tmp_path / "demo"
+    proj_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=proj_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=proj_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=proj_dir, check=True)
+    (proj_dir / "README.md").write_text("demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=proj_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=proj_dir, check=True, capture_output=True)
+
+    (pack_dir / "config" / "pack.json").write_text(
+        json.dumps(
+            {
+                "default_project": "demo",
+                "projects": {
+                    "demo": {
+                        "project_root": str(proj_dir),
+                        "source_roots": ["."],
+                        "gates": {},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    wb_tool.create_workbench(pack_dir, "wb-01", project="demo", worktree=True, base_ref="HEAD")
+    wb_meta = wb_tool.load_meta(pack_dir, "wb-01")
+    wb_env, _ = wb_tool.resolve_env_map(pack_dir, wb_meta)
+    expected_workdir = wb_env["SWARM_WORKDIR"]
+    assert Path(expected_workdir).is_dir()
+
+    store = SwarmStore(tmp_path / "swarm")
+    captured: list[tuple[str, str, dict]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        captured.append((worker_name, prompt, payload))
+        return 0
+
+    mgr = SwarmManager(store, dsh_home=tmp_path, launcher=fake_launcher)
+    b_res = mgr.add(
+        name="b1",
+        role="builder",
+        wb_id="wb-01",
+        project="demo",
+        pack_root=pack_dir,
+        brief="Implement feature X with TDD",
+    )
+    v_res = mgr.add(
+        name="v1",
+        role="verifier",
+        wb_id="wb-01",
+        project="demo",
+        pack_root=pack_dir,
+        brief="Audit wb-01 read-only",
+    )
+
+    b_info = b_res["added"][0]
+    v_info = v_res["added"][0]
+    assert b_info["workspace"] == "workbench"
+    assert b_info["workspacePath"] == expected_workdir
+    assert b_info["wbId"] == "wb-01"
+    assert b_info["project"] == "demo"
+    assert b_info["permissionMode"] == "workspace-write"
+    # Verifier is auto-enforced read-only on the exact same MVCC worktree
+    assert v_info["workspace"] == "workbench"
+    assert v_info["workspacePath"] == expected_workdir
+    assert v_info["permissionMode"] == "read-only"
+
+    b_name, b_prompt, b_payload = captured[0]
+    assert b_name == "b1"
+    assert b_prompt.startswith(STATIC_WORKER_PROTOCOL)
+    assert "<role_packet>" in b_prompt and "# Brief: builder (project=demo, wb=wb-01)" in b_prompt
+    assert "<resource_board>" in b_prompt
+    assert b_payload["extraEnv"]["SWARM_WB"] == "wb-01"
+    assert b_payload["extraEnv"]["SWARM_WORKDIR"] == expected_workdir
+    assert b_payload["extraEnv"]["SWARM_SWARM_MODE"] == "1"
+
+    v_name, v_prompt, _ = captured[1]
+    assert v_name == "v1"
+    assert "<role_packet>" in v_prompt and "# Brief: verifier (project=demo, wb=wb-01)" in v_prompt
+    assert "<swarm_roster>" in v_prompt and "@b1" in v_prompt
+
+    # Grant gpu to b1, then kill b1 -> gpu released, MVCC workbench NOT deleted!
+    mgr.resource("grant", slot="gpu", name="b1", task="gate verify-task")
+    killed = mgr.kill("b1")
+    assert killed["killed"][0]["releasedSlots"] == ["gpu"]
+    assert killed["killed"][0]["worktreeRemoved"] is False
+    assert Path(expected_workdir).is_dir()
+    assert (wb_tool.wb_dir(pack_dir, "wb-01") / "meta.json").is_file()
+
+    # WatchState exposes wbId and role
+    ws = _WatchState(store)
+    snap = ws.get_swarm(mgr.active_swarm_id)
+    assert snap is not None
+    v_card = next(w for w in snap["workers"] if w["name"] == "v1")
+    assert v_card["wbId"] == "wb-01"
+    assert v_card["role"] == "verifier"
+

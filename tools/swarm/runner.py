@@ -216,6 +216,8 @@ def run_dsh_turn(
     session_id: str | None = None,
     permission_mode: str = "workspace-write",
     add_dirs: Iterable[str] = (),
+    extra_env: dict[str, str] | None = None,
+    extra_paths: Iterable[str] = (),
     log_path: str | Path | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     turn_timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
@@ -273,10 +275,21 @@ def run_dsh_turn(
 
     try:
         try:
+            proc_env = os.environ.copy()
+            if isinstance(extra_env, dict):
+                for k, v in extra_env.items():
+                    if v is not None:
+                        proc_env[str(k)] = str(v)
+            clean_paths = [str(p) for p in extra_paths if p]
+            if clean_paths:
+                existing_path = proc_env.get("PATH", "")
+                proc_env["PATH"] = os.pathsep.join(
+                    [*clean_paths, *([existing_path] if existing_path else [])]
+                )
             proc = subprocess.Popen(
                 [binary, *args],
                 cwd=str(cwd),
-                env=os.environ.copy(),
+                env=proc_env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -459,6 +472,8 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
         turn_timeout_s = float(payload.get("turnTimeoutS") or DEFAULT_TURN_TIMEOUT_S)
         idle_timeout_s = float(payload.get("idleTimeoutS") or DEFAULT_IDLE_TIMEOUT_S)
         post_channel = payload.get("postChannel")
+        extra_env = payload.get("extraEnv") if isinstance(payload.get("extraEnv"), dict) else None
+        extra_paths = payload.get("extraPaths") if isinstance(payload.get("extraPaths"), list) else ()
 
         with store.locked():
             swarm = store.load_swarm(args.swarm, normalize=False)
@@ -476,6 +491,10 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
             patch_path = worker.get("patchPath")
             session_id = worker.get("sessionId")
             permission_mode = worker.get("permissionMode") or "workspace-write"
+            if extra_env is None and isinstance(worker.get("extraEnv"), dict):
+                extra_env = worker["extraEnv"]
+            if not extra_paths and isinstance(worker.get("extraPaths"), list):
+                extra_paths = worker["extraPaths"]
             add_dirs: list[str] = []
             if worker.get("managedWorktree") and worker.get("gitCommonDir"):
                 add_dirs.append(str(worker["gitCommonDir"]))
@@ -499,6 +518,8 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
             session_id=session_id,
             permission_mode=permission_mode,
             add_dirs=add_dirs,
+            extra_env=extra_env,
+            extra_paths=extra_paths,
             log_path=log_path,
             on_progress=_on_progress,
             turn_timeout_s=turn_timeout_s,

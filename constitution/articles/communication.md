@@ -5,24 +5,24 @@ Share evidence, respect lanes, and keep reports short and factual.
 ## Roles and Dispatch
 
 - The operator talks directly to the `planner-lead`.
-- The `planner-lead` dispatches the downstream loop: the merged `builder` ->
-  `verifier` cycle for ordinary tasks (red test, minimal green, structural
-  sculpt, then a fresh-context read-only audit), plus the standalone `coder`,
-  `test-reviewer`, `refactorer`, and `architect` cards for narrow specialist
-  work.
-- Whichever split a task gets, each role reports back to the `planner-lead`.
-  Roles do not call each other directly, and the operator is never asked to
-  relay messages between downstream roles. When using the optional board-driven
-  `sf swarm` workflow (`protocol/swarm-board.md`), workers proactively share
-  findings, ask questions, and brainstorm peer-to-peer directly through the
-  shared task board with **strict `@tag` delivery** (only tagged peers receive
-  and wake; `planner-lead` sees every post automatically), anti-silence and
-  anti-echo rules, hop limits, and the **Compute Board** (`gpu`/`cpu` slots via
-  `sf swarm resource` or `[REQ:<slot>]`/`[RELEASE:<slot>]`) so agents never
-  step on each other's compute.
-- Downstream roles run as delegated agents (subagent, task, or separate session
-  depending on the platform). Role cards and `sf brief` packets stay
-  host-neutral and plain prose.
+- The `planner-lead` locks Wave 0, creates MVCC workbenches (`sf wb create`),
+  and runs the fused TDD execution loop: `builder` -> `verifier` (or the
+  standalone `coder`, `test-reviewer`, `refactorer`, and `architect` cards for
+  narrow specialist work) bound natively via `sf swarm add --wb <wb-id> --project <p> --role <role>`.
+- On the **Shared Task Board** (`sf swarm`), roles coordinate directly with
+  **strict `@tag` delivery**: only explicitly tagged peers (`@<peer>`, `@group`,
+  `@#channel`, `@all`) receive a post and wake up, while `planner-lead`
+  automatically sees every message. Roles brainstorm seams, share findings, ask
+  open questions (no silent hoarding in private thinking), and run the
+  `builder` <-> `verifier` handoff/reject loop directly — while keeping strict
+  TDD boundaries (`verifier` is auto-enforced `read-only`, zero commits to
+  `main`, and the operator is never asked to relay messages between roles).
+- Before running heavy GPU or CPU builds, benchmarks, or gates, roles coordinate
+  through the **Compute Board** (`sf swarm resource` or `[REQ:gpu]` /
+  `[REQ:cpu]` / `[RELEASE:*]` tags) so nobody steps on another agent's slot.
+- Downstream roles run as delegated agents (detached `dsh` headless processes,
+  subagents, or separate sessions depending on the platform). Role cards and
+  `sf brief` packets stay host-neutral and plain prose.
 
 ## Handoffs
 

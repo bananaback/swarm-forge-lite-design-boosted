@@ -140,6 +140,7 @@ class _WatchState:
                 {
                     "name": name,
                     "role": w.get("role") or "",
+                    "wbId": w.get("wbId") or None,
                     "state": w.get("state") or "unknown",
                     "model": w.get("model") or "default",
                     "branch": w.get("branch"),
@@ -349,6 +350,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .state-chip.stopped, .state-chip.error { color: var(--err-red); background: rgba(251,113,133,0.12); }
   .state-chip.killed { color: #52525b; background: rgba(255,255,255,0.03); }
   .worker-model { font-size: 10.5px; color: var(--text-2); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .wb-pill { display: inline-block; font-size: 9.8px; color: var(--text-2); background: rgba(255,255,255,0.05); border: 1px solid var(--border-hi); border-radius: 4px; padding: 0 5px; margin-top: 3px; }
   .worker-metrics { font-size: 10.3px; color: var(--text-3); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 7px; font-variant-numeric: tabular-nums; }
   .board-head {
     height: 46px; padding: 0 20px; border-bottom: 1px solid var(--border);
@@ -528,7 +530,7 @@ function renderSidebar(force=false) {
   const wc = s.workers.filter((w) => w.state === 'working').length;
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
   updateInspectorHeader();
-  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,(r.queue||[]).map((q)=>[q.worker,q.priority])]), ws: s.workers.map((w)=>[w.name,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,(r.queue||[]).map((q)=>[q.worker,q.priority])]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
@@ -547,7 +549,8 @@ function renderSidebar(force=false) {
   $('workerList').innerHTML = shown.map((w)=>{
     const color = agentColor(w.name); const hit = fmtCacheHit(w.usage); const isW = w.state==='working'&&w.currentRunStartedAt;
     const mp = []; if (w.tokPerSec!=null) mp.push(w.tokPerSec+' t/s'); if (w.ttftMs!=null) mp.push('TTFT '+fmtTtft(w.ttftMs)); if (hit) mp.push(hit+' hit'); mp.push('t'+w.turnCount+'/s'+w.stepCount);
-    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+color+'"></span>'+esc(w.name)+'</div><span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div><div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.map((x)=>'<span>'+esc(x)+'</span>').join('')+'</div></div>';
+    const wbTag = [w.wbId, w.role].filter(Boolean).join(' · ');
+    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+color+'"></span>'+esc(w.name)+'</div><span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.map((x)=>'<span>'+esc(x)+'</span>').join('')+'</div></div>';
   }).join('');
   for (const el of $('workerList').querySelectorAll('.worker-card')) el.onclick = () => { if (state.selectedWorker !== el.dataset.w) { state.selectedWorker = el.dataset.w; state.streamAutoScroll = true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
 }

@@ -31,6 +31,9 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "- Request a slot on the board with [REQ:gpu] <task> or [REQ:cpu] <task> (optional priority: [REQ:gpu] (high) <task>); @tag @coordinator and/or the current @<holder> to coordinate scheduling.",
         "- Release immediately when done with [RELEASE:gpu] or [RELEASE:cpu] (cancel a pending request with [CANCEL:gpu] or [CANCEL:cpu]).",
         "",
+        "TDD & WORKBENCH DISCIPLINE:",
+        "- If bound to a SwarmForge MVCC workbench (see <role_packet>), follow its exact TDD role rules: builder runs RED -> GREEN -> SCULPT + `sf gate fast` / `sf gate verify-task`; verifier stays read-only and checks receipt freshness; never run `git commit` or `git push` (sf integrate owns staging commits).",
+        "- In standalone `--workspace share/branch` worktrees (no <role_packet>), commit your changes on your isolated branch before posting [done].",
         "- Stay strictly within your owned files/scope.",
         "- Never merge into main or push to remotes unless explicitly instructed by the operator.",
         "</swarm_worker_protocol>",
@@ -57,6 +60,8 @@ def build_worker_initial_prompt(
     workspace_mode: str,
     role: str = "",
     branch: str | None = None,
+    wb_id: str | None = None,
+    role_packet: str | None = None,
     channels: Iterable[str] = ("main",),
     fork_context: str | None = None,
     roster: Iterable[Mapping[str, Any]] | None = None,
@@ -73,12 +78,19 @@ def build_worker_initial_prompt(
         f"Workspace: {workspace_path} (mode: {workspace_mode}{branch_suffix})",
         f"Subscribed channels: {ch_list}",
     ]
-    if workspace_mode in {"share", "branch"} and branch:
+    if wb_id:
+        lines.append(
+            f"Workbench: {wb_id} (MVCC worktree owned by SwarmForge; do NOT git commit/push — `sf integrate` lands accepted trees)."
+        )
+    elif workspace_mode in {"share", "branch"} and branch:
         lines.append(
             f'Git isolation: you are in an isolated git worktree on branch "{branch}". '
             "Commit your changes in this worktree before posting [done]."
         )
     lines.append("</worker_identity>")
+
+    if role_packet:
+        lines.extend(["", "<role_packet>", role_packet.strip(), "</role_packet>"])
 
     roster_list = list(roster) if roster is not None else []
     if roster_list:

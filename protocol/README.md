@@ -11,7 +11,8 @@ operator
   -> planner-lead            Wave 0 design lock, specs, features, scopes, DAG
      -> Wave 0 / DAG         sf preflight -> sf capacity --json -> sf vault sync --diff
                              -> sf queue init / load -> sf integrate init
-  -> builder / verifier      per task in MVCC worktrees (or standalone cards)
+  -> builder / verifier      fused inside MVCC worktrees (`sf swarm add --wb <wb-id> --role ...`)
+                             with strict @tag peer brainstorming + GPU/CPU Compute Board
   -> sf integrate            commit-wb -> train: batched sf gate full + bisect
   -> swarm/<goal-id>         staging branch
   -> operator                single final merge to main with ordinary git
@@ -34,9 +35,9 @@ run the exact command named in `NEXT` before continuing.
 6. **Wave 0 lock.** Finalize `design/`, `docs/specs/NN-*.md`, `*.feature`, typed seams, and hub-file stubs; validate with `python3 tools/sf.py spec check --project <p>` and `python3 tools/sf.py arch check --project <p>` (both exit `0`). Wave 0 stays frozen after operator `"go"`.
 7. **Initialize coordination state.** Run `python3 tools/sf.py queue init <goal-id> --project <p>`, then `python3 tools/sf.py queue load <goal-id> tmp/<p>/tasks.json`, then `python3 tools/sf.py integrate init <goal-id> --project <p>`. Never run `queue load` or `queue claim` before `queue init <goal-id>`, and never run `integrate commit-wb` or `integrate train` before `integrate init <goal-id>`.
 8. **Create the task worktree.** `python3 tools/sf.py wb create <wb-id> --project <p> --worktree --base-ref swarm/<goal-id>`; `SWARM_WORKDIR` is `<PACK PARENT>/.wt-<wb-id>`.
-9. **Mint the role packet.** `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`; confirm `wb_status: ready`, paths, buckets, and exact gate commands.
-10. **Builder loop.** `builder` edits only `write_scope` / `test_scope`, then runs `PACK_PROJECT=<p> SWARM_WB=<wb-id> python3 tools/sf.py gate fast` and `gate verify-task [--tag <t>]` (both exit `0`).
-11. **Verifier audit.** `verifier` stays read-only in the same `.wt-<wb-id>`; runs `sf arch check` and `sf gate verify-task [--tag <t>]` (plus `sf native arch` for C/C++), reads changed files and test diffs, and checks receipt `tree_hash`.
+9. **Bind & dispatch natively onto the workbench.** `python3 tools/sf.py swarm add <name> --role builder --project <p> --wb <wb-id> --model <provider>/<model>:<effort> --brief "..."` (auto-injects `SWARM_*` env, `SWARM_SWARM_MODE=1`, and the minted `sf brief <role>` `<role_packet>` plus `<swarm_roster>` and `<resource_board>`). Add the read-only auditor with `--role verifier --wb <wb-id>` (auto-enforces `read-only`). For manual dispatch without `dsh` subprocesses, mint the packet directly with `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`.
+10. **Builder loop.** `builder` edits only `write_scope` / `test_scope`, brainstorms seams openly via `@<peer>`, coordinates heavy GPU/CPU jobs via `[REQ:gpu]`/`[REQ:cpu]`/`[RELEASE:*]`, runs `PACK_PROJECT=<p> SWARM_WB=<wb-id> python3 tools/sf.py gate fast` and `gate verify-task [--tag <t>]` (both exit `0`), and tags `@<verifier>` (or `@coordinator`).
+11. **Verifier audit.** `verifier` stays read-only in the same `.wt-<wb-id>`, runs `sf arch check` and `sf gate verify-task [--tag <t>]` (plus `sf native arch` for C/C++), checks receipt `tree_hash`, bounces rejects directly to `@<builder>` with `path:line` findings, and posts `@coordinator [done] VERDICT: accept` when green.
 12. **Integrate the batch.** Run `python3 tools/sf.py integrate commit-wb <wb-id> --require-receipt verify-task`, then `python3 tools/sf.py integrate train <goal-id> --project <p> --batch-size <N>`; the train runs `sf gate full` once per batch on `swarm/<goal-id>` and bisects write-skew failures.
 13. **Operator merges staging.** The operator performs the single ordinary `git merge swarm/<goal-id>` into `main`; roles never merge into `main`, commit, or push.
 14. **Close out.** After operator sign-off (*"clean"*), run `python3 tools/sf.py clean --all` and confirm `sf wb status` is empty.
@@ -78,7 +79,7 @@ run the exact command named in `NEXT` before continuing.
 | [architect](architect.md) | standalone Uncle Bob boundaries and terminal gate | scoped `write_scope` + `test_scope`; report in dispatch reply |
 | [native-plugin](native-plugin.md) | optional C/C++/GPU plugin and soak playbook (`native_mode` only) | scoped native `write_scope` + `test_scope` |
 | [research](research.md) | optional research-first playbook for external grounding | `$SWARM_REPORTS_DIR/research.md` in the task workbench |
-| [swarm-board](swarm-board.md) | board-driven multi-agent `dsh` workflow (`sf swarm` + live SSE Web UI) | `<PACK>/tmp/swarm/` state, logs, and worktrees |
+| [swarm-board](swarm-board.md) | native Task Board, strict `@tag` peer brainstorming, GPU/CPU Compute Board, and live Web UI (`sf swarm`) | `<PACK>/tmp/swarm/` state & logs; binds MVCC `--wb` worktrees |
 
 ## Dual-Mode Behavior
 

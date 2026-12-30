@@ -110,6 +110,13 @@ Receipts under `$SWARM_GATES_DIR/receipts/`: `verify-task.json` (per-task tier),
 
 Reject at most twice on the same defect. At that limit, stop and ask `planner-lead` to escalate the pattern to the operator.
 
+## Board & Compute Coordination (Native `sf swarm`)
+
+When bound natively to the builder's MVCC workbench (`sf swarm add --role verifier --wb <wb-id> --project <p>`):
+- `permission_mode` is automatically enforced **`read-only`**, sharing the exact `SWARM_WORKDIR` and `SWARM_WB` with `<role_packet>` injected.
+- **Compute Board:** check `<resource_board>` before heavy GPU/CPU verification runs; use `[REQ:gpu]` / `[REQ:cpu]` and `[RELEASE:gpu]` / `[RELEASE:cpu]` so you never contend with a running builder or benchmark.
+- **Direct reject/accept loop:** bounce **reject** findings straight to `@<builder>` with exact `path:line` items (visible to `planner-lead` automatically; escalate to `@coordinator [blocked]` after two rejects on the same defect). On **accept**, post `@coordinator [done] VERDICT: accept` with receipt `tree_hash`, commands, exit `0`, and `$SWARM_REPORTS_DIR/review-r<N>.md`.
+
 ## Integration Is Not Mine
 
 `sf integrate train` batches accepted workbench commits onto `swarm/<goal-id>` in its isolated integration worktree, gates each batch once, and bisects any

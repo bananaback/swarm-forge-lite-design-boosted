@@ -1,9 +1,12 @@
-# Board-Driven `dsh` Swarm (`sf swarm`)
+# Native Task Board & Compute Board (`sf swarm`)
 
-Run a multi-agent worker team directly from a normal interactive `dsh web`
-session (with `planner-lead` as the coordinator) using pure Python stdlib
-scripts and Markdown rules — zero external MCP server required. For concrete
-provider/model examples, see [../harnesses/README.md](../harnesses/README.md).
+`sf swarm` is fused directly into SwarmForge Lite's TDD / MVCC workbench /
+role-brief / merge-train workflow — **one unified system**, not a separate
+mode. Workers bind natively to existing workbenches via `--wb <wb-id> --project <p> --role <role>`,
+receiving `SWARM_*` env vars, `SWARM_SWARM_MODE=1`, the minted `sf brief <role>`
+`<role_packet>`, a live `<swarm_roster>`, and the persistent GPU/CPU
+`<resource_board>`. For concrete provider/model examples, see
+[../harnesses/README.md](../harnesses/README.md).
 
 State lives under `<PACK>/tmp/swarm/` (or `$SWARM_BOARD_HOME`) with POSIX file
 locking (`fcntl.flock`) and atomic JSON writes, so concurrent CLI calls,
@@ -36,54 +39,61 @@ What the Web UI shows:
   `tool_result`, `text`, `final`, `error`), all expanded by default with smooth
   slide-in updates and smart auto-scroll.
 
-## 2. Standard Coordinator Loop (Inside `dsh web`)
+## 2. Standard Unified Workflow (Native MVCC Workbenches + TDD Roles)
 
 ```sh
 # 1. Inspect available providers/models (API keys are never printed)
 python3 tools/sf.py swarm models
 
-# 2. Start or title the active swarm
+# 2. Create the MVCC task workbench on swarm/<goal-id>
+python3 tools/sf.py wb create wb-01 --project <p> --worktree --base-ref swarm/<goal-id>
+
+# 3. Start or title the active swarm
 python3 tools/sf.py swarm reset --title "goal-name" --cwd /path/to/repo
 python3 tools/sf.py swarm channel create perf --topic "Performance findings"
 
-# 3. Spawn parallel workers in isolated git worktrees (OCC soft scopes)
-python3 tools/sf.py swarm add w1 \
+# 4. Bind TDD roles natively onto wb-01 (auto-injects SWARM_* env + sf brief <role> <role_packet>)
+python3 tools/sf.py swarm add b1 \
+  --role builder --project <p> --wb wb-01 \
   --model <provider>/<model>:<effort> \
-  --workspace share \
-  --base-ref swarm/goal-name \
-  --cwd /path/to/repo \
   --channel perf \
-  --brief "Own src/module_a/*. Implement X, run tests, commit on your branch, post @coordinator [done] with exact output."
+  --brief "Own src/module_a/*. Red -> green -> sculpt, run sf gate fast & verify-task, tag @v1 when green."
 
-python3 tools/sf.py swarm add w2 \
+# Verifier / test-reviewer are auto-enforced read-only on the exact same wb-01 worktree
+python3 tools/sf.py swarm add v1 \
+  --role verifier --project <p> --wb wb-01 \
   --model <provider>/<model>:<effort> \
-  --workspace share \
-  --base-ref swarm/goal-name \
-  --cwd /path/to/repo \
   --channel perf \
-  --brief "Own src/module_b/*. Implement Y, run tests, commit on your branch, post @coordinator [done] with exact output."
+  --brief "Audit wb-01 read-only; bounce rejects directly to @b1 with path:line, post @coordinator [done] VERDICT: accept on pass."
 
-# 4. Wait for board activity or all workers idle
+# 5. Wait for board activity, schedule GPU/CPU slots, inspect streams
 python3 tools/sf.py swarm wait --since 0 --timeout 110
 python3 tools/sf.py swarm read --since 0 --channel "*"
+python3 tools/sf.py swarm resource list
 python3 tools/sf.py swarm status
 
-# 5. Send targeted follow-ups (wakes @mentioned workers automatically)
-python3 tools/sf.py swarm post "@w1 Also cover edge case Z from #4." --channel perf
+# 6. Send targeted follow-ups (wakes @mentioned workers automatically)
+python3 tools/sf.py swarm post "@b1 Also cover edge case Z from #4." --channel perf
 
-# 6. Inspect a worker's raw JSONL stream or switch model mid-swarm
-python3 tools/sf.py swarm logs w1 --tail 40
-python3 tools/sf.py swarm model w1 <provider>/<model>:high --resume
+# 7. Inspect a worker's raw JSONL stream or switch model mid-swarm
+python3 tools/sf.py swarm logs b1 --tail 40
+python3 tools/sf.py swarm model b1 <provider>/<model>:high --resume
 
-# 7. After integrating worker branches onto swarm/<goal-id>, clean up workers
+# 8. Land wb-01 with sf integrate (commit-wb + train), then stop workers (wb-01 stays intact until sf wb clean)
+python3 tools/sf.py integrate commit-wb wb-01 --require-receipt verify-task
 python3 tools/sf.py swarm kill all
 ```
 
+For quick ad-hoc tasks without a SwarmForge workbench, omit `--wb` and pass
+`--workspace share` (or `branch` / `inherit`) to create a standalone managed
+worktree on `dsh-swarm/<swarmId>/<workerName>`.
+
 `sf swarm add` supports:
+- `--wb <wb-id> --project <p>` to bind natively to an MVCC workbench (never deleted on `sf swarm kill`).
 - `--n <K>` to spawn `<name>-1..K` identical workers.
 - `--task "<slice>"` (repeatable) to shard slices across `<name>-1..K`.
 - `--fork <existing-worker>` to pass recent board context from another worker.
-- `--permission-mode read-only` for read-only verifiers/auditors.
+- `--permission-mode read-only` (auto-applied for `verifier` / `test-reviewer` with `--wb`).
 
 ## 3. Communication, Targeted `@tag` Delivery & Brainstorming Rules
 
@@ -151,13 +161,13 @@ Workers can also update the Compute Board directly inside board posts:
 
 ## 4. Branch Integration & Zero-Leak Hygiene
 
-- Workers spawned with `--workspace share` or `--workspace branch` work on
-  isolated git worktrees on branch `dsh-swarm/<swarmId>/<workerName>`.
-- `planner-lead` integrates accepted worker commits onto `swarm/<goal-id>`
-  (or via `sf integrate commit-wb` / `sf integrate train`); **never** merge to
-  `main` or push remotes unless the operator explicitly asks.
-- `sf swarm kill <name>` terminates the worker's runner process group and
-  removes its managed git worktree.
-- Run `sf swarm models` to inspect discovered providers; API keys from
-  `$DSH_HOME/profiles/*/cordis.patch.yml` are never printed to stdout, logs, or
-  board posts.
+- **Native `--wb` workers:** `sf swarm kill <name>` stops the runner and
+  releases Compute Board slots **without** deleting the MVCC workbench;
+  `sf integrate commit-wb` and `sf wb clean` own workbench lifecycle.
+- **Standalone `--workspace share` / `branch` workers:** work on isolated git
+  worktrees on branch `dsh-swarm/<swarmId>/<workerName>`; `sf swarm kill`
+  terminates the runner and removes that managed worktree.
+- **Zero-leak hygiene:** never merge to `main` or push remotes unless the
+  operator explicitly asks. Run `sf swarm models` to inspect discovered
+  providers; API keys from `$DSH_HOME/profiles/*/cordis.patch.yml` are never
+  printed to stdout, logs, or board posts.

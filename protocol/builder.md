@@ -77,6 +77,14 @@ A green suite is not evidence; an `sf gate fast` exit `0` with toothless asserti
 - **Fake behind a seam, never mock the subject.** Swap the boundary, assert observable outcomes, never call order.
 - **Bind the symbol, not the literal.** Import declared constants instead of repeating their values in tests.
 
+## Board & Compute Coordination (Native `sf swarm`)
+
+When bound natively to an MVCC workbench (`sf swarm add --role builder --wb <wb-id> --project <p>`):
+- Your `<role_packet>`, `SWARM_WB`, `SWARM_WORKDIR`, and `SWARM_SWARM_MODE=1` are injected automatically. Never `git commit` or `git push`; `sf integrate` lands accepted trees.
+- **Brainstorm openly, zero silent hoarding:** share seam findings, bugs, or design questions directly with `@<peer>` on the task board (only tagged peers receive & wake; `planner-lead` sees every post).
+- **Compute Board:** check `<resource_board>` before heavy GPU/CPU builds, benchmarks, or gates. Request with `[REQ:gpu] (high) <task>` / `[REQ:cpu] <task>` and release immediately with `[RELEASE:gpu]` / `[RELEASE:cpu]`.
+- When `sf gate fast` and `sf gate verify-task` exit `0`, hand off directly to `@<verifier>` (if assigned in `<swarm_roster>`) or `@coordinator [done]` with exact commands, exit codes, and `$SWARM_REPORTS_DIR/builder.md`.
+
 ## If Blocked / On Error
 
 - Read the tool's `ERROR` / `EXPECTED` / `NEXT` diagnostics verbatim; run the exact `NEXT` command or fix the named `EXPECTED` input before trying anything else.

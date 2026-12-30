@@ -125,48 +125,41 @@ When the operator sends the standard trigger:
 
 ## Execution
 
-**Deterministic supervisor:** after the operator says `"go"`, `sf run <goal-id> --project <p> ...` drives the DAG
-end to end: dispatch workers, reap them, commit accepted workbenches, run the merge
-train, and bisect regressions. It sizes workers from `sf capacity` with `--workers auto`, exports `SWARM_SWARM_MODE=1`, and branches every worker worktree from
-`swarm/<goal-id>`.
+SwarmForge Lite runs **one unified execution workflow** fusing TDD MVCC
+workbenches, role briefs, strict `@tag` peer brainstorming, and the GPU/CPU
+Compute Board:
 
-**Board-driven `dsh` swarm (`sf swarm`):** when running `planner-lead` directly
-inside interactive `dsh web` (without an external MCP coordinator), use
-`python3 tools/sf.py swarm ...` and launch `python3 tools/sf.py swarm watch` for
-the live SSE Task Board Web UI (`http://127.0.0.1:4177`). It enforces **strict
-`@tag` delivery** (only tagged workers receive and wake; `planner-lead` sees
-every post), **proactive peer brainstorming** (live `<swarm_roster>` +
-anti-silence rule so agents share findings/questions openly instead of hiding
-them in thinking), and a persistent **GPU/CPU Compute Board**
-(`sf swarm resource ...` + worker `[REQ:gpu]`/`[RELEASE:gpu]` tags, shown live
-in the Web UI sidebar). See [swarm-board.md](swarm-board.md) for details,
-anti-echo rules, isolated worktrees, and model switching.
-
-**Manual MVCC worktree dispatch:**
-
-1. Create the task worktree before anyone touches code:
+1. **Create the task worktree** from `swarm/<goal-id>` (`integrate init <goal-id> --project <p>` must already have run):
    ```sh
-   python3 tools/sf.py wb create <wb-id> --project <p> --worktree [--base-ref swarm/<goal-id>]
+   python3 tools/sf.py wb create <wb-id> --project <p> --worktree --base-ref swarm/<goal-id>
    ```
-   `SWARM_WORKDIR` points at `<PACK PARENT>/.wt-<wb-id>`; concurrent tasks run in distinct MVCC worktrees with soft scope hints (small overlaps reconcile at `sf integrate train`). `integrate init <goal-id> --project <p>` must already have created `swarm/<goal-id>`.
-2. Mint the packet: `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>`.
-   Confirm `wb_status: ready`, absolute `<PACK>` and `<PROJECT>`, `PACK_PROJECT`,
-   `SWARM_WB`, bucket paths, `available_gates`, and exact gate commands. Write the task, scopes, acceptance, and out-of-scope guard in the dispatch message.
-3. Dispatch sequentially per task: `builder` then `verifier` (or standalone cards on the non-merged path). Accept a gate only when the report names the exact
-   command and exit `0`: builder `sf gate fast` then `sf gate verify-task [--tag <t>]`; verifier `sf gate verify-task [--tag <t>]` plus `sf arch check`;
-   release `sf gate full` once per integrated batch or standalone final branch, adding `timing` when `timing_trigger_paths` match.
-   - On **reject**, bounce to `builder` with exact `path:line` findings; after two rejects on the same defect, escalate the pattern. On **Blocked**, inspect
-     state, re-dispatch once with concrete context, then escalate after two failures. On a tooling defect, run it and classify `real`, `misuse`, or
-     `unclear` with a minimal repro. Always follow a tool's `ERROR` / `EXPECTED` / `NEXT` lines instead of inventing a workaround or weakening a gate.
-4. **Land on staging; stop before `main`:**
+   `SWARM_WORKDIR` points at `<PACK PARENT>/.wt-<wb-id>`; concurrent tasks run in distinct MVCC worktrees with soft scope hints (small overlaps reconcile at `sf integrate train`).
+2. **Start the live Task Board + Compute Board Web UI** (optional interactive view, prints `http://127.0.0.1:4177`):
+   ```sh
+   python3 tools/sf.py swarm watch
+   ```
+3. **Dispatch TDD roles natively onto the workbench** (binds `SWARM_WORKDIR`, `SWARM_*` env, `SWARM_SWARM_MODE=1`, and injects the minted `sf brief <role>` `<role_packet>` directly into each worker prompt):
+   ```sh
+   python3 tools/sf.py swarm add b1 --role builder --project <p> --wb <wb-id> \
+     --model <provider>/<model>:<effort> --brief "<task, scopes, acceptance>"
+   python3 tools/sf.py swarm add v1 --role verifier --project <p> --wb <wb-id> \
+     --model <provider>/<model>:<effort> --brief "<fresh-context audit brief>"
+   ```
+   - `verifier` and `test-reviewer` are automatically enforced `read-only` when bound with `--wb`.
+   - Workers communicate directly with `@tag` (only tagged peers receive & wake; `planner-lead` sees every post automatically) and coordinate heavy GPU/CPU jobs via `sf swarm resource` or `[REQ:gpu]`/`[REQ:cpu]`/`[RELEASE:*]`.
+   - `sf swarm kill <name>` stops the worker and releases its Compute Board slots **without** deleting the MVCC workbench (`sf integrate` and `sf wb clean` own workbench lifecycle).
+   - For non-interactive/manual dispatch without `dsh` subprocesses, mint the packet directly with `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>` and verify `wb_status: ready`.
+   - For headless batch DAG execution, `sf run <goal-id> --project <p> ...` drives the deterministic supervisor loop end to end (sizing workers from `sf capacity` with `--workers auto`, exporting `SWARM_SWARM_MODE=1`, and branching every worktree from `swarm/<goal-id>`).
+4. **Supervise & accept gates:** monitor via `sf swarm wait --since <N>`, `sf swarm read`, and `sf swarm resource list`. Accept a gate only when the report names the exact command and exit `0`: builder `sf gate fast` then `sf gate verify-task [--tag <t>]`; verifier `sf gate verify-task [--tag <t>]` plus `sf arch check`; release `sf gate full` once per integrated batch or standalone final branch, adding `timing` when `timing_trigger_paths` match.
+   - `verifier` bounces **reject** findings directly to `@<builder>` with exact `path:line` items (visible to `planner-lead`); after two rejects on the same defect, escalate the pattern. On **Blocked**, inspect state, re-dispatch once with concrete context, then escalate after two failures. On a tooling defect, run it and classify `real`, `misuse`, or `unclear` with a minimal repro. Always follow a tool's `ERROR` / `EXPECTED` / `NEXT` lines instead of inventing a workaround or weakening a gate.
+5. **Land on staging; stop before `main`:**
    - Confirm `integrate init <goal-id> --project <p>` ran first. Commit accepted trees with `sf integrate commit-wb <wb-id> --require-receipt verify-task`, then run `sf integrate train <goal-id> --batch-size <N>`. The train cherry-picks batches
      onto `swarm/<goal-id>` in `<PACK PARENT>/.wt-int-<goal-id>`, runs `sf gate full` once per batch, and binary-search bisects write-skew regressions in
      `O(log K)` gate runs. Conflicting cherry-picks are aborted, recorded, skipped.
    - A receipt whose `tree_hash` no longer matches is stale: re-run the gate instead of weakening the proof.
    - Report `swarm/<goal-id>`, exact reviewed files, and gate commands with exit statuses. The operator merges into `main` once with ordinary git; never claim
      integration before they say so.
-5. Sweep accepted worktrees (`sf wb clean <wb-id>`) and reconcile `overlay.json` before the final verifier gate (`sf arch classes diff`, then `sf arch classes
-   remove ...` for stale entries).
+6. **Sweep & reconcile:** clean accepted worktrees (`sf wb clean <wb-id>`) and reconcile `overlay.json` before the final verifier gate (`sf arch classes diff`, then `sf arch classes remove ...` for stale entries).
 
 ## Design Craft & Uncle Bob Architecture
 

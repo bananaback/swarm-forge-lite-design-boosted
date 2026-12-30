@@ -105,6 +105,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_add.add_argument("--cwd", default="", help="target repository or working directory")
     p_add.add_argument("--base-ref", default="HEAD", help="git ref for worktree creation")
+    p_add.add_argument("--wb", default="", help="bind worker natively to an existing SwarmForge MVCC workbench id")
+    p_add.add_argument("--project", default="", help="SwarmForge project key (used with --wb for brief minting)")
     p_add.add_argument(
         "--permission-mode",
         default="workspace-write",
@@ -242,9 +244,10 @@ def _format_status(st: dict[str, Any]) -> str:
         metrics.append(f"t{m.get('turnCount', 0)}/s{m.get('stepCount', 0)}")
         if m.get("lastTool"):
             metrics.append(str(m["lastTool"]))
+        wb_part = f" wb={m['wbId']}" if m.get("wbId") else ""
         br = f" branch={m['branch']}" if m.get("branch") else ""
         lines.append(
-            f"  - {m['name']} [{m['state']}] {m['model']} ({', '.join(metrics)}){br}"
+            f"  - {m['name']} [{m['state']}] {m['model']} ({', '.join(metrics)}){wb_part}{br}"
         )
     return "\n".join(lines)
 
@@ -322,6 +325,9 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace,
                 cwd=args.cwd or None,
                 base_ref=args.base_ref,
+                wb_id=args.wb or None,
+                project=args.project or None,
+                pack_root=PACK,
                 permission_mode=args.permission_mode,
                 channels=args.channel or None,
                 n=args.n,

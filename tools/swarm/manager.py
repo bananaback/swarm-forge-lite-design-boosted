@@ -280,8 +280,10 @@ class SwarmManager:
         prompt: str,
         incoming_hop: int,
         post_channel: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        extra_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "prompt": prompt,
             "incomingHop": int(incoming_hop),
             "postChannel": post_channel or DEFAULT_CHANNEL,
@@ -289,6 +291,11 @@ class SwarmManager:
             "turnTimeoutS": self.turn_timeout_s,
             "idleTimeoutS": self.idle_timeout_s,
         }
+        if extra_env:
+            payload["extraEnv"] = dict(extra_env)
+        if extra_paths:
+            payload["extraPaths"] = list(extra_paths)
+        return payload
 
     def _wake_worker_locked(
         self,
@@ -308,9 +315,46 @@ class SwarmManager:
             prompt=prompt,
             incoming_hop=incoming_hop,
             post_channel=post_channel,
+            extra_env=worker.get("extraEnv"),
+            extra_paths=worker.get("extraPaths"),
         )
         pid = self._launch(swarm["id"], worker["name"], payload)
         worker["runnerPid"] = pid
+
+    def _resolve_workbench_binding(
+        self,
+        *,
+        wb_id: str,
+        role: str,
+        project: str | None,
+        pack_root: Path | None,
+    ) -> dict[str, Any]:
+        import brief as brief_tool
+        import workbench as wb_tool
+
+        pack = Path(pack_root).resolve() if pack_root is not None else Path(__file__).resolve().parents[2]
+        meta = wb_tool.load_meta(pack, wb_id)
+        env_map, extra_paths = wb_tool.resolve_env_map(pack, meta)
+        resolved_project = str(project or meta.get("project") or "")
+        extra_env = {**env_map, "SWARM_SWARM_MODE": "1"}
+        role_packet: str | None = None
+        clean_role = str(role or "").strip()
+        if clean_role in brief_tool.ROLES:
+            built = brief_tool.build_brief(
+                pack,
+                clean_role,
+                project=resolved_project,
+                wb_id=wb_id,
+            )
+            role_packet = str(built.get("prompt") or "")
+        return {
+            "wbId": str(meta.get("wb_id") or wb_id),
+            "project": resolved_project,
+            "workspacePath": str(env_map.get("SWARM_WORKDIR") or ""),
+            "extraEnv": extra_env,
+            "extraPaths": list(extra_paths),
+            "rolePacket": role_packet,
+        }
 
     # ------------------------------------------------------------------
     # Public API
@@ -391,6 +435,9 @@ class SwarmManager:
         workspace: str = "inherit",
         cwd: str | None = None,
         base_ref: str = "HEAD",
+        wb_id: str | None = None,
+        project: str | None = None,
+        pack_root: Path | None = None,
         permission_mode: str = "workspace-write",
         channels: list[str] | None = None,
         n: int = 1,
@@ -450,15 +497,37 @@ class SwarmManager:
             fork_context = self._build_fork_context(swarm, fork) if fork else None
             added: list[dict[str, Any]] = []
 
-            for wname, wbrief in specs:
-                ws = prepare_workspace(
-                    mode=workspace,
-                    cwd=base_cwd,
-                    swarm_id=swarm["id"],
-                    worker_name=wname,
-                    worktrees_dir=self.store.worktrees_dir,
-                    base_ref=base_ref,
+            wb_binding: dict[str, Any] | None = None
+            effective_permission = permission_mode
+            if wb_id:
+                wb_binding = self._resolve_workbench_binding(
+                    wb_id=str(wb_id).strip(),
+                    role=str(role or "").strip(),
+                    project=project,
+                    pack_root=pack_root,
                 )
+                if str(role or "").strip() in {"verifier", "test-reviewer"} and permission_mode == "workspace-write":
+                    effective_permission = "read-only"
+
+            for wname, wbrief in specs:
+                if wb_binding is not None:
+                    ws = {
+                        "mode": "workbench",
+                        "cwd": wb_binding["workspacePath"] or base_cwd,
+                        "repoRoot": None,
+                        "gitCommonDir": None,
+                        "branch": None,
+                        "managedWorktree": False,
+                    }
+                else:
+                    ws = prepare_workspace(
+                        mode=workspace,
+                        cwd=base_cwd,
+                        swarm_id=swarm["id"],
+                        worker_name=wname,
+                        worktrees_dir=self.store.worktrees_dir,
+                        base_ref=base_ref,
+                    )
                 patch_path = None
                 if model:
                     written = write_model_patch(
@@ -478,13 +547,18 @@ class SwarmManager:
                     "model": normalized_model or "default",
                     "patchPath": patch_path,
                     "profile": profile,
-                    "permissionMode": permission_mode,
+                    "permissionMode": effective_permission,
                     "workspaceMode": ws["mode"],
                     "workspacePath": ws["cwd"],
                     "repoRoot": ws["repoRoot"],
                     "gitCommonDir": ws["gitCommonDir"],
                     "branch": ws["branch"],
                     "managedWorktree": ws["managedWorktree"],
+                    "wbId": wb_binding["wbId"] if wb_binding else None,
+                    "project": wb_binding["project"] if wb_binding else "",
+                    "extraEnv": wb_binding["extraEnv"] if wb_binding else None,
+                    "extraPaths": wb_binding["extraPaths"] if wb_binding else [],
+                    "rolePacket": wb_binding["rolePacket"] if wb_binding else None,
                     "sessionId": None,
                     "initialized": False,
                     "initialBrief": wbrief,
@@ -528,6 +602,8 @@ class SwarmManager:
                     workspace_path=ws["cwd"],
                     workspace_mode=ws["mode"],
                     branch=ws["branch"],
+                    wb_id=worker.get("wbId"),
+                    role_packet=worker.get("rolePacket"),
                     channels=self._worker_channels(swarm, wname),
                     fork_context=fork_context,
                     roster=self._active_roster(swarm, exclude_name=wname),
@@ -545,8 +621,11 @@ class SwarmManager:
                         "name": wname,
                         "state": worker["state"],
                         "model": worker["model"],
+                        "permissionMode": worker["permissionMode"],
                         "workspace": ws["mode"],
                         "workspacePath": ws["cwd"],
+                        **({"wbId": worker["wbId"]} if worker.get("wbId") else {}),
+                        **({"project": worker["project"]} if worker.get("project") else {}),
                         **({"branch": ws["branch"]} if ws["branch"] else {}),
                         "briefSeq": post["seq"],
                         "channels": self._worker_channels(swarm, wname),
@@ -727,6 +806,8 @@ class SwarmManager:
                         workspace_path=worker.get("workspacePath") or swarm.get("cwd") or "",
                         workspace_mode=worker.get("workspaceMode") or "inherit",
                         branch=worker.get("branch"),
+                        wb_id=worker.get("wbId"),
+                        role_packet=worker.get("rolePacket"),
                         channels=self._worker_channels(swarm, worker["name"]),
                         fork_context=worker.get("forkContext"),
                         roster=self._active_roster(swarm, exclude_name=worker["name"]),
@@ -901,6 +982,8 @@ class SwarmManager:
                             workspace_path=peer.get("workspacePath") or swarm.get("cwd") or "",
                             workspace_mode=peer.get("workspaceMode") or "inherit",
                             branch=peer.get("branch"),
+                            wb_id=peer.get("wbId"),
+                            role_packet=peer.get("rolePacket"),
                             channels=self._worker_channels(swarm, peer["name"]),
                             fork_context=peer.get("forkContext"),
                             roster=self._active_roster(swarm, exclude_name=peer["name"]),
@@ -947,6 +1030,8 @@ class SwarmManager:
                                 prompt=next_prompt,
                                 incoming_hop=int(pending.get("hop") or incoming_hop + 1),
                                 post_channel=target_ch,
+                                extra_env=worker.get("extraEnv"),
+                                extra_paths=worker.get("extraPaths"),
                             ),
                         )
                     else:
@@ -957,6 +1042,8 @@ class SwarmManager:
                                 prompt=next_prompt,
                                 incoming_hop=int(pending.get("hop") or incoming_hop + 1),
                                 post_channel=target_ch,
+                                extra_env=worker.get("extraEnv"),
+                                extra_paths=worker.get("extraPaths"),
                             ),
                         )
                         worker["runnerPid"] = pid
@@ -1052,6 +1139,8 @@ class SwarmManager:
                         "profile": w.get("profile") or "headless",
                         "workspace": w.get("workspaceMode") or "inherit",
                         "workspacePath": w.get("workspacePath") or "",
+                        **({"wbId": w["wbId"]} if w.get("wbId") else {}),
+                        **({"project": w["project"]} if w.get("project") else {}),
                         **({"branch": w["branch"]} if w.get("branch") else {}),
                         "channels": self._worker_channels(swarm, w["name"]),
                         "sessionId": w.get("sessionId"),
@@ -1153,6 +1242,8 @@ class SwarmManager:
                             workspace_path=worker.get("workspacePath") or swarm.get("cwd") or "",
                             workspace_mode=worker.get("workspaceMode") or "inherit",
                             branch=worker.get("branch"),
+                            wb_id=worker.get("wbId"),
+                            role_packet=worker.get("rolePacket"),
                             channels=self._worker_channels(swarm, worker["name"]),
                             fork_context=worker.get("forkContext"),
                         )
