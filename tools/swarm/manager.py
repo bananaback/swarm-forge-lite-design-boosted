@@ -106,6 +106,16 @@ def _pick_callsign(used: set[str]) -> str:
 LauncherFn = Callable[[str, str, str, dict[str, Any]], int | None]
 
 
+def _wakes_deferred() -> bool:
+    """True when the caller runs inside a worker's DSH turn/tool sandbox.
+
+    Peer runners spawned from inside a DSH tool call die when that tool call's
+    sandbox/cgroup is torn down, so wakes from a worker turn are queued for the
+    out-of-tree ticker (dispatch_pending_launches) instead of spawned directly.
+    """
+    return os.environ.get("SWARM_IN_WORKER_TURN") == "1"
+
+
 def _default_launcher(
     store: SwarmStore, swarm_id: str, worker_name: str, payload: dict[str, Any]
 ) -> int:
@@ -537,6 +547,17 @@ class SwarmManager:
             extra_env=worker.get("extraEnv"),
             extra_paths=worker.get("extraPaths"),
         )
+        if _wakes_deferred():
+            # Defer the spawn to the ticker process: writing the run payload and
+            # queueing the launch keeps the state machine identical (worker is
+            # "working" with runnerPid=None until the ticker spawns the runner).
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+            self.store.write_run_payload(run_id, payload)
+            queue = swarm.setdefault("launchQueue", [])
+            queue.append({"worker": worker["name"], "runId": run_id, "enqueuedAt": now_iso()})
+            worker["runnerPid"] = None
+            worker["launchQueuedAt"] = now_iso()
+            return
         try:
             pid = self._launch(swarm["id"], worker["name"], payload)
         except Exception as exc:
@@ -552,6 +573,71 @@ class SwarmManager:
                 pass
             raise
         worker["runnerPid"] = pid
+
+    def dispatch_pending_launches(self) -> dict[str, Any]:
+        """Spawn peer wakes deferred by worker-turn callers (run by the ticker).
+
+        The ticker is started by the coordinator/operator outside every worker's
+        DSH sandbox, so runners it spawns survive the triggering worker's turn
+        teardown.  Returns {"launched": [...], "failures": [...]}.
+        """
+        if not self.active_swarm_id:
+            return {"launched": [], "failures": []}
+        if _wakes_deferred():
+            return {"launched": [], "failures": [], "deferred": True}
+        launched: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
+        while True:
+            item: dict[str, Any] = {}
+            swarm_id = self.active_swarm_id
+            worker_name = run_id = ""
+            with self.store.locked():
+                swarm = self._load_locked()
+                queue = swarm.get("launchQueue") or []
+                if not queue:
+                    return {"launched": launched, "failures": failures}
+                raw = queue.pop(0)
+                item = raw if isinstance(raw, dict) else {}
+                swarm_id = str(swarm.get("id") or self.active_swarm_id)
+                worker_name = str(item.get("worker") or "")
+                run_id = str(item.get("runId") or "")
+                worker = swarm.get("workers", {}).get(worker_name)
+                if not worker or worker.get("state") == "killed" or not run_id:
+                    swarm["launchQueue"] = queue
+                    self.store.save_swarm(swarm)
+                    continue
+                worker["launchQueuedAt"] = now_iso()
+                swarm["launchQueue"] = queue
+                self.store.save_swarm(swarm)
+            try:
+                pid = spawn_detached_runner(self.store.home_dir, swarm_id, worker_name, run_id)
+            except Exception as exc:  # noqa: BLE001
+                failures.append({"worker": worker_name, "runId": run_id, "error": str(exc)})
+                try:
+                    record_failure(
+                        self.store, swarm_id, worker=worker_name,
+                        kind="runner_spawn_failed", error=f"{type(exc).__name__}: {exc}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                with self.store.locked():
+                    swarm = self._load_locked()
+                    worker = swarm.get("workers", {}).get(worker_name)
+                    if worker:
+                        worker["runnerPid"] = None
+                        worker["launchQueuedAt"] = None
+                        worker["state"] = "waiting"
+                        worker["lastError"] = f"runner_spawn_failed: {exc}"
+                    self.store.save_swarm(swarm)
+                continue
+            with self.store.locked():
+                swarm = self._load_locked()
+                worker = swarm.get("workers", {}).get(worker_name)
+                if worker:
+                    worker["runnerPid"] = pid
+                    worker["launchQueuedAt"] = None
+                self.store.save_swarm(swarm)
+            launched.append({"worker": worker_name, "runId": run_id, "pid": pid})
 
     def _resolve_workbench_binding(
         self,
@@ -1662,7 +1748,16 @@ class SwarmManager:
             if worker_state in {None, "killed"}:
                 results.append({"timerId": timer.get("id"), "worker": worker, "skipped": True, "reason": "worker-gone"})
                 continue
-            text = f"@{worker} [timer] {timer.get('message') or 'Timer fired: check your job and continue.'}"
+            message = str(timer.get("message") or "Timer fired: check your job and continue.")
+            # Only the timer's target should be woken: neutralize any other
+            # @mentions in the free-text message (e.g. a watchdog note saying
+            # "ping @knox" or an @all) so timer fires never cross-wake others.
+            message = re.sub(
+                r"@([A-Za-z0-9_#-]+)",
+                lambda m: m.group(0) if m.group(1).lower() == worker.lower() else m.group(1),
+                message,
+            )
+            text = f"@{worker} [timer] {message}"
             # The fire post is always authored by the dispatcher (coordinator),
             # never by the worker that scheduled the timer. post_message excludes
             # the author from mention targets, so a self-scheduled timer posted as

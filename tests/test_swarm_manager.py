@@ -984,3 +984,110 @@ def test_self_scheduled_wake_in_wakes_the_idle_worker(tmp_path: Path):
     posts = mgr.read_board(since=0, channel="*")["posts"]
     timer_post = next(p for p in posts if p["text"].startswith("@knox [timer] check queue progress"))
     assert timer_post["from"] == "coordinator"
+
+
+def test_timer_fire_does_not_cross_wake_other_mentions(tmp_path: Path):
+    """Watchdog timer text like 'ping @knox if needed' must not wake knox."""
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane")
+    mgr.add(name="sentinel", brief="Watcher")
+    for name in ("knox", "sentinel"):
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name=name,
+            result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+            incoming_hop=0,
+        )
+    launched.clear()
+    timer = mgr.schedule_wake(
+        "sentinel",
+        30,
+        message="verify timer for @knox; ping @knox if needed; @all",
+        channel="main",
+        from_name="sentinel",
+    )
+    due = datetime.fromisoformat(timer["dueAt"].replace("Z", "+00:00"))
+    fired = mgr.dispatch_timers(now=due + timedelta(seconds=1))
+    res = fired["results"][0]
+    assert res["woken"] == ["sentinel"] and res["queued"] == []
+    assert launched == ["sentinel"]
+    posts = mgr.read_board(since=0, channel="*")["posts"]
+    timer_post = next(p for p in posts if "[timer]" in p["text"] and "verify timer" in p["text"])
+    assert timer_post["mentions"]["users"] == ["sentinel"]
+    assert timer_post["mentions"]["all"] is False
+    assert "@knox" not in timer_post["text"] and "@all" not in timer_post["text"]
+    assert "knox" in timer_post["text"]
+    assert store.load_swarm(sid, normalize=False)["workers"]["knox"].get("pendingWake") is None
+
+
+def test_worker_turn_wake_defers_to_launch_queue_and_ticker_drains(tmp_path: Path, monkeypatch):
+    """A peer wake posted from inside a worker turn must not spawn in that scope.
+
+    The runner is queued in swarm['launchQueue'] and spawned by the ticker's
+    dispatch_pending_launches() outside the triggering DSH sandbox.
+    """
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="Own A")
+    mgr.add(name="w2", brief="Own B")
+    for name in ("w1", "w2"):
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name=name,
+            result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+            incoming_hop=0,
+        )
+    launched.clear()
+
+    # Ticker drain spawns a detached runner; stub that spawn for the test.
+    import swarm.manager as manager_mod
+
+    def fake_detached_spawn(home_dir, swarm_id, worker_name, run_id):
+        launched.append((worker_name, run_id))
+        return os.getpid()
+
+    monkeypatch.setattr(manager_mod, "spawn_detached_runner", fake_detached_spawn)
+    monkeypatch.setenv("SWARM_IN_WORKER_TURN", "1")
+    mgr.post_message(text="@w2 wake from a mid-turn post", from_name="w1", channel="main")
+    # No runner spawned inside the worker turn; queued for the ticker instead.
+    assert launched == []
+    swarm = store.load_swarm(sid, normalize=False)
+    q = swarm["launchQueue"]
+    assert len(q) == 1 and q[0]["worker"] == "w2"
+    w2 = swarm["workers"]["w2"]
+    assert w2["state"] == "working" and w2["runnerPid"] is None and w2["launchQueuedAt"]
+    assert store.read_run_payload(q[0]["runId"]) is not None
+
+    # A status/watch read must not normalize the queued worker to stopped.
+    probe = store.load_swarm(sid, normalize=False)
+    normalize_stale_workers(probe)
+    assert probe["workers"]["w2"]["state"] == "working"
+
+    # A worker-turn caller cannot drain its own queue.
+    assert mgr.dispatch_pending_launches().get("deferred") is True
+    assert launched == []
+
+    # Ticker context (no marker) drains it and spawns the runner.
+    monkeypatch.delenv("SWARM_IN_WORKER_TURN")
+    out = mgr.dispatch_pending_launches()
+    assert out["launched"] == [{"worker": "w2", "runId": q[0]["runId"], "pid": os.getpid()}]
+    assert launched == [("w2", q[0]["runId"])]
+    swarm = store.load_swarm(sid, normalize=False)
+    w2 = swarm["workers"]["w2"]
+    assert w2["runnerPid"] == os.getpid() and w2["launchQueuedAt"] is None
+    assert swarm.get("launchQueue") == []

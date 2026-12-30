@@ -241,6 +241,30 @@ The swarm layer prevents those turns **before DSH is launched**:
   long-running watcher whose session grew before quiet-ticker was enabled, or
   after any unusually chatty incident.
 
+### 3.1.2. Safe Wake Spawning (Silent-Death Fix)
+
+`runner.py` marks every worker's DSH child with `SWARM_IN_WORKER_TURN=1`. A
+mid-turn CLI post from a worker (`sf swarm post ...`) runs inside that worker's
+transient systemd scope (`dsh-subprocess-<worker-dsh-pid>-*.scope`); spawning a
+peer runner there with `start_new_session=True` does **not** escape the cgroup,
+and DSH disposes the scope at turn end — the peer runner + its DSH then die
+"silently" (`runner.log` start with no end line; DSH turn `aborted/disposed`).
+Now `manager._wake_worker_locked()` checks `_wakes_deferred()` and, when inside
+a worker turn, only writes the run payload and appends
+`{worker, runId, enqueuedAt}` to `swarm["launchQueue"]`; the worker stays
+`working` with `runnerPid=None` + `launchQueuedAt`, and
+`normalize_stale_workers()` treats that as live. The out-of-tree
+`sf swarm ticker` calls `dispatch_pending_launches()` on every poll, spawns the
+queued runners from its persistent scope (logging
+`[ticker] launched @worker run=... pid=...`) and sets `runnerPid`; a spawn
+failure resets the worker to `waiting` + `lastError` and records
+`runner_spawn_failed`. Wakes from the ticker/timers, the watch/operator, and
+runner final auto-posts are already outside worker scopes and spawn directly.
+**The ticker must be running** for deferred wakes to launch; queued wakes stay
+visible in `swarm["launchQueue"]` instead of dying. This fixes the recurring
+silent wake-deaths (verified by milo's cgroup test: a plain `setsid` child of a
+DSH tool call dies at turn end, while a ticker-scope runner survives).
+
 ### 3.1. Mid-Turn Posts, Attribution & Timeouts
 
 - **Mid-turn board posts:** a worker can post while its turn is still running
@@ -301,6 +325,8 @@ worker). The timer fire post is always authored by **`coordinator`**, even when
 a worker scheduled its own wake-in (`createdBy` stays as metadata): the wake
 router drops a mention whose target is the post author, so a self-scheduled
 timer posted as `@self` would fire with `woken=[]` and never start a turn.
+Other `@mentions` inside the timer message are neutralized (only the timer's
+target wakes), so a watchdog note like "ping @knox" never cross-wakes knox.
 `--interval 0` on ticker disables watcher ticks (timers only).
 
 **Sticky GPU holds for remote jobs:** detached remote/GPU commands (`$KJ bg`,

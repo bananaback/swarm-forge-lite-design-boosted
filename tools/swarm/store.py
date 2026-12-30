@@ -74,6 +74,12 @@ def normalize_stale_workers(swarm: dict[str, Any]) -> bool:
         if not isinstance(worker, dict):
             continue
         if worker.get("state") == "working":
+            # A wake deferred by a worker-turn post is "working" with
+            # runnerPid=None until the ticker drains the launch queue; it is not
+            # stale. Keep it alive here or any status/watch read would flip it
+            # to stopped before the ticker spawns its runner.
+            if worker.get("launchQueuedAt"):
+                continue
             pid = worker.get("runnerPid")
             if not is_pid_alive(pid):
                 worker["state"] = "stopped"

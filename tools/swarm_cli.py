@@ -691,8 +691,19 @@ def main(argv: list[str] | None = None) -> int:
                             )
                 return fired
 
+            def _fire_launches(*, verbose: bool = True) -> dict[str, Any]:
+                launched = mgr.dispatch_pending_launches()
+                if verbose:
+                    for x in launched.get("launched", []):
+                        print(
+                            f"[ticker] launched @{x['worker']} run={x['runId']} pid={x['pid']}",
+                            flush=True,
+                        )
+                return launched
+
             if args.once:
                 fired = _fire_timers(verbose=False)
+                launches = _fire_launches(verbose=False)
                 res = _tick_once()
                 if res.get("skipped"):
                     why = "still working" if res.get("reason") == "working" else "no state change (no DSH turn)"
@@ -709,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
                 last_tick = 0.0
                 while True:
                     _fire_timers()
+                    _fire_launches()
                     now_m = time.monotonic()
                     if args.interval > 0 and now_m - last_tick >= args.interval:
                         last_tick = now_m

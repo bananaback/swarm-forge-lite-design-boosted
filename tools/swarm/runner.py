@@ -638,6 +638,11 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
                 # Convenience handles so workers can call the board CLI from any cwd.
                 merged_env.setdefault("SWARM_PACK", str(_TOOLS_DIR.parent))
                 merged_env.setdefault("SWARM_CLI", f"python3 {_TOOLS_DIR / 'sf.py'}")
+                # Wave-15 safe spawn: anything executed inside a worker's DSH
+                # turn (including mid-turn `sf swarm post`) must not spawn peer
+                # runners from this process tree; wakes are queued for the
+                # ticker to launch outside the triggering DSH/sandbox cgroup.
+                merged_env.setdefault("SWARM_IN_WORKER_TURN", "1")
                 extra_env = merged_env
                 add_dirs: list[str] = []
                 if worker.get("managedWorktree") and worker.get("gitCommonDir"):
