@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { agentColor } from "../../lib/boardMarkdown";
 import type {
   ChannelInfo,
@@ -37,11 +46,19 @@ interface BoardListProps {
   operator?: OperatorInfo | null;
   roles: Map<string, string>;
   onFetchPrompt: (worker: string, password: string) => Promise<PromptResponse>;
+  listRef?: RefObject<HTMLDivElement | null>;
 }
 
-const BoardList = memo(function BoardList({ posts, version, operator, roles, onFetchPrompt }: BoardListProps) {
+const BoardList = memo(function BoardList({
+  posts,
+  version,
+  operator,
+  roles,
+  onFetchPrompt,
+  listRef,
+}: BoardListProps) {
   return (
-    <div className="board-list" data-version={version}>
+    <div className="board-list" data-version={version} ref={listRef}>
       {posts.length === 0 ? (
         <div className="board-empty">No posts in this channel yet.</div>
       ) : (
@@ -76,11 +93,20 @@ export const Taskboard = memo(function Taskboard({
   onFetchPrompt,
 }: TaskboardProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const nearBottomRef = useRef(true);
+  const programmaticRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
   const [showJump, setShowJump] = useState(false);
   const lastCountRef = useRef(0);
   const [windowLimit, setWindowLimit] = useState(INITIAL_WINDOW);
-  const pendingScrollRef = useRef<{ height: number; top: number } | null>(null);
+  const anchorRef = useRef<{
+    lastHeight: number;
+    top: number;
+    firstSeq: number | null;
+    startedAt: number;
+  } | null>(null);
+  const anchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const visiblePosts = useMemo(() => {
     if (activeChannel === "*") return posts;
@@ -110,12 +136,30 @@ export const Taskboard = memo(function Taskboard({
   const scrollToBottom = useCallback((): void => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
     nearBottomRef.current = true;
     setShowJump(false);
+    programmaticRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    // content-visibility rows resolve over a few frames; retry until the
+    // measured scrollHeight settles, then release the onScroll guard.
+    let frames = 0;
+    const step = (): void => {
+      const node = scrollRef.current;
+      if (node) node.scrollTop = node.scrollHeight;
+      frames += 1;
+      if (frames < 5) {
+        scrollRafRef.current = requestAnimationFrame(step);
+      } else {
+        scrollRafRef.current = null;
+        programmaticRef.current = false;
+      }
+    };
+    scrollRafRef.current = requestAnimationFrame(step);
   }, []);
 
   const onScroll = useCallback((): void => {
+    if (programmaticRef.current) return;
     const el = scrollRef.current;
     if (!el) return;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 44;
@@ -123,27 +167,89 @@ export const Taskboard = memo(function Taskboard({
     setShowJump((prev) => (prev === !near ? prev : !near));
   }, []);
 
+  const clearAnchor = useCallback((): void => {
+    if (anchorTimerRef.current) {
+      clearTimeout(anchorTimerRef.current);
+      anchorTimerRef.current = null;
+    }
+    anchorRef.current = null;
+    programmaticRef.current = false;
+  }, []);
+
   const loadOlder = useCallback((): void => {
     const el = scrollRef.current;
-    if (el) pendingScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    if (!el) return;
+    if (anchorTimerRef.current) {
+      clearTimeout(anchorTimerRef.current);
+      anchorTimerRef.current = null;
+    }
+    anchorRef.current = {
+      lastHeight: el.scrollHeight,
+      top: el.scrollTop,
+      firstSeq: shownPosts[0]?.seq ?? null,
+      startedAt: Date.now(),
+    };
+    programmaticRef.current = true;
     setWindowLimit((limit) => Math.min(visiblePosts.length, limit + WINDOW_STEP));
-  }, [visiblePosts.length]);
+    // Fallback release; each ResizeObserver height change resets a short quiet
+    // timer so the anchor survives content-visibility rows settling.
+    anchorTimerRef.current = setTimeout(clearAnchor, 600);
+  }, [visiblePosts.length, shownPosts, clearAnchor]);
+
+  // Keep pinned-to-bottom when CV rows above resolve after mount/append, and
+  // keep the visual anchor while prepended "Load older" rows settle.
+  useEffect(() => {
+    const el = scrollRef.current;
+    const list = listRef.current;
+    if (!el || !list || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const anchor = anchorRef.current;
+      if (anchor) {
+        const h = el.scrollHeight;
+        if (h !== anchor.lastHeight) {
+          el.scrollTop += h - anchor.lastHeight;
+          anchor.lastHeight = h;
+          if (Date.now() - anchor.startedAt < 2000) {
+            if (anchorTimerRef.current) clearTimeout(anchorTimerRef.current);
+            anchorTimerRef.current = setTimeout(clearAnchor, 160);
+          }
+        }
+        return;
+      }
+      if (nearBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(list);
+    return () => ro.disconnect();
+  }, [clearAnchor]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+      clearAnchor();
+    };
+  }, [clearAnchor]);
 
   // Reset the tail window whenever the viewed channel changes.
   useEffect(() => {
+    clearAnchor();
     setWindowLimit(INITIAL_WINDOW);
     lastCountRef.current = 0;
     nearBottomRef.current = true;
     scrollToBottom();
-  }, [activeChannel, scrollToBottom]);
+  }, [activeChannel, scrollToBottom, clearAnchor]);
 
   // Prepending older posts must keep the visual position stable.
   useLayoutEffect(() => {
-    const pending = pendingScrollRef.current;
-    if (!pending) return;
-    pendingScrollRef.current = null;
+    const anchor = anchorRef.current;
+    if (!anchor) return;
+    const firstSeq = shownPosts[0]?.seq ?? null;
+    if (firstSeq === anchor.firstSeq) return;
     const el = scrollRef.current;
-    if (el) el.scrollTop = pending.top + (el.scrollHeight - pending.height);
+    if (!el) return;
+    const h = el.scrollHeight;
+    el.scrollTop = anchor.top + (h - anchor.lastHeight);
+    anchor.lastHeight = h;
+    anchor.firstSeq = firstSeq;
   }, [shownPosts]);
 
   // Initial snapshot: prev === 0 must scroll to the latest post (aria P0-1).
@@ -193,7 +299,14 @@ export const Taskboard = memo(function Taskboard({
           </button>
         </div>
       </div>
-      <div className="board-scroll" ref={scrollRef} onScroll={onScroll}>
+      <div
+        className="board-scroll"
+        ref={scrollRef}
+        onScroll={onScroll}
+        onWheel={clearAnchor}
+        onTouchStart={clearAnchor}
+        onPointerDown={clearAnchor}
+      >
         {hiddenCount > 0 ? (
           <div className="board-older-wrap">
             <button className="board-older-btn" type="button" onClick={loadOlder}>
@@ -207,6 +320,7 @@ export const Taskboard = memo(function Taskboard({
           operator={operator}
           roles={roles}
           onFetchPrompt={onFetchPrompt}
+          listRef={listRef}
         />
       </div>
       <button

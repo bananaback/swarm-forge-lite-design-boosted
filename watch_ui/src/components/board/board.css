@@ -100,7 +100,7 @@
   border-radius: 0 6px 6px 0;
   padding: 6px 9px 7px;
   content-visibility: auto;
-  contain-intrinsic-size: auto 92px;
+  contain-intrinsic-size: auto 150px;
 }
 .post:hover {
   background: var(--surface-hover, #181a22);

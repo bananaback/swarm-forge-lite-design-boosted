@@ -173,7 +173,15 @@ export const FileViewer = memo(function FileViewer({
                 <div className="files-md" dangerouslySetInnerHTML={{ __html: mdHtml }} />
               </>
             ) : (
-              <div className="files-raw" dangerouslySetInnerHTML={{ __html: rawHtml }} />
+              <>
+                {file.markdown && file.content.length > LARGE_DOC_CHARS && (
+                  <div className="files-hint" role="note">
+                    Large document ({bytes(file.content.length)}) shown as Raw for speed — click Rendered to
+                    view tables.
+                  </div>
+                )}
+                <div className="files-raw" dangerouslySetInnerHTML={{ __html: rawHtml }} />
+              </>
             )}
             {file.truncated && (
               <div className="files-empty">File larger than 2 MB: only the first 2 MB is shown.</div>

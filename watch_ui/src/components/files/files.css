@@ -452,7 +452,8 @@
 .files-md img { max-width: 100%; height: auto; }
 .files-md table {
   display: table;
-  width: 100%;
+  width: max-content;
+  max-width: none;
   border-collapse: collapse;
   margin: 0.7em 0;
   font-size: var(--fs-sm, 12px);

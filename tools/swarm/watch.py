@@ -85,6 +85,26 @@ def _parse_iso_ms(ts: Any) -> int | None:
         return None
 
 
+def _meta_signature(meta_obj: dict[str, Any]) -> str:
+    """Stable meta change-detection signature.
+
+    Excludes volatile fields (headSeq, heldSec, remainingSec) so post-only
+    writes while a slot is held or a timer is armed do not re-send ~25 KB
+    meta frames; the UI ticks held/remaining durations locally.  The wire
+    payload shape itself is unchanged.
+    """
+    volatile = {"heldSec", "remainingSec"}
+
+    def strip(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in value.items() if k not in volatile and k != "headSeq"}
+        if isinstance(value, list):
+            return [strip(v) for v in value]
+        return value
+
+    return json.dumps(strip(meta_obj), sort_keys=True)
+
+
 def _timers_view(raw: Any) -> list[dict[str, Any]]:
     now = datetime.now(timezone.utc)
     out: list[dict[str, Any]] = []
@@ -409,38 +429,53 @@ def _path_under_prefix(path: Path, prefix: Path) -> bool:
     return resolved_path == resolved_prefix or resolved_path.startswith(resolved_prefix + os.sep)
 
 
+def _swarm_cwd_fast(store: SwarmStore, swarm_id: str) -> str:
+    """Read only the swarm cwd (cheap) without loading/normalizing the board.
+
+    cwd is written near the top of the swarm JSON; scan a small prefix with a
+    JSON-aware regex and fall back to a full load only for unusual layouts.
+    """
+    if not swarm_id:
+        return ""
+    try:
+        with open(store.swarm_path(swarm_id), "rb") as fh:
+            chunk = fh.read(32768)
+        match = re.search(rb'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")', chunk)
+        if match:
+            try:
+                return str(json.loads(match.group(1).decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+    except OSError:
+        return ""
+    try:
+        raw = store.load_swarm(swarm_id, normalize=False)
+        return str((raw or {}).get("cwd") or "")
+    except Exception:
+        return ""
+
+
 def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, str]]:
     """Allowed roots + quick links for the read-only file browser.
 
-    Cached per watch server keyed by active swarm id, swarm-file (mtime_ns,
-    size), SWARM_FILES_ROOTS and home, so polling /api/file/stat does not
-    reload/normalize the full swarm JSON on every request.  A swarm switch or
-    any swarm write changes the key and refreshes the cache.
+    Cached per watch server keyed by active swarm id, its cwd (read cheaply),
+    SWARM_FILES_ROOTS and home, so polling /api/file/stat on an active board
+    does not reload/normalize the full swarm JSON on every post.  A swarm
+    switch or cwd change changes the key and refreshes the cache.
     """
     extra = (os.environ.get("SWARM_FILES_ROOTS") or "").strip()
     active_id = watch_state.get_active_swarm_id()
-    swarm_sig: tuple[int, int] = (0, 0)
-    if active_id:
-        try:
-            st = store.swarm_path(active_id).stat()
-            swarm_sig = (int(st.st_mtime_ns), int(st.st_size))
-        except OSError:
-            pass
+    cwd = _swarm_cwd_fast(store, active_id) if active_id else ""
     home_key = str(Path.home())
-    key = (active_id, swarm_sig, extra, home_key)
+    key = (active_id, cwd, extra, home_key)
     with watch_state._roots_cache_lock:
         cached = watch_state._roots_cache
         if cached is not None and cached[0] == key:
             return [dict(item) for item in cached[1]]
     home = Path(home_key).resolve()
     candidates: list[tuple[str, Path]] = []
-    try:
-        swarm = watch_state.get_swarm()
-        cwd = (swarm or {}).get("cwd")
-        if cwd:
-            candidates.append(("Swarm workspace", Path(str(cwd))))
-    except Exception:
-        pass
+    if cwd:
+        candidates.append(("Swarm workspace", Path(cwd)))
     candidates.extend(
         [
             ("dsh-lite repo", home / "repos" / "dsh-lite"),
@@ -995,7 +1030,7 @@ def create_watch_server(
                 initial = watch_state.get_swarm(swarm_id)
             if initial:
                 last_head_seq = int(initial["headSeq"])
-                last_meta_json = json.dumps(
+                last_meta_json = _meta_signature(
                     {
                         "workers": initial["workers"],
                         "channels": initial["channels"],
@@ -1003,8 +1038,8 @@ def create_watch_server(
                         "activity": initial.get("activity") or [],
                         "timers": initial.get("timers") or [],
                         "title": initial["title"],
-                    },
-                    sort_keys=True,
+                        "headSeq": initial["headSeq"],
+                    }
                 )
                 if not skip_snapshot:
                     if not self._sse_write("snapshot", initial):
@@ -1065,10 +1100,7 @@ def create_watch_server(
                             "title": snap["title"],
                             "headSeq": cur_head,
                         }
-                        meta_json = json.dumps(
-                            {k: v for k, v in meta_obj.items() if k != "headSeq"},
-                            sort_keys=True,
-                        )
+                        meta_json = _meta_signature(meta_obj)
                         sent_reset_snapshot = False
                         if cur_head < last_head_seq:
                             # Board reset/rewind (headSeq regressed): reset the

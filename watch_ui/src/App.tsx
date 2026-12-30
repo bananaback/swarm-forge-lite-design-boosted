@@ -108,19 +108,34 @@ export function App() {
   const openStreams = useCallback((swarm: string | null, worker: string | null): void => {
     boardStreamRef.current?.close();
     workerStreamRef.current?.close();
+    workerStreamRef.current = null;
     const epoch = watchStore.getEpoch();
     boardStreamRef.current = subscribeStream({
       swarm,
       worker: null,
       handlers: watchStore.handlersFor(epoch),
     });
+    // Defer the worker stream until a worker is actually selected (avoids a
+    // throwaway worker=null connection before the board snapshot picks one).
+    if (worker) {
+      workerStreamRef.current = subscribeStream({
+        swarm,
+        worker,
+        snapshot: false,
+        handlers: watchStore.workerHandlersFor(epoch),
+      });
+    }
+    streamEpochRef.current = epoch;
+  }, []);
+
+  const openWorkerStream = useCallback((swarm: string | null, worker: string, epoch: number): void => {
+    workerStreamRef.current?.close();
     workerStreamRef.current = subscribeStream({
       swarm,
-      worker: worker || null,
+      worker,
       snapshot: false,
       handlers: watchStore.workerHandlersFor(epoch),
     });
-    streamEpochRef.current = epoch;
   }, []);
 
   useEffect(() => {
@@ -194,8 +209,17 @@ export function App() {
     // Board stream stays on its swarm connection; swarm switches go through
     // resetSwarm() + openStreams() (fresh epoch). Only the worker stream is
     // retargeted on selection change (snapshot=0, no board snapshot).
-    workerStreamRef.current?.setTarget({ swarm: activeSwarm, worker });
-  }, [selectedWorker, swarmId, openStreams]);
+    if (!worker) {
+      workerStreamRef.current?.close();
+      workerStreamRef.current = null;
+      return;
+    }
+    if (workerStreamRef.current) {
+      workerStreamRef.current.setTarget({ swarm: activeSwarm, worker });
+    } else {
+      openWorkerStream(activeSwarm, worker, streamEpochRef.current);
+    }
+  }, [selectedWorker, swarmId, openStreams, openWorkerStream]);
 
   // Auto-widen the docked pane when Files becomes active; restore Stream width after.
   useEffect(() => {
