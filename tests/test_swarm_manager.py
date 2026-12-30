@@ -1157,3 +1157,54 @@ def test_add_posts_short_welcome_and_keeps_initial_prompt_operator_only(tmp_path
     assert "Welcome **guest**" in peer_prompt
     assert "TOP-SECRET" not in peer_prompt
     assert "<swarm_worker_protocol>" not in peer_prompt
+
+
+def test_new_worker_gets_bounded_onboarding_digest_then_only_deltas(tmp_path: Path):
+    """New agents get a one-time history digest; later wakes are incremental only."""
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="Existing lane")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w1",
+        result={"ok": True, "telemetry": {"sessionId": "s-w1", "finalText": "done start"}},
+        incoming_hop=0,
+    )
+    # Older milestone + a run of chatter; only recent posts should make the digest.
+    mgr.post_message(text="HISTORY-MILESTONE: @coordinator [done] old receipt", from_name="w1", channel="main")
+    for i in range(12):
+        mgr.post_message(text=f"CHAT-{i:02d}", from_name="w1", channel="main")
+
+    launched.clear()
+    mgr.add(name="w2", brief="New lane")
+    # The welcome post does not wake w1.
+    assert [name for name, _ in launched] == ["w2"]
+    initial = launched[-1][1]
+    assert "<room_history>" in initial and "One-time onboarding digest" in initial
+    assert "HISTORY-MILESTONE" in initial  # key milestone kept
+    assert "CHAT-11" in initial and "CHAT-02" in initial
+    assert "CHAT-00" not in initial and "CHAT-01" not in initial  # bounded recent window
+    assert "Welcome **w1**" not in initial  # system welcome/control posts excluded
+    assert "swarm read --since" in initial and "do not re-read the whole board" in initial
+    assert "ASSIGNMENT:" in initial and "New lane" in initial
+
+    # After onboarding, the next wake carries only new posts — no digest re-dump.
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w2",
+        result={"ok": True, "telemetry": {"sessionId": "s-w2", "finalText": "done w2"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    mgr.post_message(text="@w2 first real task", from_name="coordinator", channel="main")
+    wake = launched[-1][1]
+    assert "<room_history>" not in wake and "One-time onboarding digest" not in wake
+    assert "first real task" in wake
+    assert "CHAT-11" not in wake

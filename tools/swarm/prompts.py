@@ -86,6 +86,7 @@ def build_worker_initial_prompt(
     fork_context: str | None = None,
     roster: Iterable[Mapping[str, Any]] | None = None,
     resource_summary: str = "",
+    room_digest: str = "",
 ) -> str:
     ch_list = ", ".join(channels)
     role_suffix = f" (role: {role})" if role else ""
@@ -108,6 +109,9 @@ def build_worker_initial_prompt(
             "Commit your changes in this worktree before posting [done]."
         )
     lines.append("</worker_identity>")
+
+    if room_digest:
+        lines.extend(["", "<room_history>", room_digest.strip(), "</room_history>"])
 
     if role_packet:
         lines.extend(["", "<role_packet>", role_packet.strip(), "</role_packet>"])

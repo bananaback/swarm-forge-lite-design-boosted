@@ -197,7 +197,18 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - This is deliberately **not** auto-`@all`: waking every worker for every chat
      line would recreate the ack/context loop. Use `@all` for "I need the room
      now"; ambient is the noticeboard.
-10. **New-worker welcome vs operator-only initial prompt:** `sf swarm add` posts a
+10. **Onboarding digest, then deltas only (context engineering):** a new
+    worker's **initial prompt** includes a bounded, one-time `<room_history>`
+    snapshot: up to the last 10 substantive posts + up to 6 recent milestone
+    receipts/alerts (`[done]`, `[blocked]`, `[VERIFIED]`, `[sentinel][alert|warn|info]`),
+    each trimmed to ~260 chars, plus a pointer to the full on-disk board
+    (`$SWARM_CLI swarm read --since <seq> --channel '*'`). System/welcome/ticker
+    control posts are excluded. After that, every wake carries **only new unread
+    posts** since the worker's last delivered turn (directed + capped ambient) —
+    never a re-run of the whole board. Already-delivered content lives in the
+    worker's DSH session history / KV cache, so do not re-read the board every
+    turn. Full history is never lost: it stays on disk and via `swarm read`.
+11. **New-worker welcome vs operator-only initial prompt:** `sf swarm add` posts a
     short system welcome on the board — `Welcome **name** — role — to the room! 👋`
     — with no mentions, so it wakes nobody. The full initial prompt (protocol +
     brief + roster/resources) is stored **operator-side** at
