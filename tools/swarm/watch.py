@@ -246,8 +246,18 @@ _HTML_TEMPLATE = """<!doctype html>
   @media (max-width: 1500px) { .app { grid-template-columns: 180px 170px 170px 200px minmax(0, 1fr) 320px; } }
   @media (max-width: 1220px) { .app { grid-template-columns: 160px 150px 150px 180px minmax(0, 1fr) 280px; } }
   @media (max-width: 980px) { .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto auto 1fr 42vh; } }
+  /* Channels column collapses to a slim rail with a right-edge toggle (default collapsed). */
+  .app.channels-collapsed { grid-template-columns: 24px 190px 190px 220px minmax(0, 1fr) 340px; }
+  @media (max-width: 1500px) { .app.channels-collapsed { grid-template-columns: 24px 170px 170px 200px minmax(0, 1fr) 320px; } }
+  @media (max-width: 1220px) { .app.channels-collapsed { grid-template-columns: 24px 150px 150px 180px minmax(0, 1fr) 280px; } }
+  @media (max-width: 980px) { .app.channels-collapsed { grid-template-columns: 1fr; grid-template-rows: 26px auto auto auto 1fr 42vh; } }
+  .app.channels-collapsed .left-pane .pane-head,
+  .app.channels-collapsed .left-pane .pane-scroll { display: none; }
+  .app.channels-collapsed .left-pane { background: var(--inset); }
   .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--side-bg); position: relative; }
-  .left-pane { border-right: 1px solid var(--border); }
+  .left-pane { border-right: 1px solid var(--border); overflow: visible; }
+  .col-toggle { position: absolute; right: -9px; top: 50%; transform: translateY(-50%); width: 18px; height: 46px; z-index: 30; background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 6px; cursor: pointer; font-size: 14px; line-height: 1; display: flex; align-items: center; justify-content: center; padding: 0; }
+  .col-toggle:hover { color: var(--text); border-color: var(--text-3); background: var(--surface-hover); }
   .gpu-pane, .cpu-pane, .workers-pane { border-right: 1px solid var(--border); }
   .gpu-pane .pane-scroll, .cpu-pane .pane-scroll, .workers-pane .pane-scroll { padding: 8px; }
   .right-pane { border-left: 1px solid var(--border); }
@@ -408,6 +418,7 @@ _HTML_TEMPLATE = """<!doctype html>
       <div class="sec-label">Channels</div>
       <div id="channelList"></div>
     </div>
+    <button id="channelToggle" class="col-toggle" type="button" title="Show channels" aria-expanded="false">›</button>
   </aside>
   <aside class="pane gpu-pane">
     <div class="pane-head">
@@ -486,7 +497,7 @@ function stateDotColor(state) {
     default: return '#52525b'; // waiting / idle: deliberately grey, not an identity color
   }
 }
-const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '' };
+const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '', channelsCollapsed: (() => { try { const v = localStorage.getItem('swarm-channels-collapsed'); return v === null ? true : v === 'true'; } catch (e) { return true; } })() };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtTime = (iso) => { if (!iso) return ''; const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
@@ -703,6 +714,13 @@ wireAutoScroll('boardScroll', 'boardJumpBtn', 'boardAutoScroll');
 wireAutoScroll('streamScroll', 'streamJumpBtn', 'streamAutoScroll');
 $('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; connectStream(); };
 $('toggleKilled').onclick = () => { state.showKilled = !state.showKilled; renderSidebar(true); };
+function applyChannelCollapse() {
+  const app = document.querySelector('.app'); if (!app) return;
+  app.classList.toggle('channels-collapsed', !!state.channelsCollapsed);
+  const btn = $('channelToggle'); if (btn) { btn.textContent = state.channelsCollapsed ? '›' : '‹'; btn.title = state.channelsCollapsed ? 'Show channels' : 'Hide channels'; btn.setAttribute('aria-expanded', String(!state.channelsCollapsed)); }
+}
+applyChannelCollapse();
+$('channelToggle').onclick = () => { state.channelsCollapsed = !state.channelsCollapsed; try { localStorage.setItem('swarm-channels-collapsed', String(state.channelsCollapsed)); } catch (e) {} applyChannelCollapse(); };
 setInterval(() => { for (const el of document.querySelectorAll('[data-elapsed-since]')) el.textContent = fmtElapsed(el.dataset.elapsedSince); for (const el of document.querySelectorAll('[data-countdown-until]')) el.textContent = '⏱ '+fmtCountdown(el.dataset.countdownUntil); updateInspectorHeader(); }, 1000);
 setInterval(loadSwarms, 10000);
 loadSwarms().then(connectStream);

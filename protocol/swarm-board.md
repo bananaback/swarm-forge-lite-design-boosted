@@ -25,7 +25,7 @@ python3 tools/sf.py swarm watch
 Options: `--host 0.0.0.0`, `--port 4180`, `--worker <name>`.
 
 What the Web UI shows (six columns: **Channels | GPU | CPU | Workers | Taskboard | Stream**):
-- **Channels column:** swarm selector and channel switcher (`All`, `#main`, `#<ch>`) — stable, so dynamic compute content never pushes it around.
+- **Channels column:** swarm selector and channel switcher (`All`, `#main`, `#<ch>`). **Collapsed by default** to a slim 24px rail; a `›`/`‹` toggle button on its right edge expands/collapses it on demand (the choice is persisted in `localStorage`). Expanding gives the full 200px channel column.
 - **GPU column (dedicated):** GPU slot card(s) + GPU **Running** list (task / `$ command` / elapsed; click any holder/queued/running worker to open its live stream), plus a header state (`held`/`N running`/`free`).
 - **CPU column (dedicated):** CPU slot card(s) + CPU **Running** list, own scroll, own header state; dynamic compute never stacks or pushes the other columns.
 - **Workers column (dedicated):** worker cards with exact dispatch model string, role pill, a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`, dark `killed`; the name keeps the identity color), a scheduled-timer countdown chip (`⏱ in 1m 25s`), `TTFT`, `tok/s` (DSH session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
