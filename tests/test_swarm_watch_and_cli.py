@@ -616,3 +616,58 @@ def test_watch_emoji_picker_expanded_groups(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
+    """Read-only file browser: list/read endpoints, root + sensitive-path guards, UI entry."""
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    md = ws / "notes.md"
+    md.write_text("# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    prompt_dir = store.home_dir / "prompts" / "sw-test"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    (prompt_dir / "w1.initial.txt").write_text("private prompt", encoding="utf-8")
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'id="filesBtn"' in html and 'id="filesOverlay"' in html
+        assert "filesOpenOverlay" in html and "fRenderMd" in html and "Auto: off" in html
+
+        status, data = get(f"/api/files?path={ws}")
+        assert status == 200
+        names = {e["name"] for e in data["entries"]}
+        assert "notes.md" in names
+        assert ".env" not in names  # sensitive file hidden/denied
+        assert any(r["path"] == str(Path("/tmp").resolve()) for r in data["roots"])
+        assert data["path"] == str(ws.resolve())
+
+        status, data = get("/api/file?path=" + str(md))
+        assert status == 200 and data["markdown"] is True
+        assert "# Title" in data["content"] and data["binary"] is False
+
+        status, _ = get("/api/file?path=/etc/passwd")
+        assert status == 403
+        status, _ = get("/api/file?path=" + str(ws / ".env"))
+        assert status == 403
+        status, _ = get("/api/file?path=" + str(prompt_dir / "w1.initial.txt"))
+        assert status == 403
+        status, data = get("/api/files?path=" + str(ws / "missing"))
+        assert status == 400 and "error" in data
+    finally:
+        server.shutdown()
+        server.server_close()

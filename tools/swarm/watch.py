@@ -504,6 +504,61 @@ _HTML_TEMPLATE = """<!doctype html>
     box-shadow: 0 6px 24px rgba(0,0,0,0.6); display: none; z-index: 10;
   }
   .jump-btn.show { display: inline-flex; align-items: center; gap: 4px; }
+  .files-open-btn { background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 6px; padding: 4px 10px; font: inherit; font-size: 11.5px; cursor: pointer; flex-shrink: 0; }
+  .files-open-btn:hover { color: var(--text); background: var(--surface-hover); border-color: var(--text-3); }
+  .files-overlay { position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,0.68); display: none; align-items: center; justify-content: center; padding: 18px; }
+  .files-overlay.open { display: flex; }
+  .files-dialog { width: min(1480px, 100%); height: min(920px, 100%); background: var(--board-bg); border: 1px solid var(--border-hi); border-radius: 10px; box-shadow: 0 24px 70px rgba(0,0,0,0.75); display: flex; flex-direction: column; overflow: hidden; }
+  .files-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--border); background: var(--side-bg); flex-wrap: wrap; }
+  .files-head .files-title { font-size: 12.5px; font-weight: 600; letter-spacing: -0.01em; margin-right: 4px; }
+  .files-roots { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .files-root-btn, .files-tool-btn { background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 5px; padding: 3px 8px; font: inherit; font-size: 11px; cursor: pointer; }
+  .files-root-btn:hover, .files-tool-btn:hover { color: var(--text); background: var(--surface-hover); border-color: var(--text-3); }
+  .files-tool-btn.active { color: #09090b; background: var(--text); border-color: var(--text); }
+  .files-path { flex: 1 1 220px; min-width: 160px; background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 5px; padding: 3px 8px; font: inherit; font-size: 11px; outline: none; }
+  .files-path:focus { border-color: var(--text-3); color: var(--text); }
+  .files-close { background: transparent; border: 1px solid var(--border-hi); color: var(--text-2); border-radius: 5px; width: 26px; height: 26px; cursor: pointer; font-size: 14px; line-height: 1; }
+  .files-close:hover { color: var(--text); background: var(--surface-hover); }
+  .files-body { display: grid; grid-template-columns: 290px minmax(0, 1fr); flex: 1; min-height: 0; }
+  .files-tree { border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--side-bg); }
+  .files-tree-head { padding: 7px 9px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; align-items: center; }
+  .files-filter { flex: 1; min-width: 0; background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 5px; padding: 4px 7px; font: inherit; font-size: 11px; outline: none; }
+  .files-list { flex: 1; overflow-y: auto; padding: 5px; }
+  .files-row { display: flex; align-items: center; gap: 6px; padding: 4px 7px; border-radius: 5px; cursor: pointer; font-size: 11.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .files-row:hover { background: var(--surface-hover); color: var(--text); }
+  .files-row.active { background: var(--surface-hover); color: var(--text); }
+  .files-row .ic { flex-shrink: 0; font-size: 11px; }
+  .files-row .nm { overflow: hidden; text-overflow: ellipsis; }
+  .files-row .sz { margin-left: auto; color: var(--text-3); font-size: 10px; flex-shrink: 0; }
+  .files-view { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--board-bg); }
+  .files-view-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--side-bg); flex-wrap: wrap; }
+  .files-view-name { font-size: 12px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46%; }
+  .files-meta { font-size: 10.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .files-spacer { flex: 1; }
+  .files-view-body { flex: 1; overflow: auto; padding: 14px 18px; min-height: 0; }
+  .files-raw { margin: 0; padding: 0; background: transparent; color: var(--text); font-size: 11.5px; line-height: 1.65; white-space: pre; tab-size: 2; }
+  .files-raw .ln { color: var(--text-3); user-select: none; display: inline-block; width: 44px; text-align: right; padding-right: 12px; }
+  .files-md { font-size: 12.5px; line-height: 1.65; color: var(--text); max-width: 1180px; }
+  .files-md h1, .files-md h2, .files-md h3, .files-md h4 { margin: 18px 0 8px; line-height: 1.3; font-weight: 650; }
+  .files-md h1 { font-size: 21px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .files-md h2 { font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+  .files-md h3 { font-size: 13.5px; color: var(--text); }
+  .files-md p { margin: 7px 0; }
+  .files-md ul, .files-md ol { margin: 6px 0; padding-left: 22px; }
+  .files-md li { margin: 2px 0; }
+  .files-md code { background: var(--inset); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font-size: 11.5px; }
+  .files-md pre { background: var(--inset); border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; margin: 9px 0; }
+  .files-md pre code { border: none; padding: 0; background: transparent; }
+  .files-md blockquote { margin: 8px 0; padding: 2px 0 2px 10px; border-left: 3px solid var(--border-hi); color: var(--text-2); }
+  .files-md a { color: #60a5fa; }
+  .files-md table { border-collapse: collapse; margin: 9px 0; font-size: 11px; width: 100%; display: block; overflow-x: auto; }
+  .files-md th, .files-md td { border: 1px solid var(--border-hi); padding: 4px 7px; text-align: left; vertical-align: top; }
+  .files-md th { background: var(--surface); color: var(--text); font-weight: 600; white-space: nowrap; }
+  .files-md tr:nth-child(even) td { background: rgba(255,255,255,0.018); }
+  .files-md hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+  .files-empty { color: var(--text-3); font-size: 12px; padding: 16px 4px; }
+  .files-binary { color: var(--text-2); font-size: 12.5px; padding: 20px 6px; }
+  @media (max-width: 860px) { .files-body { grid-template-columns: 1fr; grid-template-rows: 220px minmax(0,1fr); } .files-tree { border-right: none; border-bottom: 1px solid var(--border); } }
 </style>
 </head>
 <body>
@@ -560,6 +615,7 @@ _HTML_TEMPLATE = """<!doctype html>
         <span id="swarmTitle" class="board-title">Connecting…</span>
       </div>
       <span id="boardStats" class="board-stats mono"></span>
+      <button id="filesBtn" class="files-open-btn" type="button" title="Browse and watch files (read-only)">📁 Files</button>
     </div>
     <div id="boardScroll" class="pane-scroll board-scroll"><div id="boardList"></div></div>
     <button id="boardJumpBtn" class="jump-btn">↓ Latest</button>
@@ -587,6 +643,39 @@ _HTML_TEMPLATE = """<!doctype html>
     <div id="streamScroll" class="pane-scroll"><div id="streamList"><div class="empty">Select a worker to stream live blocks.</div></div></div>
     <button id="streamJumpBtn" class="jump-btn">↓ Latest</button>
   </aside>
+</div>
+<div id="filesOverlay" class="files-overlay" role="dialog" aria-modal="true" aria-label="File browser">
+  <div class="files-dialog">
+    <div class="files-head">
+      <span class="files-title">📁 Files</span>
+      <div id="filesRoots" class="files-roots"></div>
+      <button id="filesMasterBtn" class="files-root-btn" type="button" title="Open docs/DSH_FEATURE_MASTER_LIST.md from dsh-lite repo">📄 Master List</button>
+      <input id="filesPath" class="files-path mono" type="text" spellcheck="false" autocomplete="off" aria-label="Current path" />
+      <button id="filesClose" class="files-close" type="button" title="Close (Esc)">✕</button>
+    </div>
+    <div class="files-body">
+      <div class="files-tree">
+        <div class="files-tree-head">
+          <input id="filesFilter" class="files-filter" type="text" placeholder="Filter this folder…" spellcheck="false" autocomplete="off" />
+          <button id="filesUp" class="files-tool-btn" type="button" title="Parent directory">↑ Up</button>
+        </div>
+        <div id="filesList" class="files-list"><div class="files-empty">Loading…</div></div>
+      </div>
+      <div class="files-view">
+        <div class="files-view-head">
+          <span id="filesViewName" class="files-view-name">Select a file</span>
+          <span id="filesMeta" class="files-meta mono"></span>
+          <span class="files-spacer"></span>
+          <button id="filesRendered" class="files-tool-btn" type="button" title="Markdown rendered view">Rendered</button>
+          <button id="filesRawBtn" class="files-tool-btn" type="button" title="Raw text view">Raw</button>
+          <button id="filesRefresh" class="files-tool-btn" type="button" title="Reload file">↻ Refresh</button>
+          <button id="filesAutoBtn" class="files-tool-btn" type="button" title="Auto-reload when file changes (2s)">Auto: off</button>
+          <button id="filesCopy" class="files-tool-btn" type="button" title="Copy file content">Copy</button>
+        </div>
+        <div id="filesBody" class="files-view-body"><div class="files-empty">Pick a file from the tree or a root shortcut above.</div></div>
+      </div>
+    </div>
+  </div>
 </div>
 <script>
 const DEFAULT_WORKER = __DEFAULT_WORKER__;
@@ -1143,7 +1232,148 @@ function wireAutoScroll(scrollId, btnId, key) {
   sc.addEventListener('scroll', () => { if (isNearBottom(sc)) { state[key]=true; btn.classList.remove('show'); } else { state[key]=false; btn.classList.add('show'); } });
   btn.onclick = () => { state[key]=true; sc.scrollTop = sc.scrollHeight; btn.classList.remove('show'); };
 }
+
+const fstate = { open: false, path: '', parent: null, roots: [], entries: [], selected: null, file: null, rendered: true, auto: false, timer: null, filter: '' };
+const fEsc = (s) => esc(s);
+const fmtBytes = (n) => { if (n == null) return ''; if (n < 1024) return n + ' B'; if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB'; return (n/1024/1024).toFixed(1) + ' MB'; };
+const fBase = (p) => String(p || '').split('/').pop() || p;
+function fInlineMd(raw) {
+  const codes = [];
+  let t = fEsc(String(raw || ''));
+  t = t.replace(/`([^`]+)`/g, (_, c) => { const i = codes.push('<code>' + c + '</code>') - 1; return '\\u0000C' + i + '\\u0000'; });
+  t = t.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+  t = t.replace(/\\[([^\\]]+)\\]\\((https?:[^)\\s]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return t.replace(/\\u0000C(\\d+)\\u0000/g, (_, i) => codes[Number(i)]);
+}
+function fTableRow(line) { return line.trim().replace(/^\\|/, '').replace(/\\|$/, '').split('|').map((c) => c.trim()); }
+function fRenderMd(text) {
+  const lines = String(text || '').split('\\n'); const out = []; let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\\s*```/.test(line)) {
+      const buf = []; i++;
+      while (i < lines.length && !/^\\s*```/.test(lines[i])) buf.push(lines[i++]);
+      i++; out.push('<pre><code>' + fEsc(buf.join('\\n')) + '</code></pre>'); continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && /^\\s*\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)+\\|?\\s*$/.test(lines[i + 1])) {
+      const head = fTableRow(line); i += 2; const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') { rows.push(fTableRow(lines[i])); i++; }
+      let html = '<table><thead><tr>' + head.map((c) => '<th>' + fInlineMd(c) + '</th>').join('') + '</tr></thead><tbody>';
+      for (const row of rows) html += '<tr>' + row.map((c) => '<td>' + fInlineMd(c) + '</td>').join('') + '</tr>';
+      out.push(html + '</tbody></table>'); continue;
+    }
+    const hm = /^(#{1,6})\\s+(.*)$/.exec(line);
+    if (hm) { const lv = hm[1].length; out.push('<h' + lv + '>' + fInlineMd(hm[2]) + '</h' + lv + '>'); i++; continue; }
+    if (/^\\s*([-*_])(\\s*\\1){2,}\\s*$/.test(line)) { out.push('<hr />'); i++; continue; }
+    if (/^\\s*>\\s?/.test(line)) { const buf = []; while (i < lines.length && /^\\s*>\\s?/.test(lines[i])) buf.push(lines[i++].replace(/^\\s*>\\s?/, '')); out.push('<blockquote>' + fInlineMd(buf.join(' ')) + '</blockquote>'); continue; }
+    if (/^\\s*[-*+]\\s+/.test(line)) { const items = []; while (i < lines.length && /^\\s*[-*+]\\s+/.test(lines[i])) items.push(lines[i++].replace(/^\\s*[-*+]\\s+/, '')); out.push('<ul>' + items.map((x) => '<li>' + fInlineMd(x) + '</li>').join('') + '</ul>'); continue; }
+    if (/^\\s*\\d+[.)]\\s+/.test(line)) { const items = []; while (i < lines.length && /^\\s*\\d+[.)]\\s+/.test(lines[i])) items.push(lines[i++].replace(/^\\s*\\d+[.)]\\s+/, '')); out.push('<ol>' + items.map((x) => '<li>' + fInlineMd(x) + '</li>').join('') + '</ol>'); continue; }
+    if (line.trim() === '') { i++; continue; }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() !== '' && !/^(#{1,6}\\s|\\s*```|\\s*>|\\s*[-*+]\\s+|\\s*\\d+[.)]\\s+)/.test(lines[i]) && !(lines[i].includes('|') && i + 1 < lines.length && /^\\s*\\|?\\s*:?-{2,}:?/.test(lines[i + 1]))) buf.push(lines[i++]);
+    out.push('<p>' + fInlineMd(buf.join(' ')) + '</p>');
+  }
+  return out.join('\\n');
+}
+function fMarkdownFile(name) { const l = String(name || '').toLowerCase(); return l.endsWith('.md') || l.endsWith('.markdown'); }
+function fRenderRaw(content) {
+  const lines = String(content || '').split('\\n'); const capped = lines.slice(0, 5000);
+  let html = '<pre class="files-raw">';
+  for (let i = 0; i < capped.length; i++) html += '<span class="ln">' + (i + 1) + '</span>' + fEsc(capped[i]) + (i < capped.length - 1 ? '\\n' : '');
+  html += '</pre>';
+  if (lines.length > 5000) html += '<div class="files-empty">… ' + (lines.length - 5000) + ' more lines (use Copy or Raw for full content)</div>';
+  return html;
+}
+function fRenderRoots() {
+  const el = $('filesRoots'); if (!el) return;
+  el.innerHTML = fstate.roots.map((r) => '<button class="files-root-btn" type="button" data-root="' + fEsc(r.path) + '" title="' + fEsc(r.path) + '">' + fEsc(r.name) + '</button>').join('');
+  el.querySelectorAll('[data-root]').forEach((b) => { b.onclick = () => void filesLoad(b.dataset.root); });
+}
+function fRenderList() {
+  const el = $('filesList'); if (!el) return;
+  const q = (fstate.filter || '').toLowerCase();
+  const rows = fstate.entries.filter((e) => !q || e.name.toLowerCase().includes(q));
+  if (!rows.length) { el.innerHTML = '<div class="files-empty">' + (fstate.entries.length ? 'No matches.' : 'Empty folder.') + '</div>'; return; }
+  el.innerHTML = rows.map((e) => '<div class="files-row' + (fstate.selected === e.path ? ' active' : '') + '" data-path="' + fEsc(e.path) + '" data-type="' + e.type + '" title="' + fEsc(e.path) + '"><span class="ic">' + (e.type === 'dir' ? '📁' : '📄') + '</span><span class="nm">' + fEsc(e.name) + '</span><span class="sz">' + (e.type === 'dir' ? '' : fmtBytes(e.size)) + '</span></div>').join('');
+  el.querySelectorAll('.files-row').forEach((row) => {
+    row.onclick = () => { const p = row.dataset.path; if (row.dataset.type === 'dir') void filesLoad(p); else void filesOpenFile(p); };
+  });
+}
+function fRenderView() {
+  const nameEl = $('filesViewName'); const metaEl = $('filesMeta'); const body = $('filesBody');
+  const f = fstate.file;
+  if (!f) { nameEl.textContent = 'Select a file'; metaEl.textContent = ''; body.innerHTML = '<div class="files-empty">Pick a file from the tree or a root shortcut above.</div>'; return; }
+  nameEl.textContent = f.name || fBase(f.path);
+  nameEl.title = f.path;
+  metaEl.textContent = fmtBytes(f.size) + ' · ' + (f.mtime ? new Date(f.mtime).toLocaleString() : '') + (f.truncated ? ' · truncated at 2 MB' : '') + (f.binary ? ' · binary' : '');
+  $('filesRendered').classList.toggle('active', !!f.markdown && fstate.rendered);
+  $('filesRawBtn').classList.toggle('active', !f.markdown || !fstate.rendered);
+  $('filesRendered').disabled = !f.markdown;
+  if (f.binary) { body.innerHTML = '<div class="files-binary">Binary file (' + fmtBytes(f.size) + ') — cannot display as text.</div>'; return; }
+  if (f.markdown && fstate.rendered) { body.innerHTML = '<div class="files-md">' + fRenderMd(f.content) + '</div>'; }
+  else { body.innerHTML = fRenderRaw(f.content); }
+  if (f.truncated) body.insertAdjacentHTML('beforeend', '<div class="files-empty">File larger than 2 MB: only the first 2 MB is shown.</div>');
+}
+async function filesLoad(path) {
+  try {
+    const res = await fetch('/api/files' + (path ? '?path=' + encodeURIComponent(path) : ''));
+    const data = await res.json();
+    if (!res.ok) { $('filesList').innerHTML = '<div class="files-empty">' + fEsc(data.error || 'Cannot list directory') + '</div>'; return; }
+    fstate.path = data.path; fstate.parent = data.parent; fstate.roots = data.roots || []; fstate.entries = data.entries || []; fstate.filter = '';
+    const filter = $('filesFilter'); if (filter) filter.value = '';
+    const pinput = $('filesPath'); if (pinput) pinput.value = fstate.path;
+    fRenderRoots(); fRenderList();
+    if (!fstate.file) fRenderView();
+  } catch (e) { $('filesList').innerHTML = '<div class="files-empty">Error: ' + fEsc(e && e.message ? e.message : e) + '</div>'; }
+}
+async function filesOpenFile(path, silent) {
+  try {
+    const res = await fetch('/api/file?path=' + encodeURIComponent(path));
+    const data = await res.json();
+    if (!res.ok) { if (!silent) { fstate.file = null; fRenderView(); $('filesBody').innerHTML = '<div class="files-empty">' + fEsc(data.error || 'Cannot read file') + '</div>'; } return; }
+    if (silent && fstate.file && fstate.file.path === data.path && fstate.file.mtimeMs === data.mtimeMs) return;
+    fstate.selected = path; fstate.file = data; fstate.rendered = !!data.markdown;
+    fRenderList(); fRenderView();
+    if (silent) $('filesMeta').textContent += ' · updated';
+  } catch (e) { if (!silent) $('filesBody').innerHTML = '<div class="files-empty">Error: ' + fEsc(e && e.message ? e.message : e) + '</div>'; }
+}
+async function filesRefreshCurrent() { if (fstate.selected) await filesOpenFile(fstate.selected); }
+function filesSetAuto(on) {
+  fstate.auto = on;
+  const btn = $('filesAutoBtn'); if (btn) { btn.textContent = 'Auto: ' + (on ? 'on' : 'off'); btn.classList.toggle('active', on); }
+  if (fstate.timer) { clearInterval(fstate.timer); fstate.timer = null; }
+  if (on) fstate.timer = setInterval(() => { if (fstate.open && fstate.selected && fstate.auto) void filesOpenFile(fstate.selected, true); }, 2000);
+}
+function filesOpenOverlay() {
+  fstate.open = true; $('filesOverlay').classList.add('open');
+  if (!fstate.roots.length) void filesLoad(fstate.selected ? fstate.path : ''); else fRenderRoots();
+  if (!fstate.file && fstate.selected) void filesOpenFile(fstate.selected);
+  const pinput = $('filesPath'); if (pinput) pinput.focus();
+}
+function filesCloseOverlay() {
+  fstate.open = false; $('filesOverlay').classList.remove('open');
+  if (fstate.timer) { clearInterval(fstate.timer); fstate.timer = null; }
+}
 wireAutoScroll('boardScroll', 'boardJumpBtn', 'boardAutoScroll');
+$('filesBtn').onclick = () => filesOpenOverlay();
+$('filesMasterBtn').onclick = async () => {
+  fstate.open = true; $('filesOverlay').classList.add('open');
+  await filesLoad('');
+  const root = (fstate.roots || []).find((r) => r.name === 'dsh-lite repo');
+  if (root) { await filesLoad(root.path + '/docs'); await filesOpenFile(root.path + '/docs/DSH_FEATURE_MASTER_LIST.md'); }
+};
+$('filesClose').onclick = () => filesCloseOverlay();
+$('filesOverlay').addEventListener('click', (e) => { if (e.target === $('filesOverlay')) filesCloseOverlay(); });
+$('filesPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); void filesLoad(e.target.value.trim()); } });
+$('filesFilter').addEventListener('input', (e) => { fstate.filter = e.target.value || ''; fRenderList(); });
+$('filesUp').onclick = () => { if (fstate.parent) void filesLoad(fstate.parent); };
+$('filesRendered').onclick = () => { if (fstate.file && fstate.file.markdown) { fstate.rendered = true; fRenderView(); } };
+$('filesRawBtn').onclick = () => { if (fstate.file) { fstate.rendered = false; fRenderView(); } };
+$('filesRefresh').onclick = () => void filesRefreshCurrent();
+$('filesAutoBtn').onclick = () => filesSetAuto(!fstate.auto);
+$('filesCopy').onclick = async () => { if (!fstate.file) return; const b = $('filesCopy'); const old = b.textContent; try { await navigator.clipboard.writeText(fstate.file.content || ''); b.textContent = 'Copied ✓'; } catch (e) { b.textContent = 'Copy failed'; } setTimeout(() => { b.textContent = old; }, 1200); };
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fstate.open) { e.preventDefault(); e.stopPropagation(); filesCloseOverlay(); } }, true);
+
 wireAutoScroll('streamScroll', 'streamJumpBtn', 'streamAutoScroll');
 $('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; state.composeChannel = ''; connectStream(); };
 $('toggleKilled').onclick = () => { state.showKilled = !state.showKilled; renderSidebar(true); };
@@ -1161,6 +1391,203 @@ loadSwarms().then(connectStream);
 </body>
 </html>
 """
+
+
+_FILE_SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".ssh", ".gnupg", ".aws", ".kube", ".dsh", ".dsh-lite",
+}
+_FILE_DENY_NAMES = {
+    ".git-credentials", ".credentials.yaml", ".credentials.yml", "credentials.json",
+    "id_rsa", "id_ed25519", ".env",
+}
+_FILE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, str]]:
+    """Allowed roots + quick links for the read-only file browser."""
+    home = Path.home().resolve()
+    candidates: list[tuple[str, Path]] = []
+    try:
+        swarm = watch_state.get_swarm()
+        cwd = (swarm or {}).get("cwd")
+        if cwd:
+            candidates.append(("Swarm workspace", Path(str(cwd))))
+    except Exception:
+        pass
+    candidates.extend(
+        [
+            ("dsh-lite repo", home / "repos" / "dsh-lite"),
+            ("DSH source", Path("/tmp/deepseek-harness")),
+            ("Home", home),
+            ("/tmp", Path("/tmp")),
+        ]
+    )
+    extra = (os.environ.get("SWARM_FILES_ROOTS") or "").strip()
+    if extra:
+        for raw in extra.split(os.pathsep):
+            if raw.strip():
+                candidates.append((Path(raw).name or raw, Path(raw.strip())))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for name, path in candidates:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved.is_dir() or str(resolved) in seen:
+            continue
+        seen.add(str(resolved))
+        out.append({"name": name, "path": str(resolved)})
+    return out
+
+
+def _file_denied(path: Path, store: SwarmStore) -> bool:
+    if any(part in _FILE_SKIP_DIRS for part in path.parts):
+        return True
+    if path.name in _FILE_DENY_NAMES:
+        return True
+    deny_prefixes = [
+        store.home_dir / "prompts",
+        Path.home() / ".config" / "swarmforge",
+        Path.home() / ".dsh",
+        Path.home() / ".dsh-lite",
+    ]
+    for prefix in deny_prefixes:
+        try:
+            path.relative_to(prefix.resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+def _resolve_file_path(raw: str, roots: list[dict[str, str]], store: SwarmStore) -> tuple[Path | None, str | None]:
+    text = (raw or "").strip()
+    if not text:
+        return None, "path required"
+    try:
+        candidate = Path(text).expanduser().resolve()
+    except OSError as exc:
+        return None, f"invalid path: {exc}"
+    allowed = False
+    for root in roots:
+        try:
+            candidate.relative_to(Path(root["path"]).resolve())
+            allowed = True
+            break
+        except (ValueError, OSError):
+            continue
+    if not allowed:
+        return None, "path outside allowed roots"
+    if _file_denied(candidate, store):
+        return None, "path is restricted"
+    return candidate, None
+
+
+def _iso_mtime(st: os.stat_result) -> tuple[str, int]:
+    ms = int(st.st_mtime * 1000)
+    dt = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return dt, ms
+
+
+def _file_browser_list(raw_path: str, roots: list[dict[str, str]], store: SwarmStore) -> tuple[int, dict[str, Any]]:
+    target_raw = raw_path.strip()
+    if not target_raw:
+        target = Path(roots[0]["path"]) if roots else Path.home()
+        target = target.resolve()
+    else:
+        target, err = _resolve_file_path(target_raw, roots, store)
+        if err:
+            return 403 if "outside" in err or "restricted" in err else 400, {"error": err}
+    if not target.is_dir():
+        return 400, {"error": "not a directory"}
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    try:
+        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError as exc:
+        return 403, {"error": f"cannot list directory: {exc}"}
+    for child in children:
+        if child.name in _FILE_SKIP_DIRS or child.name in _FILE_DENY_NAMES:
+            continue
+        if _file_denied(child.resolve() if child.exists() else child, store):
+            continue
+        try:
+            st = child.stat()
+        except OSError:
+            continue
+        is_dir = child.is_dir()
+        mtime, _ = _iso_mtime(st)
+        entries.append(
+            {
+                "name": child.name,
+                "path": str(child),
+                "type": "dir" if is_dir else "file",
+                "size": None if is_dir else int(st.st_size),
+                "mtime": mtime,
+            }
+        )
+        if len(entries) >= 1000:
+            truncated = True
+            break
+    parent = None
+    if target.parent != target:
+        parent_resolved = target.parent.resolve()
+        for root in roots:
+            try:
+                parent_resolved.relative_to(Path(root["path"]).resolve())
+                parent = str(parent_resolved)
+                break
+            except (ValueError, OSError):
+                continue
+    return 200, {
+        "path": str(target),
+        "parent": parent,
+        "roots": roots,
+        "entries": entries,
+        "truncated": truncated,
+    }
+
+
+def _file_browser_read(raw_path: str, roots: list[dict[str, str]], store: SwarmStore) -> tuple[int, dict[str, Any]]:
+    target, err = _resolve_file_path(raw_path, roots, store)
+    if err:
+        return 403 if "outside" in err or "restricted" in err else 400, {"error": err}
+    assert target is not None
+    if target.is_dir():
+        return 400, {"error": "path is a directory"}
+    if not target.is_file():
+        return 404, {"error": "file not found"}
+    try:
+        st = target.stat()
+        size = int(st.st_size)
+        with open(target, "rb") as fh:
+            raw = fh.read(_FILE_MAX_BYTES)
+    except OSError as exc:
+        return 403, {"error": f"cannot read file: {exc}"}
+    mtime, mtime_ms = _iso_mtime(st)
+    truncated = size > len(raw)
+    binary = b"\x00" in raw[:8192]
+    if not binary:
+        sample = raw[:8192]
+        if sample:
+            bad = sum(1 for b in sample if b < 9 or (13 < b < 32))
+            binary = bad / len(sample) > 0.10
+    lower = target.name.lower()
+    if binary:
+        return 200, {
+            "path": str(target), "name": target.name, "binary": True, "content": "",
+            "size": size, "mtime": mtime, "mtimeMs": mtime_ms, "truncated": truncated,
+            "markdown": False, "language": "",
+        }
+    content = raw.decode("utf-8", errors="replace")
+    ext = target.suffix.lower().lstrip(".")
+    return 200, {
+        "path": str(target), "name": target.name, "binary": False, "content": content,
+        "size": size, "mtime": mtime, "mtimeMs": mtime_ms, "truncated": truncated,
+        "markdown": lower.endswith((".md", ".markdown")), "language": ext,
+    }
 
 
 def _render_html(default_worker: str | None) -> bytes:
@@ -1533,6 +1960,18 @@ def create_watch_server(
                     self._send_json(404, {"error": str(exc)})
                     return
                 self._send_json(200, report)
+                return
+
+            if route == "/api/files":
+                roots = _file_roots(store, watch_state)
+                status, data = _file_browser_list((qs.get("path") or [""])[0], roots, store)
+                self._send_json(status, data)
+                return
+
+            if route == "/api/file":
+                roots = _file_roots(store, watch_state)
+                status, data = _file_browser_read((qs.get("path") or [""])[0], roots, store)
+                self._send_json(status, data)
                 return
 
             if route == "/api/stream":
