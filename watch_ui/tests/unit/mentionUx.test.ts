@@ -215,6 +215,11 @@ describe("operator message highlights (#1843)", () => {
     expect(operatorPostHighlight("aria", "# @Vo Trong Tin heading", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "1. @Vo Trong Tin numbered", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "> - @Vo Trong Tin nested", operator)).toBe("addressed");
+    // Replies opening with another mention then the operator (#1811/#1840 style).
+    expect(operatorPostHighlight("aria", "@orion @Vo Trong Tin — reply", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@orion, @operator hi", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@Vo Trong Tin. Done", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@operator. Next sentence", operator)).toBe("addressed");
     // Multiline: any line starting with the mention counts.
     expect(operatorPostHighlight("aria", "first line\n@Vo Trong Tin second line", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "hello", operator)).toBeNull();
@@ -237,11 +242,15 @@ describe("operator message highlights (#1843)", () => {
     expect(operatorPostHighlight("aria", "ping @Vo Trong Tin please", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "cc @operator for review", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "(see @Vo Trong Tin)", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@orion — prose about @Vo Trong Tin later", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@orion @all — review text mentioning @Vo Trong Tin", operator)).toBeNull();
     // Line-leading extended/partial/email forms still must not match.
     expect(operatorPostHighlight("aria", "@Vo Trong Tin2 hi", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@Vo Trong Tin_2 hi", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "a@Vo Trong Tin hi", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "a@operator.example hi", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@operator.example hi", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@Vo Trong Tin2 @orion", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@Vo Trong hi", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "Vo Trong Tin said hi", operator)).toBeNull();
   });

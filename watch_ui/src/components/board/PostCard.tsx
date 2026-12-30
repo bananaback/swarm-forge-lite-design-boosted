@@ -32,15 +32,19 @@ function stripCodeAndUrls(text: string): string {
 }
 
 const LINE_PREFIX = /^(?:\s*(?:[>#*+\-]+|\d+[.)])\s*)*\s*/;
+const LEADING_MENTION = /^@[A-Za-z0-9][A-Za-z0-9_-]*/;
+const LEADING_SEPARATOR = /^[\s,;&/]+/;
 
 /**
  * Classify a post for operator highlights (#1843):
  *  - "own": the post author is the operator (`from === operator.name`)
  *  - "addressed": a line (after optional whitespace / markdown quote, bullet
- *    or heading markers) BEGINS with `@<operator.name>` (case-insensitive,
- *    spaces allowed) or the `@operator` fallback. Inline mentions in prose
- *    (e.g. examples, review text) do not count, and boundary guards keep
- *    `@Vo Trong Tin2` / `a@Vo Trong Tin` from matching.
+ *    or heading markers) OPENS with a run of @mentions that includes
+ *    `@<operator.name>` (case-insensitive, spaces allowed) or the `@operator`
+ *    fallback — e.g. `@Vo Trong Tin — …` or `@orion @Vo Trong Tin — …`.
+ *    Inline mentions later in prose (examples, review text) do not count,
+ *    and boundary guards keep `@Vo Trong Tin2` / `a@Vo Trong Tin` /
+ *    `@operator.example` from matching.
  */
 export function operatorPostHighlight(
   from: string,
@@ -56,13 +60,18 @@ export function operatorPostHighlight(
   if (name) candidates.add(name);
   candidates.add("operator");
   const patterns = Array.from(candidates, (candidate) =>
-    new RegExp(`^@${escapeRegExp(candidate)}(?![A-Za-z0-9_-])`, "iu"),
+    new RegExp(`^@${escapeRegExp(candidate)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`, "iu"),
   );
   for (const line of body.split("\n")) {
-    const lead = line.replace(LINE_PREFIX, "");
-    if (!lead.startsWith("@")) continue;
-    for (const re of patterns) {
-      if (re.test(lead)) return "addressed";
+    let lead = line.replace(LINE_PREFIX, "");
+    // Only the leading run of @mentions counts (e.g. "@orion @Vo Trong Tin —").
+    while (lead.startsWith("@")) {
+      for (const re of patterns) {
+        if (re.test(lead)) return "addressed";
+      }
+      const token = LEADING_MENTION.exec(lead);
+      if (!token) break;
+      lead = lead.slice(token[0].length).replace(LEADING_SEPARATOR, "");
     }
   }
   return null;

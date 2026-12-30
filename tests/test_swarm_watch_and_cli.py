@@ -395,6 +395,9 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
         assert "you-badge" in src and "to-you-badge" in src
         # #1951/#1954: "to you" only for line-start mentions; code/URL quotes ignored.
         assert "operatorPostHighlight" in src and "stripCodeAndUrls" in src and "LINE_PREFIX" in src
+        # #1980/#1984: leading mention runs + green addressed highlight (#1962).
+        assert "LEADING_MENTION" in src and "LEADING_SEPARATOR" in src
+        assert "#4ade80" in src and "rgba(74, 222, 128" in src
         assert "sendPost" in src and "/api/post" in src
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
