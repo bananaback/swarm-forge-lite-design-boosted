@@ -420,8 +420,10 @@ _HTML_TEMPLATE = """<!doctype html>
   .compose-send:disabled { opacity: 0.45; cursor: default; }
   .compose-emoji { background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 7px; width: 36px; height: 36px; padding: 0; font: inherit; font-size: 16px; line-height: 1; cursor: pointer; flex-shrink: 0; }
   .compose-emoji:hover, .compose-emoji[aria-expanded="true"] { background: var(--surface-hover); }
-  .emoji-menu { position: absolute; right: max(14px, calc(50% - 410px)); bottom: calc(100% + 6px); display: none; grid-template-columns: repeat(8, 32px); gap: 2px; padding: 8px; background: var(--surface); border: 1px solid var(--border-hi); border-radius: 9px; box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 61; }
+  .emoji-menu { position: absolute; right: max(14px, calc(50% - 410px)); bottom: calc(100% + 6px); display: none; grid-template-columns: repeat(8, 32px); gap: 2px; padding: 8px; width: 300px; max-width: calc(100vw - 28px); max-height: 240px; overflow-y: auto; overscroll-behavior: contain; align-content: start; background: var(--surface); border: 1px solid var(--border-hi); border-radius: 9px; box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 61; }
   .emoji-menu.open { display: grid; }
+  .emoji-label { grid-column: 1 / -1; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-3); padding: 6px 2px 0; text-align: left; }
+  .emoji-label:first-child { padding-top: 0; }
   .emoji-item { width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; background: transparent; border: none; border-radius: 6px; font: inherit; font-size: 17px; line-height: 1; cursor: pointer; }
   .emoji-item:hover, .emoji-item:focus { background: var(--surface-hover); outline: none; }
   .compose-hint { max-width: 820px; margin: 5px auto 0; font-size: 10px; color: var(--text-3); min-height: 12px; }
@@ -1011,7 +1013,16 @@ async function sendCompose() {
 }
 $('compose').onsubmit = (e) => { e.preventDefault(); sendCompose(); };
 $('composeChannel').onchange = (e) => { state.composeChannel = e.target.value; };
-const EMOJIS = ['😀','😂','😅','😊','😎','🤔','😭','😡','🥳','🤝','👍','👎','👏','🙏','🔥','✅','❌','⚠️','❤️','🕯️','🚀','🎉','💡','👀','🤖','🧠','🛠️','📌','🐛','💩','☕','🍕','🎯','⚡','🧪','📈','📉','🧹','🫡','😴'];
+const EMOJI_GROUPS = [
+  { label: "Favorites", emojis: ['😀','😂','😅','😊','😎','🤔','😭','😡','🥳','🤝','👍','👎','👏','🙏','🔥','✅','❌','⚠️','❤️','🕯️','🚀','🎉','💡','👀','🤖','🧠','🛠️','📌','🐛','💩','☕','🍕','🎯','⚡','🧪','📈','📉','🧹','🫡','😴'] },
+  { label: "Faces", emojis: ['😃','😄','😁','😆','😉','😋','😍','🥰','😘','😗','😙','😚','🙂','🙃','😐','😑','😶','😏','😒','🙄','😬','😮','😯','😲','😳','🥺','😦','😧','😨','😰','😥','😢','😱','😖','😣'] },
+  { label: "People & Gestures", emojis: ['👋','🤚','🖐️','✋','🖖','👌','🤌','🤏','✌️','🤞','🤟','🤘','🤙','👈','👉','👆','👇','☝️','✊','👊','🤛','🤜','💪','🦾','🦵','🦶','👂','👃','🧑‍💻','👨‍💻'] },
+  { label: "Work & Dev", emojis: ['💻','🖥️','⌨️','🖱️','🖨️','📱','📟','☎️','📞','📠','📡','🔋','🔌','🔍','🔎','🔧','🔨','⚙️','🧰','🧲','⚗️','🔬','🔭','🩺','📊','📋','📝','📖','📚','📁','📂','🗂️','🗃️','🗄️','📦','📫','📬','📭','📮','🏷️','💬','💭','🗯️','🗨️'] },
+  { label: "Nature & Weather", emojis: ['✨','🌟','⭐','🌙','🌛','🌜','☀️','🌤️','⛅','🌥️','☁️','🌦️','🌧️','⛈️','🌩️','🌨️','❄️','☃️','⛄','🌬️','💨','🌪️','🌫️','🌈','☔','☂️','💧','💦','🌊','🌋','🌍'] },
+  { label: "Food & Drink", emojis: ['🍎','🍏','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍈','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦'] },
+  { label: "Animals", emojis: ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🙈','🙉','🙊','🐒','🐔'] }
+];
+const EMOJIS = EMOJI_GROUPS.flatMap((g) => g.emojis);
 function closeEmojiMenu() {
   const menu = $('emojiMenu'); const btn = $('composeEmoji');
   if (menu) menu.classList.remove('open');
@@ -1025,15 +1036,19 @@ function insertEmoji(ch) {
   const pos = start + ch.length;
   el.focus();
   try { el.setSelectionRange(pos, pos); } catch (e) {}
-  autoGrowCompose(); closeEmojiMenu();
+  autoGrowCompose();
 }
 const composeEmojiBtn = $('composeEmoji');
 const composeEmojiMenu = $('emojiMenu');
 if (composeEmojiMenu) {
-  composeEmojiMenu.innerHTML = EMOJIS.map((e) => '<button class="emoji-item" type="button" data-emoji="'+e+'" aria-label="Insert '+e+'">'+e+'</button>').join('');
+  composeEmojiMenu.innerHTML = EMOJI_GROUPS.map((g) => '<div class="emoji-label">'+g.label+'</div>' + g.emojis.map((e) => '<button class="emoji-item" type="button" data-emoji="'+e+'" aria-label="Insert '+e+'">'+e+'</button>').join('')).join('');
 }
 if (composeEmojiBtn && composeEmojiMenu) {
   composeEmojiBtn.addEventListener('mousedown', (e) => { e.preventDefault(); });
+  composeEmojiMenu.addEventListener('mousedown', (e) => {
+    const item = e.target && e.target.closest ? e.target.closest('.emoji-item') : null;
+    if (item) e.preventDefault();
+  });
   composeEmojiBtn.addEventListener('click', (e) => {
     e.preventDefault(); e.stopPropagation();
     const open = composeEmojiMenu.classList.contains('open');

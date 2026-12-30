@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -571,6 +572,47 @@ def test_watch_compose_emoji_picker_markup(tmp_path: Path):
         assert "closeEmojiMenu" in html and "composeEmojiMenu.addEventListener('keydown'" in html
         assert "selectionStart" in html and "setSelectionRange" in html
         assert ".emoji-menu.open" in html and ".compose-emoji" in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_watch_emoji_picker_expanded_groups(tmp_path: Path):
+    """Emoji picker carries a larger, deduped, grouped set and a scrollable menu."""
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        m = re.search(r"const EMOJI_GROUPS = \[(.*?)\n\];", html, re.S)
+        assert m, "EMOJI_GROUPS array present"
+        groups = re.findall(r'label: "([^"]+)", emojis: \[(.*?)\]', m.group(1))
+        assert len(groups) == 7
+        labels = [label for label, _ in groups]
+        assert labels[0] == "Favorites"
+        emojis: list[str] = []
+        for _, arr in groups:
+            emojis.extend(re.findall(r"'([^']+)'", arr))
+        assert len(emojis) == 220
+        assert len(set(emojis)) == len(emojis), "no duplicate emojis"
+        # Original 40 emojis stay available in the first group.
+        orig = ['😀','😂','😅','😊','😎','🤔','😭','😡','🥳','🤝','👍','👎','👏','🙏','🔥','✅','❌','⚠️','❤️','🕯️','🚀','🎉','💡','👀','🤖','🧠','🛠️','📌','🐛','💩','☕','🍕','🎯','⚡','🧪','📈','📉','🧹','🫡','😴']
+        assert emojis[:40] == orig
+        # Menu is scrollable with group headings; insertion/handlers remain intact.
+        assert "max-height: 240px" in html and "overflow-y: auto" in html
+        assert ".emoji-label" in html and 'class="emoji-label"' in html
+        assert "EMOJI_GROUPS.map" in html and "insertEmoji" in html
+        # Picking an emoji keeps the picker open for multi-select; Escape/typing/outside click still close.
+        insert_fn = html[html.index("function insertEmoji(ch)"):html.index("const composeEmojiBtn")]
+        assert "closeEmojiMenu" not in insert_fn
+        assert "selectionStart" in insert_fn and "setSelectionRange" in insert_fn
+        assert "composeEmojiMenu.addEventListener('keydown'" in html
+        assert "composeEmojiMenu.addEventListener('mousedown'" in html
+        assert "document.addEventListener('click'" in html
     finally:
         server.shutdown()
         server.server_close()
