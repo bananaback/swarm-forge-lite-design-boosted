@@ -481,5 +481,7 @@ def format_resource_board(resources: Mapping[str, Any] | None) -> str:
         lines.append("running:")
         for a in activity:
             kind = str(a.get("kind") or "cpu").upper()
-            lines.append(f"- @{a['worker']} [{kind}] {a.get('task') or '(command)'}")
+            cmd = " ".join(str(a.get("command") or "").split())[:140]
+            suffix = f" — $ {cmd}" if cmd else ""
+            lines.append(f"- @{a['worker']} [{kind}] {a.get('task') or '(command)'}{suffix}")
     return "\n".join(lines)

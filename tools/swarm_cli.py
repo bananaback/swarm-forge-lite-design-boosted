@@ -227,6 +227,9 @@ def _format_activity(activity: list[dict[str, Any]] | None) -> list[str]:
         for a in activity:
             kind = str(a.get("kind") or "cpu").upper()
             lines.append(f"    - @{a.get('worker')} [{kind}] {a.get('task') or '(command)'}")
+            cmd = " ".join(str(a.get("command") or "").split())[:160]
+            if cmd:
+                lines.append(f"        $ {cmd}")
     return lines
 
 

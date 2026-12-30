@@ -142,6 +142,7 @@ def test_apply_json_event_tracks_active_commands_and_gpu() -> None:
     )
     assert tel["activeTools"]["c1"]["gpu"] is True
     assert tel["activeTools"]["c1"]["task"] == "Run baseline"
+    assert "nvidia-smi" in tel["activeTools"]["c1"]["command"]
     apply_json_event(
         tel,
         {
@@ -180,13 +181,14 @@ def test_activity_tracking_auto_gpu_hold_and_roster(tmp_path: Path) -> None:
 
     prog(
         "knox",
-        {"c1": {"tool": "bash", "task": "Run baseline", "gpu": True, "startedAt": "2026-12-30T10:00:00.000Z"}},
+        {"c1": {"tool": "bash", "task": "Run baseline", "command": "python3 kaggle_jup.py sh 'nvidia-smi'", "gpu": True, "startedAt": "2026-12-30T10:00:00.000Z"}},
     )
     st = mgr.status()
     gpu = next(r for r in st["resources"] if r["id"] == "gpu")
     assert gpu["holder"] == "knox" and gpu["autoHeld"] is True
     assert gpu["task"] == "Run baseline"
-    assert any(a["worker"] == "knox" and a["kind"] == "gpu" for a in st["activity"])
+    knox_act = next(a for a in st["activity"] if a["worker"] == "knox" and a["kind"] == "gpu")
+    assert "nvidia-smi" in knox_act["command"]
 
     prog(
         "vera",
@@ -199,6 +201,8 @@ def test_activity_tracking_auto_gpu_hold_and_roster(tmp_path: Path) -> None:
     board_txt = format_resource_board(snap["resources"])
     assert "running:" in board_txt
     assert "Grep kernels" in board_txt and "HELD by @knox" in board_txt
+    # The running lines expose the actual command so peers see what is executing.
+    assert "$ python3 kaggle_jup.py sh 'nvidia-smi'" in board_txt
     # CPU board is no longer empty while commands run.
     assert "BUSY (2 running" in board_txt
 

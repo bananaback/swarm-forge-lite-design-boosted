@@ -261,13 +261,20 @@ _HTML_TEMPLATE = """<!doctype html>
   .link-btn:hover { color: var(--text); }
   .res-card { padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 5px; }
   .act-head { font-size: 9.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); margin: 8px 4px 4px; }
-  .act-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px; cursor: pointer; font-size: 11px; }
+  .act-row { padding: 5px 6px; border-radius: 6px; cursor: pointer; font-size: 11px; }
   .act-row:hover { background: var(--surface-hover); }
+  .act-top { display: flex; align-items: center; gap: 6px; }
   .act-kind { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border-hi); color: var(--text-2); flex-shrink: 0; }
   .act-kind.gpu { color: #f59e0b; border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.08); }
   .act-worker { font-weight: 700; flex-shrink: 0; }
-  .act-task { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
-  .act-elapsed { color: var(--text-3); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .act-task { color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }
+  .act-cmd { color: var(--text-3); font-size: 10px; margin-top: 2px; white-space: pre-wrap; word-break: break-all; max-height: 48px; overflow: hidden; }
+  .act-elapsed { color: var(--text-3); font-variant-numeric: tabular-nums; flex-shrink: 0; margin-left: auto; }
+  .res-run { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+  .res-run-top { display: flex; align-items: center; gap: 6px; }
+  .res-run .res-holder { margin-top: 0; }
+  .res-run .res-task { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+  .res-cmd { margin-top: 2px; font-size: 10px; color: var(--text-3); white-space: pre-wrap; word-break: break-all; max-height: 44px; overflow: hidden; }
   .res-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .res-name { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--text-2); display: flex; align-items: center; gap: 5px; }
   .res-kind { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border-hi); color: var(--text-3); }
@@ -485,22 +492,34 @@ function renderSidebar(force=false) {
   const wc = s.workers.filter((w) => w.state === 'working').length;
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
   updateInspectorHeader();
-  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.since]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.command,a.since]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
   $('channelList').innerHTML = chans.map((name)=>'<button class="chan-btn '+(state.channel===name?'active':'')+'" data-ch="'+esc(name)+'"><span>'+esc(name==='*'?'All':'#'+name)+'</span><span class="muted-num">'+(counts[name]||0)+'</span></button>').join('');
   for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; renderSidebar(true); renderBoardFull(); };
   const resList = s.resources || [];
-  const runningCount = (s.activity || []).length;
+  const acts = s.activity || [];
+  const runningCount = acts.length;
+  const cmdLine = (a) => {
+    const cmd = String(a.command || '').replace(/\\s+/g, ' ').trim();
+    return cmd ? '<div class="act-cmd mono" title="'+esc(String(a.command||''))+'">$ '+esc(cmd)+'</div>' : '';
+  };
+  const runRows = (items) => items.map((a)=>{
+    const c = agentColor(a.worker); const k = a.kind || 'cpu';
+    return '<div class="res-run" data-pick-w="'+esc(a.worker)+'"><div class="res-run-top"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="res-holder" style="color:'+c+'"><span class="agent-dot" style="background:'+c+'"></span>@'+esc(a.worker)+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div><div class="res-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</div>'+cmdLine(a)+'</div>';
+  }).join('');
   $('resourceList').innerHTML = resList.map((r)=>{
     const held = Boolean(r.holder); const hc = held ? agentColor(r.holder) : ''; const q = Array.isArray(r.queue) ? r.queue : [];
     const cpuBusy = !held && r.id === 'cpu' && runningCount > 0;
     const qHtml = q.length ? '<div class="res-queue"><span>Queue:</span>'+q.map((item)=>{ const qc=agentColor(item.worker); const pr=item.priority&&item.priority!=='normal'?' ('+esc(item.priority)+')':''; return '<span class="res-qchip mono" data-pick-w="'+esc(item.worker)+'" style="color:'+qc+'">@'+esc(item.worker)+pr+'</span>'; }).join('')+'</div>' : '';
-    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(r.acquiredAt?' data-elapsed-since="'+esc(r.acquiredAt)+'"':'')+'>'+(r.acquiredAt?fmtElapsed(r.acquiredAt):'held')+'</span>':(cpuBusy?'<span class="res-held mono">'+runningCount+' RUNNING</span>':'<span class="res-free mono">FREE</span>'))+'</div>'+(held?'<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+(r.autoHeld?' <span class="muted-num">auto</span>':'')+'</div>'+(r.task?'<div class="res-task" title="'+esc(r.task)+'">'+esc(r.task)+'</div>':''):'')+qHtml+'</div>';
+    const runsHtml = cpuBusy ? runRows(acts.slice(0, 4)) + (runningCount > 4 ? '<div class="muted-num" style="padding:4px 6px">+'+(runningCount-4)+' more…</div>' : '') : '';
+    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(r.acquiredAt?' data-elapsed-since="'+esc(r.acquiredAt)+'"':'')+'>'+(r.acquiredAt?fmtElapsed(r.acquiredAt):'held')+'</span>':(cpuBusy?'<span class="res-held mono">'+runningCount+' RUNNING</span>':'<span class="res-free mono">FREE</span>'))+'</div>'+(held?'<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+(r.autoHeld?' <span class="muted-num">auto</span>':'')+'</div>'+(r.task?'<div class="res-task" title="'+esc(r.task)+'">'+esc(r.task)+'</div>':''):'')+runsHtml+qHtml+'</div>';
   }).join('') || '<div class="muted-num" style="padding:2px 4px">No slots</div>';
-  const acts = s.activity || [];
-  $('activityList').innerHTML = acts.length ? '<div class="act-head">Running</div>'+acts.map((a)=>{ const c=agentColor(a.worker); const k=(a.kind||'cpu'); return '<div class="act-row" data-pick-w="'+esc(a.worker)+'"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="act-worker" style="color:'+c+'">@'+esc(a.worker)+'</span><span class="act-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div>'; }).join('') : '';
+  $('activityList').innerHTML = acts.length ? '<div class="act-head">Running ('+acts.length+')</div>'+acts.map((a)=>{
+    const c = agentColor(a.worker); const k = a.kind || 'cpu';
+    return '<div class="act-row" data-pick-w="'+esc(a.worker)+'"><div class="act-top"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="act-worker" style="color:'+c+'">@'+esc(a.worker)+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div><div class="act-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</div>'+cmdLine(a)+'</div>';
+  }).join('') : '';
   for (const pick of document.querySelectorAll('#resourceList [data-pick-w], #activityList [data-pick-w]')) pick.onclick = () => { const t=pick.dataset.pickW; if (!t) return; if (state.selectedWorker!==t) { state.selectedWorker=t; state.streamAutoScroll=true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
   const killed = s.workers.filter((w)=>w.state==='killed');
   const shown = state.showKilled ? s.workers : s.workers.filter((w)=>w.state!=='killed');

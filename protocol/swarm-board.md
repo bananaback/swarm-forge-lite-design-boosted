@@ -203,6 +203,11 @@ every running command tool call is mirrored into `resources.activity` and shown
 as `running: @<worker> [GPU|CPU] <task>` in `<resource_board>`, `sf swarm
 status`, `sf swarm resource list`, and the Web UI's **Running** list. While any
 command runs the CPU slot reports `BUSY (N running: @...)` instead of `FREE`.
+Each running entry also carries the **actual command text** and its start time:
+the Web UI's CPU card lists `@worker [KIND]` + task + `$ <command>` + elapsed,
+and the Running list shows the same for every in-flight command (the CLI
+`status`/`resource list` and `<resource_board>` include a command preview too),
+so "CPU N RUNNING" is always explainable: who, what command, and for how long.
 Commands that look like GPU/Kaggle work (`kaggle_jup.py`, `nvidia-smi`, `nsys`,
 `bench_*`, `q4_server`, `build_oracle`, `build_wave15`, `run_ple_residency`,
 `matrix_*`, `remote_runner`, ...) auto-hold a free GPU slot for the turn

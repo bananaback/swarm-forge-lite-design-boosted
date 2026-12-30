@@ -66,6 +66,7 @@ def summarize_command(
     return {
         "tool": str(tool),
         "task": task[:120],
+        "command": command[:400],
         "gpu": any(hint in haystack for hint in GPU_TASK_HINTS),
         "startedAt": started_at or now_iso(),
     }

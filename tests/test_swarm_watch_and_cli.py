@@ -129,6 +129,7 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
                 "c1": {
                     "tool": "bash",
                     "task": "Run baseline",
+                    "command": "bash run_baseline.sh --all",
                     "gpu": True,
                     "startedAt": now_iso(),
                 }
@@ -180,7 +181,9 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             # JSONL alone must not fabricate telemetry: no DSH stats yet -> None.
             assert w1["ttftMs"] is None
             assert w1["tokPerSec"] is None
-            assert any(a["worker"] == "w1" and a["task"] == "Run baseline" for a in snap["activity"])
+            act = next(a for a in snap["activity"] if a["worker"] == "w1")
+            assert act["task"] == "Run baseline"
+            assert act["command"] == "bash run_baseline.sh --all"
             gpu = next(r for r in snap["resources"] if r["id"] == "gpu")
             assert gpu["holder"] == "w1" and gpu["autoHeld"] is True
 

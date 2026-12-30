@@ -317,6 +317,7 @@ class SwarmManager:
                         "worker": wname,
                         "kind": "gpu" if info.get("gpu") else "cpu",
                         "task": task[:120],
+                        "command": str(info.get("command") or "")[:400],
                         "since": str(info.get("startedAt") or now_iso()),
                         "callId": str(call_id),
                     }
