@@ -1663,9 +1663,13 @@ class SwarmManager:
                 results.append({"timerId": timer.get("id"), "worker": worker, "skipped": True, "reason": "worker-gone"})
                 continue
             text = f"@{worker} [timer] {timer.get('message') or 'Timer fired: check your job and continue.'}"
+            # The fire post is always authored by the dispatcher (coordinator),
+            # never by the worker that scheduled the timer. post_message excludes
+            # the author from mention targets, so a self-scheduled timer posted as
+            # "@self" would fire with woken=[]/queued=[] and never start a turn.
             res = self.post_message(
                 text=text,
-                from_name=str(timer.get("createdBy") or "coordinator"),
+                from_name="coordinator",
                 channel=str(timer.get("channel") or DEFAULT_CHANNEL),
                 hop=0,
             )

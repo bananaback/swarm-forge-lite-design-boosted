@@ -946,3 +946,41 @@ def test_wake_digest_includes_ambient_room_posts_once(tmp_path: Path):
     mgr.post_message(text="@w2 after tick", from_name="coordinator", channel="main")
     after_tick = launched[-1][1]
     assert "[tick]" not in after_tick.partition("[Ambient room posts")[2]
+
+
+def test_self_scheduled_wake_in_wakes_the_idle_worker(tmp_path: Path):
+    """Regression: a worker scheduling its own wake-in must actually be woken.
+
+    Timer fire posts used to be authored with the timer's createdBy (the worker
+    itself), and post_message excludes the author from mention targets, so idle
+    self-scheduled timers fired with woken=[]/queued=[] and started no turn.
+    """
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane")
+    # Finish the initial turn so knox is idle (waiting), like the live failure.
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s-knox", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    timer = mgr.schedule_wake("knox", 30, message="check queue progress", channel="main", from_name="knox")
+    due = datetime.fromisoformat(timer["dueAt"].replace("Z", "+00:00"))
+    fired = mgr.dispatch_timers(now=due + timedelta(seconds=1))
+    res = fired["results"][0]
+    assert res["woken"] == ["knox"] and res["queued"] == []
+    assert [name for name, _ in launched] == ["knox"]
+    assert "check queue progress" in launched[0][1]
+    assert "@knox [timer] check queue progress" in launched[0][1]
+    posts = mgr.read_board(since=0, channel="*")["posts"]
+    timer_post = next(p for p in posts if p["text"].startswith("@knox [timer] check queue progress"))
+    assert timer_post["from"] == "coordinator"

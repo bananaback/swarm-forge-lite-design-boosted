@@ -297,7 +297,11 @@ instead: `sf swarm wake-in <worker> <seconds> --message "<why>" [--channel]`
 state, show as a countdown chip on the worker card and in `sf swarm status` /
 `sf swarm timers` / `<swarm_roster>`-visible state, and `sf swarm ticker` fires
 due timers every 2s by posting `@worker [timer] ...` (waking or queueing the
-worker). `--interval 0` on ticker disables watcher ticks (timers only).
+worker). The timer fire post is always authored by **`coordinator`**, even when
+a worker scheduled its own wake-in (`createdBy` stays as metadata): the wake
+router drops a mention whose target is the post author, so a self-scheduled
+timer posted as `@self` would fire with `woken=[]` and never start a turn.
+`--interval 0` on ticker disables watcher ticks (timers only).
 
 **Sticky GPU holds for remote jobs:** detached remote/GPU commands (`$KJ bg`,
 `remote_runner`, `nohup`, `setsid`, `run_in_background`) mark the GPU activity
