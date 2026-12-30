@@ -523,7 +523,7 @@ def test_native_workbench_fusion_builder_verifier_and_kill_preserves_wb(tmp_path
     assert b_info["workspacePath"] == expected_workdir
     assert b_info["wbId"] == "wb-01"
     assert b_info["project"] == "demo"
-    assert b_info["permissionMode"] == "workspace-write"
+    assert b_info["permissionMode"] == "danger-full-access"
     # Verifier is auto-enforced read-only on the exact same MVCC worktree
     assert v_info["workspace"] == "workbench"
     assert v_info["workspacePath"] == expected_workdir
@@ -575,4 +575,3 @@ def test_auto_callsigns_and_high_entropy_voice_protocol(tmp_path: Path) -> None:
     assert "VOICE & HIGH-ENTROPY BANTER (TASK BOARD ONLY)" in STATIC_WORKER_PROTOCOL
     assert "NO HR/corporate robot voice" in STATIC_WORKER_PROTOCOL
     assert "profanity-free" in STATIC_WORKER_PROTOCOL
-

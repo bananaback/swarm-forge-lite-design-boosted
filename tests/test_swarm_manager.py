@@ -1217,11 +1217,11 @@ def test_new_worker_gets_full_room_history_once_then_only_deltas(tmp_path: Path)
 
 
 def test_worker_dispatch_grants_writable_live_pack(tmp_path: Path):
-    """Default room agents must be able to write the live room pack (not read-only).
+    """Default room agents dispatch with full access and can write the live pack.
 
-    DSH workspace-write only writes the cwd plus explicit --add-dir roots; the
-    pack is outside the worker cwd. The dispatch helper must grant the pack root
-    so a room-update owner can apply a tested patch and reload the room itself.
+    Default permission mode is now DSH danger-full-access (operator #1046);
+    the add-dir helper still grants the live pack root for explicit
+    workspace-write workers so a room-update owner can apply + reload itself.
     """
     add_dirs = build_worker_add_dirs(
         worker={"managedWorktree": False},
@@ -1234,4 +1234,4 @@ def test_worker_dispatch_grants_writable_live_pack(tmp_path: Path):
     mgr = SwarmManager(SwarmStore(tmp_path / "swarm2"), dsh_home=tmp_path / "no-dsh")
     mgr.add(name="roomlead", brief="room lead")
     internal = SwarmStore(tmp_path / "swarm2").load_swarm(mgr.active_swarm_id, normalize=False)
-    assert internal["workers"]["roomlead"]["permissionMode"] == "workspace-write"
+    assert internal["workers"]["roomlead"]["permissionMode"] == "danger-full-access"

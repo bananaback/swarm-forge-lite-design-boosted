@@ -87,7 +87,7 @@ def build_dsh_args(
     profile: str = "headless",
     patch_path: str | None = None,
     session_id: str | None = None,
-    permission_mode: str = "workspace-write",
+    permission_mode: str = "danger-full-access",
     add_dirs: Iterable[str] = (),
 ) -> list[str]:
     args = ["--profile", profile]
@@ -112,14 +112,16 @@ def build_worker_add_dirs(
     board_home: str | Path,
     dsh_home: str | Path,
 ) -> list[str]:
-    """Extra writable roots granted to a worker's DSH ``workspace-write`` turn.
+    """Extra writable roots granted to a worker's DSH turn.
 
     DSH's sandbox only writes the workspace/cwd plus explicit ``--add-dir``
     roots. The live room pack lives outside a worker's workspace, so without
     this grant the owner of a ``[room-update]`` can test a patch but cannot
     apply it or reload the room — the old hand-off to ``@coordinator`` (which
     is not a wakeable worker) stalled at the last step. Granting the pack root
-    here lets the owner finish the update itself.
+    here lets the owner finish the update itself. Kept even though the default
+    dispatch mode is now ``danger-full-access``, so explicit
+    ``--permission-mode workspace-write`` workers stay fully functional.
     """
     add_dirs: list[str] = []
     if worker.get("managedWorktree") and worker.get("gitCommonDir"):
@@ -286,7 +288,7 @@ def run_dsh_turn(
     profile: str = "headless",
     patch_path: str | None = None,
     session_id: str | None = None,
-    permission_mode: str = "workspace-write",
+    permission_mode: str = "danger-full-access",
     add_dirs: Iterable[str] = (),
     extra_env: dict[str, str] | None = None,
     extra_paths: Iterable[str] = (),
@@ -647,7 +649,7 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
                 profile = worker.get("profile") or "headless"
                 patch_path = worker.get("patchPath")
                 session_id = worker.get("sessionId")
-                permission_mode = worker.get("permissionMode") or "workspace-write"
+                permission_mode = worker.get("permissionMode") or "danger-full-access"
                 if extra_env is None and isinstance(worker.get("extraEnv"), dict):
                     extra_env = worker["extraEnv"]
                 if not extra_paths and isinstance(worker.get("extraPaths"), list):

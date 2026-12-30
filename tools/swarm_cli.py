@@ -132,8 +132,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--project", default="", help="SwarmForge project key (used with --wb for brief minting)")
     p_add.add_argument(
         "--permission-mode",
-        default="workspace-write",
-        help="dsh permission mode (read-only, workspace-write, danger-full-access)",
+        default="danger-full-access",
+        help="dsh permission mode (read-only, workspace-write, danger-full-access; default: danger-full-access)",
     )
     p_add.add_argument("--channel", action="append", default=[], help="channel to subscribe/post")
     p_add.add_argument("--n", type=int, default=1, help="spawn N identical workers (<name>-1..N)")

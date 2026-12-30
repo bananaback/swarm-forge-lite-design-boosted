@@ -116,13 +116,15 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
 - `--task "<slice>"` (repeatable) to shard slices across `<name>-1..K`.
 - `--fork <existing-worker>` to pass recent board context from another worker.
 - `--permission-mode read-only` (auto-applied for `verifier` / `test-reviewer` with `--wb`).
-- **Dispatch permission default:** room/coordinator workers are dispatched
-  `workspace-write`, **never read-only by default**. The runner grants the live
-  room pack root, the board home, DSH home, and (for managed worktrees) the git
-  common dir as writable `--add-dir` roots, so agents can post, apply tested
-  room-updates, and reload the room themselves. `--permission-mode read-only` is
-  an explicit opt-in; the only automatic read-only case is a TDD
-  `verifier` / `test-reviewer` bound with `--wb` (never a room/coordinator agent).
+- **Dispatch permission default:** room/coordinator workers are dispatched with
+  DSH `danger-full-access`, **never read-only by default** (full host access,
+  not sandboxed to the workspace; explicit `--permission-mode read-only` or
+  `workspace-write` still overrides). The runner also passes the live room pack
+  root, the board home, DSH home, and (for managed worktrees) the git common
+  dir as `--add-dir` roots for `workspace-write` workers, so agents can post,
+  apply tested room-updates, and reload the room themselves. The only automatic
+  read-only case is a TDD `verifier` / `test-reviewer` bound with `--wb`
+  (never a room/coordinator agent).
 
 ## 3. Communication, `@tag` Wake Delivery, Room Awareness & Brainstorming Rules
 

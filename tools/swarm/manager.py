@@ -858,7 +858,7 @@ class SwarmManager:
         wb_id: str | None = None,
         project: str | None = None,
         pack_root: Path | None = None,
-        permission_mode: str = "workspace-write",
+        permission_mode: str = "danger-full-access",
         channels: list[str] | None = None,
         n: int = 1,
         tasks: list[str] | None = None,
@@ -933,7 +933,7 @@ class SwarmManager:
                     project=project,
                     pack_root=pack_root,
                 )
-                if str(role or "").strip() in {"verifier", "test-reviewer"} and permission_mode == "workspace-write":
+                if str(role or "").strip() in {"verifier", "test-reviewer"} and permission_mode in {"workspace-write", "danger-full-access"}:
                     effective_permission = "read-only"
 
             for wname, wbrief in resolved_specs:
