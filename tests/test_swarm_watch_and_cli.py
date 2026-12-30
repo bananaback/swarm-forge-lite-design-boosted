@@ -334,6 +334,11 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
             html = resp.read().decode("utf-8")
             assert "composeInput" in html and "composeSend" in html and "composeChannel" in html
             assert "syncCompose" in html and "/api/post" in html
+            # Multi-line composer + @ mention autocomplete (fuzzy, Tab completes).
+            assert '<textarea id="composeInput"' in html
+            assert "mentionMenu" in html and "mention-item" in html
+            assert "fuzzyScore" in html and "acceptMention" in html
+            assert "Shift+Enter" in html
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
             snap = json.loads(resp.read())

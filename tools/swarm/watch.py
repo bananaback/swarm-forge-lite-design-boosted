@@ -364,19 +364,25 @@ _HTML_TEMPLATE = """<!doctype html>
   .board-title { font-size: 14px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .board-stats { font-size: 11.5px; color: var(--text-3); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .board-scroll { padding: 16px 20px 44px; }
-  .board-pane .jump-btn { bottom: 76px; }
-  .compose-wrap { border-top: 1px solid var(--border); background: var(--board-bg); padding: 8px 14px 9px; flex-shrink: 0; }
-  .compose-row { display: flex; align-items: center; gap: 6px; max-width: 820px; margin: 0 auto; }
-  .compose-channel { background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 6px; padding: 6px 5px; font-size: 11px; max-width: 88px; outline: none; }
-  .compose-input { flex: 1; min-width: 0; background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 7px; padding: 8px 10px; font: inherit; font-size: 12.5px; outline: none; }
+  .board-pane .jump-btn { bottom: calc(var(--compose-h, 76px) + 12px); }
+  .compose-wrap { position: relative; border-top: 1px solid var(--border); background: var(--board-bg); padding: 8px 14px 9px; flex-shrink: 0; }
+  .compose-row { display: flex; align-items: flex-end; gap: 6px; max-width: 820px; margin: 0 auto; }
+  .compose-channel { background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 6px; padding: 6px 5px; font-size: 11px; max-width: 88px; outline: none; height: 36px; flex-shrink: 0; }
+  .compose-input { flex: 1; min-width: 0; display: block; background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 7px; padding: 8px 10px; font: inherit; font-size: 12.5px; line-height: 1.45; outline: none; resize: none; min-height: 36px; max-height: 200px; overflow-y: hidden; }
   .compose-input:focus { border-color: var(--text-3); }
   .compose-input::placeholder { color: var(--text-3); }
-  .compose-send { background: var(--text); color: #09090b; border: none; border-radius: 7px; padding: 8px 13px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .compose-send { background: var(--text); color: #09090b; border: none; border-radius: 7px; padding: 0 13px; height: 36px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
   .compose-send:hover { opacity: 0.9; }
   .compose-send:disabled { opacity: 0.45; cursor: default; }
-  .compose-hint { max-width: 820px; margin: 5px auto 0; font-size: 10px; color: var(--text-3); }
-  .compose-hint:empty { display: none; }
+  .compose-hint { max-width: 820px; margin: 5px auto 0; font-size: 10px; color: var(--text-3); min-height: 12px; }
   .compose-hint.err { color: var(--err-red); }
+  .mention-menu { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 6px); width: min(820px, calc(100% - 28px)); max-height: 250px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border-hi); border-radius: 9px; padding: 4px; box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 60; display: none; }
+  .mention-menu.open { display: block; }
+  .mention-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 9px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .mention-item.active { background: var(--surface-hover); }
+  .mention-name { color: var(--text); font-weight: 600; white-space: nowrap; }
+  .mention-hint { color: var(--text-3); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mention-empty { color: var(--text-3); font-size: 11px; padding: 6px 9px; }
   .post {
     max-width: 820px; margin: 0 auto 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-hi);
     border-radius: 8px; background: var(--surface); padding: 13px 16px;
@@ -493,13 +499,14 @@ _HTML_TEMPLATE = """<!doctype html>
     </div>
     <div id="boardScroll" class="pane-scroll board-scroll"><div id="boardList"></div></div>
     <button id="boardJumpBtn" class="jump-btn">↓ Latest</button>
-    <div class="compose-wrap">
+    <div class="compose-wrap" id="composeWrap">
       <form id="compose" class="compose-row" autocomplete="off">
         <select id="composeChannel" class="compose-channel mono" title="Channel to post in"></select>
-        <input id="composeInput" class="compose-input" type="text" maxlength="4000" placeholder="Message the team…" aria-label="Message the team" />
+        <textarea id="composeInput" class="compose-input" rows="1" maxlength="4000" placeholder="Message the team…" aria-label="Message the team"></textarea>
         <button id="composeSend" class="compose-send" type="submit">Send</button>
       </form>
-      <div id="composeHint" class="compose-hint mono"></div>
+      <div id="composeHint" class="compose-hint mono">Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete)</div>
+      <div id="mentionMenu" class="mention-menu" role="listbox" aria-label="Mention suggestions"></div>
     </div>
   </main>
   <aside class="pane right-pane">
@@ -755,6 +762,12 @@ function roomDefaultChannel(s) {
   for (let i = posts.length - 1; i >= 0; i--) { if (names.includes(posts[i].channel)) return posts[i].channel; }
   return names[0] || 'main';
 }
+const COMPOSE_HELP = 'Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete)';
+let composeHintTimer = null;
+let composeMentionQuery = null;
+let composeMentionIndex = 0;
+let composeMentionItems = [];
+
 function syncCompose() {
   const s = state.swarm; if (!s) return;
   const op = s.operator || { name: 'operator', role: 'Operator' };
@@ -765,14 +778,116 @@ function syncCompose() {
   const want = names.includes(prev) ? prev : roomDefaultChannel(s);
   sel.value = want; state.composeChannel = want;
   const input = $('composeInput');
-  if (input) {
-    const mentions = (s.workers || []).filter((w) => w.state !== 'killed').map((w) => '@' + w.name);
-    input.placeholder = 'Message the team as ' + op.name + ' — ' + mentions.join(', ') + ', @all';
-  }
+  if (input) input.placeholder = 'Message the team as ' + op.name + ' — type @ to mention (Tab completes)';
+  const hint = $('composeHint');
+  if (hint && !hint.textContent.trim()) hint.textContent = COMPOSE_HELP;
 }
-function setComposeHint(text, isErr) {
+function autoGrowCompose() {
+  const el = $('composeInput'); if (!el) return;
+  el.style.height = 'auto';
+  const full = el.scrollHeight;
+  el.style.height = Math.min(Math.max(full, 36), 200) + 'px';
+  el.style.overflowY = full > 200 ? 'auto' : 'hidden';
+  updateComposeHeight();
+}
+function updateComposeHeight() {
+  const wrap = $('composeWrap'); const pane = document.querySelector('.board-pane');
+  if (wrap && pane) pane.style.setProperty('--compose-h', wrap.offsetHeight + 'px');
+}
+function setComposeHint(text, isErr, holdMs) {
   const el = $('composeHint'); if (!el) return;
   el.textContent = text || ''; el.classList.toggle('err', !!isErr);
+  if (composeHintTimer) { clearTimeout(composeHintTimer); composeHintTimer = null; }
+  if (holdMs !== 0) {
+    composeHintTimer = setTimeout(() => {
+      el.textContent = COMPOSE_HELP; el.classList.remove('err'); composeHintTimer = null; updateComposeHeight();
+    }, holdMs || 8000);
+  }
+  updateComposeHeight();
+}
+function mentionCandidates() {
+  const s = state.swarm; if (!s) return [];
+  const out = [];
+  const workers = (s.workers || []).filter((w) => w.state !== 'killed');
+  for (const w of workers) out.push({ value: w.name, kind: 'worker', hint: w.role || w.state || 'worker' });
+  const groups = {};
+  for (const w of workers) { const m = /^(.+)-(\\d+)$/.exec(w.name || ''); if (m) (groups[m[1]] = groups[m[1]] || []).push(w.name); }
+  for (const [g, members] of Object.entries(groups)) {
+    if (members.length >= 2 && !workers.some((w) => w.name === g)) out.push({ value: g, kind: 'group', hint: 'group · ' + members.join(', ') });
+  }
+  out.push({ value: 'all', kind: 'all', hint: 'wake every worker' });
+  return out;
+}
+function fuzzyScore(query, text) {
+  const q = String(query || '').toLowerCase(); const t = String(text || '').toLowerCase();
+  if (!q) return 0;
+  if (t.startsWith(q)) return 1000 - t.length;
+  const idx = t.indexOf(q);
+  if (idx >= 0) return 600 - idx * 10 - t.length;
+  let ti = 0, gaps = 0, first = -1;
+  for (let qi = 0; qi < q.length; qi++) {
+    const next = t.indexOf(q[qi], ti);
+    if (next < 0) return -1;
+    if (first < 0) first = next;
+    gaps += next - ti; ti = next + 1;
+  }
+  return 300 - gaps * 5 - first * 2 - t.length;
+}
+function filteredMentions(query) {
+  const scored = mentionCandidates().map((c, i) => ({ c, i, score: fuzzyScore(query, c.value) })).filter((x) => x.score >= 0);
+  scored.sort((a, b) => b.score - a.score || a.i - b.i || a.c.value.localeCompare(b.c.value));
+  return scored.map((x) => x.c);
+}
+function mentionContext() {
+  const el = $('composeInput'); if (!el) return null;
+  const caret = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+  const before = el.value.slice(0, caret);
+  const m = /(^|[\\s(])@([A-Za-z0-9_-]*)$/.exec(before);
+  if (!m) return null;
+  return { start: before.length - m[2].length - 1, end: caret, query: m[2] };
+}
+function closeMentionMenu() {
+  composeMentionItems = []; composeMentionQuery = null;
+  const menu = $('mentionMenu'); if (menu) { menu.classList.remove('open'); menu.innerHTML = ''; }
+}
+function moveMention(delta) {
+  if (!composeMentionItems.length) return;
+  composeMentionIndex = (composeMentionIndex + delta + composeMentionItems.length) % composeMentionItems.length;
+  const menu = $('mentionMenu'); if (!menu) return;
+  menu.querySelectorAll('.mention-item').forEach((el, i) => { el.classList.toggle('active', i === composeMentionIndex); el.setAttribute('aria-selected', String(i === composeMentionIndex)); });
+  const active = menu.querySelector('.mention-item.active'); if (active) active.scrollIntoView({ block: 'nearest' });
+}
+function updateMentionMenu() {
+  const el = $('composeInput'); const menu = $('mentionMenu'); if (!el || !menu) return;
+  const ctx = mentionContext();
+  if (!ctx) { closeMentionMenu(); return; }
+  if (ctx.query !== composeMentionQuery) { composeMentionIndex = 0; composeMentionQuery = ctx.query; }
+  const items = filteredMentions(ctx.query);
+  if (!items.length) {
+    composeMentionItems = [];
+    menu.innerHTML = '<div class="mention-empty">No matching agent</div>';
+    menu.classList.add('open');
+    return;
+  }
+  composeMentionItems = items.slice(0, 30);
+  if (composeMentionIndex >= composeMentionItems.length) composeMentionIndex = 0;
+  menu.innerHTML = composeMentionItems.map((c, i) => '<div class="mention-item'+(i === composeMentionIndex ? ' active' : '')+'" data-i="'+i+'" role="option" aria-selected="'+(i === composeMentionIndex)+'"><span class="mention-name mono">@'+esc(c.value)+'</span><span class="mention-hint">'+esc(c.hint || (c.kind === 'all' ? 'everyone' : 'agent'))+'</span></div>').join('');
+  menu.classList.add('open');
+  for (const item of menu.querySelectorAll('.mention-item')) item.addEventListener('mousedown', (ev) => { ev.preventDefault(); acceptMention(Number(item.dataset.i)); });
+  const active = menu.querySelector('.mention-item.active'); if (active) active.scrollIntoView({ block: 'nearest' });
+}
+function acceptMention(i) {
+  const el = $('composeInput'); if (!el) return;
+  const item = composeMentionItems[i]; const ctx = mentionContext();
+  if (!item || !ctx) { closeMentionMenu(); return; }
+  const before = el.value.slice(0, ctx.start);
+  const after = el.value.slice(ctx.end);
+  const insertion = '@' + item.value + ' ';
+  el.value = before + insertion + after;
+  const pos = (before + insertion).length;
+  el.setSelectionRange(pos, pos);
+  closeMentionMenu();
+  el.focus(); autoGrowCompose();
 }
 async function sendCompose() {
   const s = state.swarm; if (!s) return;
@@ -780,13 +895,14 @@ async function sendCompose() {
   if (!txt) { input?.focus(); return; }
   const ch = $('composeChannel')?.value || roomDefaultChannel(s);
   const btn = $('composeSend'); if (btn) btn.disabled = true;
-  setComposeHint('sending…');
+  setComposeHint('sending…', false, 0);
   try {
     const res = await fetch('/api/post', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ swarm: state.swarmId, channel: ch, text: txt }) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok || !data.post) { setComposeHint(data.error || ('send failed (' + res.status + ')'), true); return; }
     const p = data.post;
     if (input) input.value = '';
+    closeMentionMenu(); autoGrowCompose();
     state.boardAutoScroll = true;
     const seen = new Set((state.swarm.posts || []).map((x) => x.seq));
     if (!seen.has(p.seq)) { state.swarm.posts.push(p); state.swarm.headSeq = Math.max(state.swarm.headSeq || 0, p.seq); renderSidebar(); appendPostsLive([p]); pulseDot(); }
@@ -803,6 +919,25 @@ async function sendCompose() {
 }
 $('compose').onsubmit = (e) => { e.preventDefault(); sendCompose(); };
 $('composeChannel').onchange = (e) => { state.composeChannel = e.target.value; };
+const composeInput = $('composeInput');
+composeInput.addEventListener('input', () => { autoGrowCompose(); updateMentionMenu(); const hint = $('composeHint'); if (hint && hint.classList.contains('err')) setComposeHint(COMPOSE_HELP, false, 0); });
+composeInput.addEventListener('click', updateMentionMenu);
+composeInput.addEventListener('keyup', (e) => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) updateMentionMenu(); });
+composeInput.addEventListener('blur', () => setTimeout(closeMentionMenu, 120));
+composeInput.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  const menu = $('mentionMenu'); const open = menu && menu.classList.contains('open');
+  if (open) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveMention(1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); moveMention(-1); return; }
+    if (e.key === 'Tab') { if (composeMentionItems.length) { e.preventDefault(); acceptMention(composeMentionIndex); } else { closeMentionMenu(); } return; }
+    if (e.key === 'Enter' && !e.shiftKey) { if (composeMentionItems.length) { e.preventDefault(); acceptMention(composeMentionIndex); return; } }
+    if (e.key === 'Escape') { e.preventDefault(); closeMentionMenu(); return; }
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); sendCompose(); }
+});
+window.addEventListener('resize', autoGrowCompose);
+autoGrowCompose();
 function wireAutoScroll(scrollId, btnId, key) {
   const sc = $(scrollId); const btn = $(btnId);
   sc.addEventListener('scroll', () => { if (isNearBottom(sc)) { state[key]=true; btn.classList.remove('show'); } else { state[key]=false; btn.classList.add('show'); } });
