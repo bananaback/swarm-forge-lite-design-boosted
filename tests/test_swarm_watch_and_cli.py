@@ -930,6 +930,10 @@ def test_watch_file_browser_denies_sensitive_paths_and_allows_roots(tmp_path: Pa
         # Default listing target must itself pass deny checks.
         status, data = _file_browser_list("", [{"name": "denied-root", "path": str(store.home_dir)}], store)
         assert status == 403 and "restricted" in data.get("error", "")
+        # Empty roots must never fall back to listing Home (sentinel #1646).
+        status, data = _file_browser_list("", [], store)
+        assert status == 403 and data.get("error") == "no allowed roots"
+        assert "entries" not in data and "path" not in data
 
         # SWARM_FILES_ROOTS pointing at denied dirs is filtered from roots and unreadable.
         monkeypatch.setenv(
@@ -1897,16 +1901,25 @@ def test_watch_sse_client_close_releases_handler_thread(tmp_path: Path, monkeypa
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
+    def handler_threads() -> list[threading.Thread]:
+        # Count only this server's request-handler threads (not unrelated threads
+        # from other tests that may be exiting concurrently).
+        return [
+            t
+            for t in threading.enumerate()
+            if getattr(getattr(t, "_target", None), "__self__", None) is server
+        ]
+
     def wait_for_threads(target: int, timeout: float = 3.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if threading.active_count() <= target:
+            if len(handler_threads()) <= target:
                 return True
             time.sleep(0.05)
-        return threading.active_count() <= target
+        return len(handler_threads()) <= target
 
     try:
-        baseline = threading.active_count()
+        baseline = len(handler_threads())
         for path in (
             f"/api/stream?swarm={sid}&worker=w1",
             f"/api/stream?swarm={sid}&worker=w1&snapshot=0",
@@ -1916,7 +1929,7 @@ def test_watch_sse_client_close_releases_handler_thread(tmp_path: Path, monkeypa
                 assert sse.status == 200
                 first_ev = sse.readline().decode("utf-8").strip()
                 assert first_ev.startswith("event: ")
-                assert threading.active_count() > baseline
+                assert len(handler_threads()) > baseline
             assert wait_for_threads(baseline), f"SSE handler thread lingered after closing {path}"
     finally:
         server.shutdown()
