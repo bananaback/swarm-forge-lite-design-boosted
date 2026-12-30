@@ -459,7 +459,7 @@ def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path
         server.server_close()
 
 
-def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Path):
+def test_room_update_command_triggers_room_lead_only_on_explicit_prefix(tmp_path: Path):
     """Only `/room-update <request>` at the start triggers the room-update lane."""
     store = SwarmStore(tmp_path / "swarm")
     launched: list[str] = []
@@ -470,9 +470,9 @@ def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Pa
 
     mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
     sid = mgr.active_swarm_id
-    mgr.add(name="atlas", brief="Room coordinator", role="Co-Coordinator")
+    mgr.add(name="orion", brief="Room coordinator", role="Co-Coordinator (Room Lead)")
     mgr.add(name="w1", brief="Other lane")
-    for name in ("atlas", "w1"):
+    for name in ("orion", "w1"):
         mgr.finish_worker_turn(
             swarm_id=sid,
             worker_name=name,
@@ -513,13 +513,13 @@ def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Pa
         assert status == 200 and data["ok"] is True
         post_obj = data["post"]
         assert post_obj["from"] == "Vo Trong Tin"
-        assert post_obj["text"] == "@atlas [room-update] add a research lane"
-        assert data["woken"] == ["atlas"] and data["queued"] == []
-        assert launched == ["atlas"]
+        assert post_obj["text"] == "@orion [room-update] add a research lane"
+        assert data["woken"] == ["orion"] and data["queued"] == []
+        assert launched == ["orion"]
         mgr.finish_worker_turn(
             swarm_id=sid,
-            worker_name="atlas",
-            result={"ok": True, "telemetry": {"sessionId": "s-atlas", "finalText": "done"}},
+            worker_name="orion",
+            result={"ok": True, "telemetry": {"sessionId": "s-orion", "finalText": "done"}},
             incoming_hop=0,
         )
 
@@ -530,11 +530,11 @@ def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Pa
         assert data["post"]["text"] == "just chatting about the room-update idea, no command"
         assert launched == []
 
-        # @atlas alone is normal coordination, not a room-update task.
+        # @<room lead> alone is normal coordination, not a room-update task.
         launched.clear()
-        status, data = post("@atlas status check")
-        assert status == 200 and data["post"]["text"] == "@atlas status check"
-        assert data["woken"] == ["atlas"] and launched == ["atlas"]
+        status, data = post("@orion status check")
+        assert status == 200 and data["post"]["text"] == "@orion status check"
+        assert data["woken"] == ["orion"] and launched == ["orion"]
 
         # Empty command is rejected with usage, nothing posted.
         head_before = mgr.read_board(since=0, channel="*")["headSeq"]

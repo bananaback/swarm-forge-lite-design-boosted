@@ -7,6 +7,8 @@ import hmac
 import json
 import os
 import re
+import signal
+import sys
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -643,7 +645,7 @@ function authorRole(name) {
   return w?.role || '';
 }
 function isOperatorPost(p) { return Boolean(state.swarm?.operator && p.from === state.swarm.operator.name); }
-function isRoomUpdatePost(p) { return /^@atlas \\[room-update\\]/i.test(String(p.text || '').trim()); }
+function isRoomUpdatePost(p) { return /^@[A-Za-z0-9_-]+ \\[room-update\\]/i.test(String(p.text || '').trim()); }
 function isDonePost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
 function isErrPost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
 function buildPostEl(p, animate) {
@@ -1352,16 +1354,18 @@ def create_watch_server(
                 return
             # Explicit room-improvement trigger: only a message that starts with
             # the operator command `/room-update <request>` becomes a room-update
-            # task. It posts as `@atlas [room-update] <request>` (operator author)
-            # so atlas is woken and the crew can collaborate visibly. Normal chat,
-            # @atlas mentions, or the word "room-update" mid-sentence never trigger.
+            # task. It posts as `@<current room lead> [room-update] <request>`
+            # (operator author) so the room lead is woken and the crew can
+            # collaborate visibly. Normal chat, @mentions, or the word
+            # "room-update" mid-sentence never trigger.
             room_update = re.match(r"^/room-update(?:\s+(.*))?$", text, flags=re.IGNORECASE | re.DOTALL)
+            room_update_request: str | None = None
             if room_update:
                 request = (room_update.group(1) or "").strip()
                 if not request:
                     self._send_json(400, {"error": "Usage: /room-update <request>"})
                     return
-                text = f"@atlas [room-update] {request}"
+                room_update_request = request
             channel = str(payload.get("channel") or "").strip() or DEFAULT_CHANNEL
             sid = str(payload.get("swarm") or payload.get("swarmId") or "").strip()
             if sid and not is_safe_id(sid):
@@ -1371,6 +1375,19 @@ def create_watch_server(
                 mgr = post_manager
                 if mgr is None:
                     mgr = SwarmManager(store, swarm_id=sid or None, create_if_missing=False)
+                if room_update_request is not None:
+                    # Target the current room lead by role so swapping the
+                    # coordinator does not break the operator's trigger.
+                    lead_name = None
+                    for member in mgr.status().get("members", []):
+                        role = str(member.get("role") or "").lower()
+                        if member.get("state") != "killed" and (
+                            "room lead" in role or "co-coordinator" in role or "coordinator" in role
+                        ):
+                            lead_name = member.get("name")
+                            break
+                    target = lead_name or "orion"
+                    text = f"@{target} [room-update] {room_update_request}"
                 res = mgr.post_message(
                     text=text,
                     from_name=watch_state.operator_name,
@@ -1540,6 +1557,18 @@ def serve_watch(
         f"(listening on {bound_host}:{bound_port}, home={store.home_dir})",
         flush=True,
     )
+
+    def _reload(*_args: Any) -> None:
+        """Hot-reload after a room-update: re-exec in place, same PID/scope.
+
+        A worker's detached child dies when its DSH turn scope is disposed, so
+        the owner reloads the already-running persistent watcher with SIGHUP
+        instead of starting a new one from the worker turn.
+        """
+        print("[watch] SIGHUP — re-exec reload", flush=True)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+    signal.signal(signal.SIGHUP, _reload)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -18,7 +18,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from swarm.manager import SwarmManager
-from swarm.runner import apply_json_event, create_dsh_telemetry, run_dsh_turn
+from swarm.runner import apply_json_event, build_worker_add_dirs, create_dsh_telemetry, run_dsh_turn
 from swarm.store import SwarmStore, normalize_stale_workers
 
 
@@ -1214,3 +1214,24 @@ def test_new_worker_gets_full_room_history_once_then_only_deltas(tmp_path: Path)
     assert "<room_history>" not in wake and "One-time onboarding digest" not in wake
     assert "first real task" in wake
     assert "CHAT-11" not in wake
+
+
+def test_worker_dispatch_grants_writable_live_pack(tmp_path: Path):
+    """Default room agents must be able to write the live room pack (not read-only).
+
+    DSH workspace-write only writes the cwd plus explicit --add-dir roots; the
+    pack is outside the worker cwd. The dispatch helper must grant the pack root
+    so a room-update owner can apply a tested patch and reload the room itself.
+    """
+    add_dirs = build_worker_add_dirs(
+        worker={"managedWorktree": False},
+        board_home=tmp_path / "swarm",
+        dsh_home=tmp_path / "dsh",
+    )
+    assert str(PACK.resolve()) in add_dirs
+    assert str((tmp_path / "swarm").resolve()) in add_dirs
+
+    mgr = SwarmManager(SwarmStore(tmp_path / "swarm2"), dsh_home=tmp_path / "no-dsh")
+    mgr.add(name="roomlead", brief="room lead")
+    internal = SwarmStore(tmp_path / "swarm2").load_swarm(mgr.active_swarm_id, normalize=False)
+    assert internal["workers"]["roomlead"]["permissionMode"] == "workspace-write"

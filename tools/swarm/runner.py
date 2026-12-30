@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +104,32 @@ def build_dsh_args(
             args.extend(["--add-dir", str(directory)])
     args.append("-")
     return args
+
+
+def build_worker_add_dirs(
+    *,
+    worker: Mapping[str, Any],
+    board_home: str | Path,
+    dsh_home: str | Path,
+) -> list[str]:
+    """Extra writable roots granted to a worker's DSH ``workspace-write`` turn.
+
+    DSH's sandbox only writes the workspace/cwd plus explicit ``--add-dir``
+    roots. The live room pack lives outside a worker's workspace, so without
+    this grant the owner of a ``[room-update]`` can test a patch but cannot
+    apply it or reload the room — the old hand-off to ``@coordinator`` (which
+    is not a wakeable worker) stalled at the last step. Granting the pack root
+    here lets the owner finish the update itself.
+    """
+    add_dirs: list[str] = []
+    if worker.get("managedWorktree") and worker.get("gitCommonDir"):
+        add_dirs.append(str(worker["gitCommonDir"]))
+    add_dirs.append(str(Path(board_home).resolve()))
+    dsh_home_resolved = Path(dsh_home).resolve()
+    if dsh_home_resolved.is_dir():
+        add_dirs.append(str(dsh_home_resolved))
+    add_dirs.append(str(_TOOLS_DIR.parent.resolve()))
+    return add_dirs
 
 
 def add_usage_totals(
@@ -644,21 +670,14 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
                 # ticker to launch outside the triggering DSH/sandbox cgroup.
                 merged_env.setdefault("SWARM_IN_WORKER_TURN", "1")
                 extra_env = merged_env
-                add_dirs: list[str] = []
-                if worker.get("managedWorktree") and worker.get("gitCommonDir"):
-                    add_dirs.append(str(worker["gitCommonDir"]))
-                # Workers may post/read the shared task board mid-turn via the `sf swarm`
-                # CLI. The board home lives outside the worker's cwd, so grant it as an
-                # additional writable root (workspace-write otherwise denies `.lock`).
-                add_dirs.append(str(store.home_dir.resolve()))
-                # A worker's mid-turn post can wake a peer; that spawns a new runner from
-                # inside the worker's tool sandbox. The runner's `dsh` boot rewrites
-                # <DSH_HOME>/profiles/<profile>/cordis.yml and appends session files, so
-                # without write access to DSH_HOME the peer's next dsh dies with EACCES
-                # on cordis.yml. Grant DSH_HOME so @peer wakes can launch workers.
-                dsh_home_resolved = dsh_home.resolve()
-                if dsh_home_resolved.is_dir():
-                    add_dirs.append(str(dsh_home_resolved))
+                # Board home, DSH home and the live room pack are all outside the
+                # worker's cwd; grant them so mid-turn CLI posts work and the
+                # owner can apply + reload a tested room-update itself.
+                add_dirs = build_worker_add_dirs(
+                    worker=worker,
+                    board_home=store.home_dir,
+                    dsh_home=dsh_home,
+                )
                 store.save_swarm(swarm)
 
             log_path = store.worker_log_path(args.swarm, args.worker)

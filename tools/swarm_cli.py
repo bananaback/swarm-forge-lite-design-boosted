@@ -12,6 +12,7 @@ import argparse
 import difflib
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -716,9 +717,24 @@ def main(argv: list[str] | None = None) -> int:
                 if fired.get("results"):
                     txt += f"; timers fired: {[r.get('worker') for r in fired['results']]}"
                 return _emit({"timers": fired, "tick": res}, as_json=args.json, text=txt)
+            # SIGTERM = graceful stop (finish the current timer/launch dispatch,
+            # then exit). SIGHUP = graceful reload for a room-update: re-exec in
+            # place after the current loop so the new code runs in the same
+            # persistent scope/PID; a detached child started from a worker turn
+            # would be killed when that DSH turn ends.
+            ctl = {"stop": False, "reload": False}
+
+            def _on_term(_signum: int, _frame: Any) -> None:
+                ctl["stop"] = True
+
+            def _on_hup(_signum: int, _frame: Any) -> None:
+                ctl["reload"] = True
+
+            signal.signal(signal.SIGTERM, _on_term)
+            signal.signal(signal.SIGHUP, _on_hup)
             try:
                 last_tick = 0.0
-                while True:
+                while not ctl["stop"]:
                     _fire_timers()
                     _fire_launches()
                     now_m = time.monotonic()
@@ -736,9 +752,15 @@ def main(argv: list[str] | None = None) -> int:
                                 f"woken={res.get('woken')} queued={res.get('queued')}"
                             )
                         print(line, flush=True)
+                    if ctl["reload"] or ctl["stop"]:
+                        break
                     time.sleep(max(0.2, float(args.poll)))
             except KeyboardInterrupt:
                 return 0
+            if ctl["reload"]:
+                print("[ticker] SIGHUP — re-exec reload", flush=True)
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            return 0
 
         if args.command == "diagnose":
             res = mgr.diagnose(worker=args.worker or None)

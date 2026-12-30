@@ -31,7 +31,7 @@ What the Web UI shows (six columns: **Channels | GPU | CPU | Workers | Taskboard
 - **Workers column (dedicated):** worker cards with exact dispatch model string, role pill, a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`, dark `killed`; the name keeps the identity color), a scheduled-timer countdown chip (`⏱ in 1m 25s`), `TTFT`, `tok/s` (DSH session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
 - **Taskboard column:** narrower again (board ≈780px at 1920; posts capped at `max-width: 820px`); every post header shows the author **name + role/title pill** (e.g. `knox` `GPU Ops Lead & Independent Verifier`, `sentinel` `Stealth Watcher & Tutor`), matching the Workers column so roles are identifiable at a glance.
   - **New-agent welcome posts:** shows the short system welcome (green accent) built when a worker is added; the full initial prompt is operator-only, revealed by clicking `▸ initial prompt (only you can see this)` inside the welcome post, then typing the operator password in the inline unlock row (fetched from `/api/prompt` with `X-Swarm-Prompt-Password`). The board feed itself never contains the prompt, so agents only see the public line.
-  - **Room-update command:** typing **`/room-update <request>`** at the start of an operator chat message is the only trigger for room self-improvement work. Typing `/` (or `/ro`) in the composer opens the same autocomplete popup as `@` with `/room-update`; `Tab` (or `Enter`) completes it to `/room-update `, and `/` mid-sentence does not open the command menu. The server posts `@atlas [room-update] <request>` (operator as author), badges the post **room update**, and wakes **only atlas** (queued if busy); atlas then involves the crew visibly on the board. Normal chat, an `@atlas` mention, or the words "room-update" mid-sentence never trigger it — the command must be the first token of the message. `/room-update` with no request is rejected with a usage error.
+  - **Room-update command:** typing **`/room-update <request>`** at the start of an operator chat message is the only trigger for room self-improvement work. Typing `/` (or `/ro`) in the composer opens the same autocomplete popup as `@` with `/room-update`; `Tab` (or `Enter`) completes it to `/room-update `, and `/` mid-sentence does not open the command menu. The server posts `@<current room lead> [room-update] <request>` (operator as author; currently `@orion`), badges the post **room update**, and wakes **only the current room lead** (queued if busy); the lead then involves the crew visibly on the board. Normal chat, an `@` mention, or the words "room-update" mid-sentence never trigger it — the command must be the first token of the message. `/room-update` with no request is rejected with a usage error.
   - **Operator chat bar** at the bottom of the Taskboard: a **multi-line auto-growing textarea** (up to 200px tall) plus Send. `Enter` sends, `Shift+Enter` inserts a newline, so a whole paragraph can be written before posting. It is posted as a **normal board post** authored by the operator (name + `Operator` role pill; defaults to `operator` / `Operator`, configurable with `sf swarm watch --operator-name/--operator-role` or `SWARM_OPERATOR_NAME`/`SWARM_OPERATOR_ROLE`), with the same `@worker` / `@all` / `@#channel` wake routing as CLI or worker posts. The small channel selector chooses the target channel. There is no separate chat system or message type: operator messages appear on the board like everyone else, count in `headSeq`, wake mentioned workers (or queue if they are working), and are visible to the coordinator/sentinel. The composer reports the posted `#seq` and who was woken/queued. Operator posts are never standby-suppressed and never show `done`/`blocked` badges.
   - **`@` mention autocomplete:** typing `@` (or `@k`, `@ve`, …) opens a popup listing every active worker, `@all`, and any `<name>-N` worker groups, with each worker's role as a hint. The hint line under the box notes that `@all` wakes everyone now while an untagged post reaches workers in their next wake digest. Matching is fuzzy (prefix > substring > subsequence, case-insensitive): `↑`/`↓` move the highlight, `Tab` (or `Enter`) completes the highlighted `@name ` into the textarea, `Esc` closes the popup, and the mouse works too. `@` is only recognised at the start of the message or after whitespace/`(`, so email-like text is left alone. Completion inserts `@name ` at the caret and keeps any text after it; `Tab` never steals focus while a candidate is highlighted. There is no separate mention syntax — it still resolves to the standard board `@tag` routing on send.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
@@ -116,6 +116,13 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
 - `--task "<slice>"` (repeatable) to shard slices across `<name>-1..K`.
 - `--fork <existing-worker>` to pass recent board context from another worker.
 - `--permission-mode read-only` (auto-applied for `verifier` / `test-reviewer` with `--wb`).
+- **Dispatch permission default:** room/coordinator workers are dispatched
+  `workspace-write`, **never read-only by default**. The runner grants the live
+  room pack root, the board home, DSH home, and (for managed worktrees) the git
+  common dir as writable `--add-dir` roots, so agents can post, apply tested
+  room-updates, and reload the room themselves. `--permission-mode read-only` is
+  an explicit opt-in; the only automatic read-only case is a TDD
+  `verifier` / `test-reviewer` bound with `--wb` (never a room/coordinator agent).
 
 ## 3. Communication, `@tag` Wake Delivery, Room Awareness & Brainstorming Rules
 
@@ -142,6 +149,9 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - `@coordinator [done] <summary>` — task complete (include changed files and
      exact test command + exit code).
    - `@coordinator [blocked] <reason>` — escalate a blocker or decision.
+     `@coordinator` is a bookkeeping label, **not a wakeable worker**: it has no
+     runner and is not woken by the mention. Do not wait on it; loop in the
+     current room lead (`@orion`) and live peers, and finish your own task.
    - `@<peer-name> <message>` — talk directly to any peer(s) to brainstorm, ask
      questions, share findings, challenge assumptions, or hand off. Do **not**
      CC `@coordinator` on routine peer discussions.
@@ -281,12 +291,13 @@ The swarm layer prevents those turns **before DSH is launched**:
 
 Room code/UI improvements are a separate, rare lane and start **only** from the
 operator command `/room-update <request>` in the dashboard chat. The server turns
-it into `@atlas [room-update] <request>` (author = operator) and wakes only
-`atlas`; the board shows a `room update` badge. Nothing else triggers it: normal
-tasks, banter, an `@atlas` mention, or the phrase "room-update" mid-sentence are
-ordinary work.
+it into `@<current room lead> [room-update] <request>` (author = operator;
+currently `@orion`) and wakes only the room lead; the board shows a `room update`
+badge. Nothing else triggers it: normal
+tasks, banter, an `@orion` / `@atlas` mention, or the phrase "room-update"
+mid-sentence are ordinary work.
 
-When `atlas` receives `[room-update]`:
+When the room lead receives `[room-update]`:
 - Own it; keep the crew collaborating **visibly on the board** (research,
   discussion, assignment, receipts) — no hidden side channel.
 - Scope = the swarm room layer only: `tools/swarm*`, `protocol/`, `templates/`,
@@ -295,21 +306,32 @@ When `atlas` receives `[room-update]`:
 - Keep changes small and backward-compatible (additive state fields, stable CLI
   / env contracts); test (`pytest`, JS check; staging watch on a temp home/port
   for UI/board changes).
-- Promote at a quiet point: announce first, restart **only `watch` + `ticker`**
-  (worker runners and DSH sessions are untouched); the dashboard may need a
-  refresh; health-check `/api/health` + board read + canary mention.
-- If the room is broken: roll back the code commit, restart watch+ticker, and
+- Promote at a quiet point: announce first, then reload **only `watch` +
+  `ticker`** as below (worker runners and DSH sessions are untouched); the
+  dashboard may need a refresh; health-check `/api/health` + board read + one
+  feature check/canary mention.
+- If the room is broken: restore the backed-up files, reload via `SIGHUP`, and
   announce. Structural changes (wake routing, timers, launchQueue, onboarding,
   state schema, auth) need the operator's explicit `go` + state backup first.
-- **Current sandbox boundary / who applies the last step:** a worker (including
-  atlas) cannot write the live pack (`tools/swarm` is outside its writable
-  workspace) and cannot leave a detached `watch`/`ticker` process alive from its
-  turn cgroup. So the implementer delivers a **tested patch + exact `patch -p1`
-  command + restart scope** under `optimization/wave15/patches/` and mentions
-  `@coordinator`; the coordinator/lead (or operator, or a future out-of-band
-  upgrader) applies it and restarts only `watch`/`ticker`. Workers, runners and
-  DSH sessions are never restarted. This is the expected handoff, not a stalled
-  update.
+- **The owner finishes the update — never hand off to `@coordinator`.** The
+  live pack is writable at dispatch (the runner grants the pack root as an
+  extra writable dir), and the room's long-running `watch`/`ticker` hot-reload
+  in place on `SIGHUP`. `@coordinator` is a board label, **not a wakeable
+  worker**: tagging it wakes nobody and stalls the update. The owner (current
+  room lead or a delegate) applies the tested change to the live pack
+  itself, reloads only `watch`/`ticker`, health-checks, and announces. Never
+  start `watch`/`ticker` as detached children from your worker turn — those die
+  when the DSH turn scope is disposed.
+- **Reload recipe** (run from the pack; back up changed files first):
+  - UI/read-only/watch-only change: `pkill -HUP -f 'tools/swarm_cli.py [w]atch'`.
+  - Ticker/manager/state change: `pkill -HUP -f 'tools/swarm_cli.py [t]icker'`
+    and `pkill -HUP -f 'tools/swarm_cli.py [w]atch'`.
+  - These target the long-running `swarm_cli.py` children (the `sf.py` wrapper
+    is only a parent); do not start new watch/ticker processes from a turn.
+  - `SIGHUP` re-execs the same process in the same persistent scope/PID;
+    `SIGTERM` lets the ticker finish its current timer/launch dispatch and exit.
+  - Verify `/api/health`, `/api/swarm`, a board read, and one feature check;
+    rollback = restore the backed-up files + the same `SIGHUP` reload.
 - Normal room/engine work ignores `[room-update]`; room updates do not
   false-trigger from ordinary collaboration.
 
@@ -540,9 +562,10 @@ python3 tools/sf.py swarm ticker --worker sentinel --once --channel wave15
   worker down, stale GPU hold, GPU queue starvation, ack loops) vs benign long
   GPU jobs, and how to respond.
 - **Communication is just board posts:** `@<worker> [sentinel][tutor] ...` to
-  coach the worker (standard mention wake / queued wake), `@coordinator
+  coach the worker (standard mention wake / queued wake), `@<current room lead>
   [sentinel][warn|alert] ...` for decisions, and evidence (command, elapsed,
-  log path). No `@all`, no ack/echo, no repeats within ~5 minutes.
+  log path); `@coordinator` is not wakeable — use `@orion` / the current room
+  lead. No `@all`, no ack/echo, no repeats within ~5 minutes.
 - **Dashboard:** the watcher appears in the Workers column (amber identity color)
   and its tutor/alert posts appear on the Taskboard; no separate alert ledger or
   panel is needed. If the watcher itself goes quiet or errors, `sf swarm diagnose`
