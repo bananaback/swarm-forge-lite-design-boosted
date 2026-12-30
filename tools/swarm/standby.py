@@ -80,6 +80,26 @@ def _norm(text: str | None) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
 
+_DIRECTIVE_HINTS = (
+    " please",
+    "please ",
+    " need ",
+    " needs ",
+    "can you",
+    "could you",
+    " you must",
+    "action required",
+    "todo:",
+    "re-run",
+    "rerun",
+)
+
+
+def _has_directive(low: str) -> bool:
+    """True when the text asks someone to do something (never classify as idle)."""
+    return "?" in low or any(hint in low for hint in _DIRECTIVE_HINTS)
+
+
 def standby_note(text: str | None) -> str:
     """Return the human-readable note carried by a standby reply."""
     clean = _norm(text)
@@ -101,6 +121,8 @@ def is_standby_text(text: str | None) -> bool:
         return True
     if any(tag in low for tag in _NEVER_STANDBY):
         return False
+    if _has_directive(low):
+        return False
     if len(low) > 320:
         return False
     if low.startswith(_STANDBY_PREFIXES):
@@ -118,5 +140,7 @@ def is_info_only_text(text: str | None) -> bool:
     if not low:
         return False
     if any(tag in low for tag in ("[tutor]", "[alert]", "[req:", "[release:gpu]", "[release:cpu]", "[done]", "[blocked]")):
+        return False
+    if _has_directive(low):
         return False
     return low.startswith(_INFO_PREFIXES)

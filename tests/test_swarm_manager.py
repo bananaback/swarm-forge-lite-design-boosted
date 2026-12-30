@@ -744,13 +744,28 @@ def test_info_only_receipt_does_not_wake_mentions(tmp_path: Path):
     assert launched == []
     assert store.load_swarm(sid, normalize=False)["workers"]["knox"].get("pendingWake") is None
 
-    # A real tutor post with @mention still wakes the worker.
+    # ...but a status that actually asks for action still wakes (directive guard).
     res2 = mgr.post_message(
-        text="@knox [sentinel][tutor] Row 3 is stale, re-run it.",
+        text="Status: @knox please re-run row 3.",
         from_name="sentinel",
         channel="main",
     )
     assert res2["woken"] == ["knox"] and launched == ["knox"]
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s-knox", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+
+    # A real tutor post with @mention still wakes the worker.
+    res3 = mgr.post_message(
+        text="@knox [sentinel][tutor] Row 3 is stale, re-run it.",
+        from_name="sentinel",
+        channel="main",
+    )
+    assert res3["woken"] == ["knox"] and launched == ["knox"]
 
 
 def test_ticker_is_change_gated(tmp_path: Path):
