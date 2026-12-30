@@ -137,6 +137,8 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
         },
     )
 
+    mgr.schedule_wake("w1", 120, message="check baseline", channel="main")
+
     # JSONL stream log (for the raw stream view; it must NOT be used to invent tok/s).
     log_file = store.worker_log_path(mgr.active_swarm_id, "w1")
     events = [
@@ -171,6 +173,7 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             assert "workers-pane" in html
             assert "grid-template-columns: 250px 252px" in html
             assert "max-width: 820px" in html
+            assert "timer-chip" in html and "data-countdown-until" in html
 
         with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
             assert resp.status == 200
@@ -191,6 +194,8 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             act = next(a for a in snap["activity"] if a["worker"] == "w1")
             assert act["task"] == "Run baseline"
             assert act["command"] == "bash run_baseline.sh --all"
+            assert snap["timers"] and snap["timers"][0]["worker"] == "w1"
+            assert snap["timers"][0]["remainingSec"] > 0
             gpu = next(r for r in snap["resources"] if r["id"] == "gpu")
             assert gpu["holder"] == "w1" and gpu["autoHeld"] is True
 

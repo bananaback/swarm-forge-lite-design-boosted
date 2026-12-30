@@ -50,6 +50,8 @@ SUBCOMMANDS = (
     "export",
     "archive",
     "steer",
+    "wake-in",
+    "timers",
     "ticker",
     "watch",
 )
@@ -257,14 +259,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_steer.add_argument("--wait", type=float, default=3.0, help="seconds to wait for the turn to yield")
     p_steer.add_argument("--json", action="store_true")
 
+    p_wake = sub.add_parser(
+        "wake-in", help="schedule a real wake for a worker after N seconds (fired by ticker; shown on dashboard)"
+    )
+    p_wake.add_argument("worker", help="worker name")
+    p_wake.add_argument("seconds", type=float, help="delay in seconds (>0, <=86400)")
+    p_wake.add_argument("--message", default="", help="message delivered with the timer wake")
+    p_wake.add_argument("--channel", default="main")
+    p_wake.add_argument("--json", action="store_true")
+
+    p_timers = sub.add_parser("timers", help="list scheduled wake-in timers and remaining seconds")
+    p_timers.add_argument("--json", action="store_true")
+
     p_ticker = sub.add_parser(
-        "ticker", help="periodically wake a watcher worker (e.g. sentinel) with an @worker [tick] mention"
+        "ticker", help="dispatch wake-in timers and periodically wake a watcher worker (e.g. sentinel)"
     )
     p_ticker.add_argument("--worker", default="sentinel", help="watcher worker name (default: sentinel)")
-    p_ticker.add_argument("--interval", type=float, default=120.0, help="tick interval seconds")
+    p_ticker.add_argument("--interval", type=float, default=90.0, help="watcher tick interval seconds (0 = timers only)")
+    p_ticker.add_argument("--poll", type=float, default=2.0, help="timer dispatch poll interval seconds")
     p_ticker.add_argument("--channel", default=os.environ.get("SWARM_TICK_CHANNEL") or "main")
     p_ticker.add_argument("--message", default="", help="override the tick message")
-    p_ticker.add_argument("--once", action="store_true", help="tick once and exit")
+    p_ticker.add_argument("--once", action="store_true", help="fire due timers, tick once, and exit")
     p_ticker.add_argument("--include-busy", action="store_true", help="tick even while the watcher is working")
     p_ticker.add_argument("--json", action="store_true")
 
@@ -405,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     dsh_home = Path(args.dsh_home).expanduser() if args.dsh_home else None
-    read_only_swarm_cmds = {"swarms", "diagnose", "export", "archive", "reset", "ticker"}
+    read_only_swarm_cmds = {"swarms", "diagnose", "export", "archive", "reset", "ticker", "wake-in", "timers"}
     try:
         mgr = SwarmManager(
             store,
@@ -572,6 +587,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             return _emit(res, as_json=args.json, text=txt)
 
+        if args.command == "wake-in":
+            res = mgr.schedule_wake(
+                args.worker,
+                args.seconds,
+                message=args.message or None,
+                channel=args.channel,
+                from_name=os.environ.get("SWARM_WORKER") or "coordinator",
+            )
+            txt = (
+                f"timer {res['id']}: @{res['worker']} wakes in {res['seconds']:.0f}s "
+                f"(due {res['dueAt']}) — ticker dispatches it"
+            )
+            return _emit(res, as_json=args.json, text=txt)
+
+        if args.command == "timers":
+            res = mgr.timers()
+            if not res["timers"]:
+                txt = "timers: (none)"
+            else:
+                lines = [f"timers ({len(res['timers'])}):"]
+                for t in res["timers"]:
+                    m, sec = divmod(int(t.get("remainingSec") or 0), 60)
+                    need = f"in {m}m{sec:02d}s" if m else f"in {sec}s"
+                    lines.append(
+                        f"  - {t['id']} @{t['worker']} {need} (due {t.get('dueAt')}) — {t.get('message')}"
+                    )
+                txt = "\n".join(lines)
+            return _emit(res, as_json=args.json, text=txt)
+
         if args.command == "ticker":
             def _tick_once() -> dict[str, Any]:
                 return mgr.tick(
@@ -581,7 +625,22 @@ def main(argv: list[str] | None = None) -> int:
                     skip_if_working=not args.include_busy,
                 )
 
+            def _fire_timers(*, verbose: bool = True) -> dict[str, Any]:
+                fired = mgr.dispatch_timers()
+                if verbose:
+                    for r in fired.get("results", []):
+                        if r.get("skipped"):
+                            print(f"[ticker] timer {r.get('timerId')} skipped @{r.get('worker')}", flush=True)
+                        else:
+                            print(
+                                f"[ticker] timer {r.get('timerId')} fired @{r['worker']} "
+                                f"post #{r.get('seq')} woken={r.get('woken')} queued={r.get('queued')}",
+                                flush=True,
+                            )
+                return fired
+
             if args.once:
+                fired = _fire_timers(verbose=False)
                 res = _tick_once()
                 if res.get("skipped"):
                     txt = f"ticker: @{args.worker} still working — skipped"
@@ -590,19 +649,26 @@ def main(argv: list[str] | None = None) -> int:
                         f"ticker: woke @{args.worker} (post #{res.get('post', {}).get('seq')} "
                         f"woken={res.get('woken')} queued={res.get('queued')})"
                     )
-                return _emit(res, as_json=args.json, text=txt)
+                if fired.get("results"):
+                    txt += f"; timers fired: {[r.get('worker') for r in fired['results']]}"
+                return _emit({"timers": fired, "tick": res}, as_json=args.json, text=txt)
             try:
+                last_tick = 0.0
                 while True:
-                    res = _tick_once()
-                    if res.get("skipped"):
-                        line = f"[ticker] @{args.worker} still working — skipped"
-                    else:
-                        line = (
-                            f"[ticker] woke @{args.worker} post #{res.get('post', {}).get('seq')} "
-                            f"woken={res.get('woken')} queued={res.get('queued')}"
-                        )
-                    print(line, flush=True)
-                    time.sleep(max(1.0, float(args.interval)))
+                    _fire_timers()
+                    now_m = time.monotonic()
+                    if args.interval > 0 and now_m - last_tick >= args.interval:
+                        last_tick = now_m
+                        res = _tick_once()
+                        if res.get("skipped"):
+                            line = f"[ticker] @{args.worker} still working — skipped"
+                        else:
+                            line = (
+                                f"[ticker] woke @{args.worker} post #{res.get('post', {}).get('seq')} "
+                                f"woken={res.get('woken')} queued={res.get('queued')}"
+                            )
+                        print(line, flush=True)
+                    time.sleep(max(0.2, float(args.poll)))
             except KeyboardInterrupt:
                 return 0
 

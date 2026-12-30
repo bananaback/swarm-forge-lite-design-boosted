@@ -176,6 +176,29 @@ def test_apply_json_event_tracks_active_commands_and_gpu() -> None:
         },
     )
     assert tel["activeTools"]["c5"]["gpu"] is True
+    apply_json_event(
+        tel,
+        {
+            "type": "tool_call",
+            "tool": "bash",
+            "callId": "c6",
+            "input": {
+                "description": "Run remote matrix",
+                "command": "bash optimization/wave15/tests/remote_runner.sh matrix_mtp_hostmap.txt",
+            },
+        },
+    )
+    assert tel["activeTools"]["c6"]["sticky"] is True
+    apply_json_event(
+        tel,
+        {
+            "type": "tool_call",
+            "tool": "bash",
+            "callId": "c7",
+            "input": {"description": "Wait a bit", "command": "sleep 30; echo done"},
+        },
+    )
+    assert tel["activeTools"]["c7"]["sticky"] is False
     apply_json_event(tel, {"type": "tool_result", "callId": "c1", "status": "completed"})
     assert "c1" not in tel["activeTools"] and "c2" in tel["activeTools"]
     apply_json_event(tel, {"type": "final", "text": "done"})

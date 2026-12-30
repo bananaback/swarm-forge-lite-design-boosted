@@ -61,11 +61,23 @@ def summarize_command(
     description = str(tool_input.get("description") or "").strip()
     task = description or command.splitlines()[0]
     haystack = f"{description} {command}".lower()
+    sticky = bool(tool_input.get("run_in_background")) or any(
+        hint in haystack
+        for hint in (
+            "remote_runner",
+            "kaggle_jup.py bg",
+            "$kj bg",
+            "chain_repeat",
+            "nohup ",
+            "setsid ",
+        )
+    )
     return {
         "tool": str(tool),
         "task": task[:120],
         "command": command[:400],
         "gpu": any(hint in haystack for hint in GPU_TASK_HINTS),
+        "sticky": sticky,
         "startedAt": started_at or now_iso(),
     }
 

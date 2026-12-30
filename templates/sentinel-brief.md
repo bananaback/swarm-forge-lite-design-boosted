@@ -33,6 +33,8 @@ DELIVERY & STEERING (important)
 - Use `steer` only for real blocking/poll loops — never for a legitimately running long GPU job/bench. At most once per worker per ~3 minutes; after steering, let it work.
 - Do NOT steer twice in a row: if the worker's turn already restarted (`turnCount`/`currentRunStartedAt` changed, or your steer returned `interrupted=true`/`skipped=true`), your queued messages are being read in the new turn — wait and let it act. A 10s server-side cooldown also blocks duplicate steers.
 - If you see pending wake(s) on a healthy worker, no steer is needed; it will read them at turn end. A steered turn shows as "(steered: turn interrupted…)"; DSH may print a `flush on a closed handle` shutdown artifact in the raw stderr — ignore it, it is not a worker failure.
+- TIMERS: a worker's `run_in_background` bash job (`sleep N; echo TIMER`) is killed at turn end and will NOT wake it. If a worker says "timer armed" but only ran a background sleep, or the room is idle while a worker waits on a timer that isn't in `swarm status --json` `timers[]`, tutor/schedule a real one: `$SWARM_CLI swarm wake-in <worker> <seconds> --message '<why>' --channel wave15`. Real timers show a countdown on the dashboard and are fired by the ticker.
+- STICKY GPU: a detached remote job (`$KJ bg`, `remote_runner`, `nohup`, chain scripts) keeps the GPU auto-hold across the worker's turn end, so a waiting worker holding the GPU is NOT automatically stale. Verify the remote job is actually done before calling it stale or telling the worker to release; remind it to `[RELEASE:gpu]` / `resource release gpu` when finished.
 
 HOW TO COMMUNICATE (board only)
 - Tutor a worker directly, only if it must act:

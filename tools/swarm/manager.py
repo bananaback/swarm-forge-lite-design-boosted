@@ -9,6 +9,7 @@ import signal
 import time
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,16 @@ def _proc_children(ppid: int) -> list[int]:
     except OSError:
         pass
     return children
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 class SwarmManager:
@@ -350,6 +361,7 @@ class SwarmManager:
                         "kind": "gpu" if info.get("gpu") else "cpu",
                         "task": task[:120],
                         "command": str(info.get("command") or "")[:400],
+                        "sticky": bool(info.get("sticky")),
                         "since": str(info.get("startedAt") or now_iso()),
                         "callId": str(call_id),
                     }
@@ -364,10 +376,19 @@ class SwarmManager:
                 task=gpu_running[0]["task"],
                 since=gpu_running[0].get("since"),
             )
+            if any(e.get("sticky") for e in gpu_running):
+                worker["gpuSticky"] = True
         if finalize:
-            if worker.get("gpuAutoHeld"):
-                release_auto_slot(resources, slot="gpu", worker=wname)
-            worker["gpuAutoHeld"] = False
+            slot = (resources.get("slots") or {}).get("gpu") or {}
+            still_auto = bool(slot.get("autoHeld") and slot.get("holder") == wname)
+            if worker.get("gpuSticky") and still_auto:
+                # A detached remote job keeps running after the turn; keep the hold.
+                worker["gpuAutoHeld"] = True
+            else:
+                if worker.get("gpuAutoHeld"):
+                    release_auto_slot(resources, slot="gpu", worker=wname)
+                worker["gpuAutoHeld"] = False
+                worker["gpuSticky"] = False
 
     def _apply_resource_directives(
         self, swarm: dict[str, Any], *, from_name: str, text: str
@@ -442,8 +463,9 @@ class SwarmManager:
     ) -> None:
         resources = ensure_resource_state(swarm)
         clear_worker_activity(resources, worker["name"])
-        release_auto_slot(resources, slot="gpu", worker=worker["name"])
-        worker["gpuAutoHeld"] = False
+        if not worker.get("gpuSticky"):
+            release_auto_slot(resources, slot="gpu", worker=worker["name"])
+            worker["gpuAutoHeld"] = False
         # Never show the previous turn's numbers while a new turn is booting.
         worker["ttftMs"] = None
         worker["tokPerSec"] = None
@@ -1380,6 +1402,15 @@ class SwarmManager:
                         "pendingWake": w.get("pendingWake"),
                     }
                 )
+            timers_view = self._timers_view(swarm)
+            next_timer: dict[str, dict[str, Any]] = {}
+            for timer in timers_view:
+                next_timer.setdefault(str(timer.get("worker") or ""), timer)
+            for member in members:
+                timer = next_timer.get(member["name"])
+                member["nextTimerAt"] = timer.get("dueAt") if timer else None
+                member["nextTimerSec"] = timer.get("remainingSec") if timer else None
+                member["nextTimerMessage"] = timer.get("message") if timer else None
             return {
                 "swarmId": swarm["id"],
                 "title": swarm.get("title") or "",
@@ -1390,6 +1421,7 @@ class SwarmManager:
                 "channels": list_channels(swarm["board"]),
                 "resources": list_resources(ensure_resource_state(swarm)),
                 "activity": list_activity(ensure_resource_state(swarm)),
+                "timers": timers_view,
                 "members": members,
             }
 
@@ -1447,6 +1479,113 @@ class SwarmManager:
                 if is_pid_alive(child):
                     return child
         return None
+
+    def _timers_view(self, swarm: dict[str, Any], now: datetime | None = None) -> list[dict[str, Any]]:
+        now_dt = now or datetime.now(timezone.utc)
+        out: list[dict[str, Any]] = []
+        for timer in swarm.get("timers") or []:
+            if not isinstance(timer, dict):
+                continue
+            due = _parse_iso_dt(timer.get("dueAt"))
+            remaining = max(0, int((due - now_dt).total_seconds())) if due else 0
+            out.append({**timer, "remainingSec": remaining})
+        out.sort(key=lambda t: str(t.get("dueAt") or ""))
+        return out
+
+    def schedule_wake(
+        self,
+        worker: str,
+        seconds: float,
+        *,
+        message: str | None = None,
+        channel: str = DEFAULT_CHANNEL,
+        from_name: str = "coordinator",
+    ) -> dict[str, Any]:
+        """Schedule a real wake: the ticker dispatches ``@worker [timer]`` when due."""
+        if not self.active_swarm_id:
+            raise ValueError("No active swarm id")
+        try:
+            delay = float(seconds)
+        except (TypeError, ValueError):
+            raise ValueError("seconds must be a number") from None
+        if delay <= 0:
+            raise ValueError("seconds must be > 0")
+        if delay > 86400:
+            raise ValueError("seconds must be <= 86400")
+        with self.store.locked():
+            swarm = self._load_locked()
+            target = swarm.get("workers", {}).get(worker)
+            if not target or target.get("state") == "killed":
+                raise ValueError(f'Unknown worker "{worker}"')
+            now_dt = datetime.now(timezone.utc)
+            due = (now_dt + timedelta(seconds=delay)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            timer = {
+                "id": f"tm-{uuid.uuid4().hex[:8]}",
+                "worker": worker,
+                "dueAt": due,
+                "seconds": delay,
+                "message": (message or "Timer fired: check your job and continue.")[:500],
+                "channel": channel,
+                "createdAt": now_iso(),
+                "createdBy": from_name,
+            }
+            swarm.setdefault("timers", []).append(timer)
+            self.store.save_swarm(swarm)
+        return {"swarmId": swarm["id"], **timer}
+
+    def dispatch_timers(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Fire due timers by posting ``@worker [timer] ...`` (wakes or queues)."""
+        now_dt = now or datetime.now(timezone.utc)
+        if not self.active_swarm_id:
+            return {"fired": [], "results": []}
+        due: list[dict[str, Any]] = []
+        with self.store.locked():
+            swarm = self._load_locked()
+            keep: list[dict[str, Any]] = []
+            for timer in swarm.get("timers") or []:
+                if not isinstance(timer, dict):
+                    continue
+                due_dt = _parse_iso_dt(timer.get("dueAt"))
+                if due_dt is not None and due_dt <= now_dt:
+                    due.append(timer)
+                else:
+                    keep.append(timer)
+            if not due:
+                return {"fired": [], "results": []}
+            swarm["timers"] = keep
+            self.store.save_swarm(swarm)
+        results: list[dict[str, Any]] = []
+        for timer in due:
+            worker = str(timer.get("worker") or "")
+            worker_state = (self._load_locked().get("workers", {}).get(worker) or {}).get("state")
+            if worker_state in {None, "killed"}:
+                results.append({"timerId": timer.get("id"), "worker": worker, "skipped": True, "reason": "worker-gone"})
+                continue
+            text = f"@{worker} [timer] {timer.get('message') or 'Timer fired: check your job and continue.'}"
+            res = self.post_message(
+                text=text,
+                from_name=str(timer.get("createdBy") or "coordinator"),
+                channel=str(timer.get("channel") or DEFAULT_CHANNEL),
+                hop=0,
+            )
+            results.append(
+                {
+                    "timerId": timer.get("id"),
+                    "worker": worker,
+                    "sessionFired": True,
+                    "woken": res["woken"],
+                    "queued": res["queued"],
+                    "seq": res["post"]["seq"],
+                }
+            )
+        return {"fired": due, "results": results}
+
+    def timers(self) -> dict[str, Any]:
+        if not self.active_swarm_id:
+            return {"swarmId": None, "timers": []}
+        with self.store.locked():
+            swarm = self._load_locked()
+            return {"swarmId": swarm["id"], "timers": self._timers_view(swarm)}
 
     STEER_COOLDOWN_S = 10.0
 

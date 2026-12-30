@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,27 @@ def _parse_iso_ms(ts: Any) -> int | None:
         return int(datetime.fromisoformat(normalized).timestamp() * 1000)
     except ValueError:
         return None
+
+
+def _timers_view(raw: Any) -> list[dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    out: list[dict[str, Any]] = []
+    for timer in raw or []:
+        if not isinstance(timer, dict):
+            continue
+        due_raw = timer.get("dueAt")
+        remaining = 0
+        if isinstance(due_raw, str):
+            try:
+                due = datetime.fromisoformat(due_raw.replace("Z", "+00:00"))
+                if due.tzinfo is None:
+                    due = due.replace(tzinfo=timezone.utc)
+                remaining = max(0, int((due - now).total_seconds()))
+            except ValueError:
+                remaining = 0
+        out.append({**timer, "remainingSec": remaining})
+    out.sort(key=lambda t: str(t.get("dueAt") or ""))
+    return out
 
 
 class _WatchState:
@@ -116,6 +137,7 @@ class _WatchState:
             "channels": _as_list(board.get("channels")),
             "resources": list_resources(raw_res),
             "activity": list_activity(raw_res),
+            "timers": _timers_view(s.get("timers")),
             "posts": _as_list(board.get("posts")),
             "workers": self.map_workers(sid, s.get("workers")),
         }
@@ -301,6 +323,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .state-chip.waiting { color: var(--text-3); background: rgba(255,255,255,0.04); }
   .state-chip.stopped, .state-chip.error { color: var(--err-red); background: rgba(251,113,133,0.12); }
   .state-chip.killed { color: #52525b; background: rgba(255,255,255,0.03); }
+  .timer-chip { font-size: 9.5px; font-weight: 600; color: #38bdf8; background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.3); border-radius: 999px; padding: 1px 6px; flex-shrink: 0; }
   .worker-model { font-size: 10.5px; color: var(--text-2); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .wb-pill { display: inline-block; font-size: 9.8px; color: var(--text-2); background: rgba(255,255,255,0.05); border: 1px solid var(--border-hi); border-radius: 4px; padding: 0 5px; margin-top: 3px; }
   .worker-metrics { font-size: 10.3px; color: var(--text-3); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 7px; font-variant-numeric: tabular-nums; }
@@ -451,6 +474,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':
 const fmtTime = (iso) => { if (!iso) return ''; const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
 const fmtTok = (n) => !n ? '0' : n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'k' : String(n);
 const fmtTtft = (ms) => ms == null ? '' : ms >= 1000 ? (ms/1000).toFixed(1)+'s' : ms+'ms';
+const fmtCountdown = (iso) => { if (!iso) return 'timer'; const ms = new Date(iso).getTime() - Date.now(); if (Number.isNaN(ms)) return 'timer'; const sec = Math.max(0, Math.ceil(ms/1000)); return sec < 60 ? 'in '+sec+'s' : 'in '+Math.floor(sec/60)+'m '+String(sec%60).padStart(2,'0')+'s'; };
 const fmtElapsed = (iso) => { if (!iso) return ''; const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime())/1000)); return sec < 60 ? sec+'s' : Math.floor(sec/60)+'m '+String(sec%60).padStart(2,'0')+'s'; };
 const fmtCacheHit = (u) => { if (!u) return ''; const d = (u.inputTokens||0)+(u.cacheReadTokens||0); return d > 0 ? Math.round(((u.cacheReadTokens||0)/d)*100)+'%' : ''; };
 const isNearBottom = (el) => (el.scrollHeight - el.scrollTop - el.clientHeight) <= 44;
@@ -504,7 +528,7 @@ function renderSidebar(force=false) {
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
   const wLive = $('workerLiveCount'); if (wLive) wLive.textContent = wc+' live';
   updateInspectorHeader();
-  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.command,a.since]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.command,a.since]), tm: (s.timers||[]).map((t)=>[t.id,t.worker,t.dueAt,t.message]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
@@ -548,7 +572,10 @@ function renderSidebar(force=false) {
     if (isW && w.ttftMs!=null) mp.push('<span title="DSH session-stats TTFT: step start → first token delta chunk">TTFT '+esc(fmtTtft(w.ttftMs))+'</span>');
     if (hit) mp.push('<span title="cacheReadTokens / (inputTokens + cacheReadTokens)">'+esc(hit)+' hit</span>'); mp.push('<span>t'+esc(w.turnCount)+'/s'+esc(w.stepCount)+'</span>');
     const wbTag = [w.wbId, w.role].filter(Boolean).join(' · ');
-    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+dot+';opacity:'+(w.state==='working'?1:0.55)+'"></span>'+esc(w.name)+'</div><span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.join('')+'</div></div>';
+    const wTimers = (s.timers || []).filter((t)=>t.worker===w.name).sort((a,b)=>String(a.dueAt).localeCompare(String(b.dueAt)));
+    const nextT = wTimers[0];
+    const timerChip = nextT ? '<span class="timer-chip mono" data-countdown-until="'+esc(nextT.dueAt)+'" title="'+esc(nextT.message||'scheduled wake')+'">⏱ '+fmtCountdown(nextT.dueAt)+'</span>' : '';
+    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+dot+';opacity:'+(w.state==='working'?1:0.55)+'"></span>'+esc(w.name)+'</div>'+timerChip+'<span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.join('')+'</div></div>';
   }).join('');
   for (const el of $('workerList').querySelectorAll('.worker-card')) el.onclick = () => { if (state.selectedWorker !== el.dataset.w) { state.selectedWorker = el.dataset.w; state.streamAutoScroll = true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
 }
@@ -621,7 +648,7 @@ function connectStream() {
   });
   es.addEventListener('meta', (ev) => {
     const meta = JSON.parse(ev.data); if (!state.swarm) return;
-    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; if (meta.activity) state.swarm.activity = meta.activity; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
+    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; if (meta.activity) state.swarm.activity = meta.activity; if (meta.timers) state.swarm.timers = meta.timers; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
     renderSidebar(); pulseDot();
   });
   es.addEventListener('worker_init', (ev) => { state.workerEvents = JSON.parse(ev.data).events || []; renderStreamFull(); pulseDot(); });
@@ -643,7 +670,7 @@ wireAutoScroll('boardScroll', 'boardJumpBtn', 'boardAutoScroll');
 wireAutoScroll('streamScroll', 'streamJumpBtn', 'streamAutoScroll');
 $('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; connectStream(); };
 $('toggleKilled').onclick = () => { state.showKilled = !state.showKilled; renderSidebar(true); };
-setInterval(() => { for (const el of document.querySelectorAll('[data-elapsed-since]')) el.textContent = fmtElapsed(el.dataset.elapsedSince); updateInspectorHeader(); }, 1000);
+setInterval(() => { for (const el of document.querySelectorAll('[data-elapsed-since]')) el.textContent = fmtElapsed(el.dataset.elapsedSince); for (const el of document.querySelectorAll('[data-countdown-until]')) el.textContent = '⏱ '+fmtCountdown(el.dataset.countdownUntil); updateInspectorHeader(); }, 1000);
 setInterval(loadSwarms, 10000);
 loadSwarms().then(connectStream);
 </script>
@@ -736,6 +763,7 @@ def create_watch_server(
                         "channels": initial["channels"],
                         "resources": initial["resources"],
                         "activity": initial.get("activity") or [],
+                        "timers": initial.get("timers") or [],
                         "title": initial["title"],
                         "headSeq": initial["headSeq"],
                     },
@@ -751,6 +779,7 @@ def create_watch_server(
                     "channels": [],
                     "resources": list_resources(create_resource_state()),
                     "activity": [],
+                    "timers": [],
                     "posts": [],
                     "workers": [],
                 }
@@ -787,6 +816,7 @@ def create_watch_server(
                             "channels": snap["channels"],
                             "resources": snap["resources"],
                             "activity": snap.get("activity") or [],
+                            "timers": snap.get("timers") or [],
                             "title": snap["title"],
                             "headSeq": snap["headSeq"],
                         }

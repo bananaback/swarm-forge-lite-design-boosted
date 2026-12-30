@@ -219,6 +219,24 @@ the Web UI's CPU card lists `@worker [KIND]` + task + `$ <command>` + elapsed,
 and the Running list shows the same for every in-flight command (the CLI
 `status`/`resource list` and `<resource_board>` include a command preview too),
 so "CPU N RUNNING" is always explainable: who, what command, and for how long.
+**Scheduled wakes (`wake-in`):** background bash jobs (`run_in_background`)
+are killed when a worker's turn ends and never wake anyone. Arm a real timer
+instead: `sf swarm wake-in <worker> <seconds> --message "<why>" [--channel]`
+(or `$SWARM_CLI swarm wake-in ...` from a worker). Timers live in the swarm
+state, show as a countdown chip on the worker card and in `sf swarm status` /
+`sf swarm timers` / `<swarm_roster>`-visible state, and `sf swarm ticker` fires
+due timers every 2s by posting `@worker [timer] ...` (waking or queueing the
+worker). `--interval 0` on ticker disables watcher ticks (timers only).
+
+**Sticky GPU holds for remote jobs:** detached remote/GPU commands (`$KJ bg`,
+`remote_runner`, `nohup`, `setsid`, `run_in_background`) mark the GPU activity
+sticky, so the auto-hold survives the worker's turn end and the GPU card keeps
+showing the owner/task while the worker waits. It is released by an explicit
+`[RELEASE:gpu]` / `sf swarm resource release gpu --worker <name>`, by killing
+the worker, or when a later turn finalizes after an explicit release. Workers
+are prompted to release when the remote job finishes; the sentinel is told a
+waiting worker holding the GPU for a progressing remote job is not stale.
+
 **Memory safety (2×T4/Kaggle):** run at most ONE heavy GPU/Kaggle job at a
 time; check `free -h`, `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`,
 and `ps` before a heavy run; never stack benches/servers/builds; run matrix rows

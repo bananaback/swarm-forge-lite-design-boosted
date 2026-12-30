@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pathlib import Path
@@ -173,6 +174,100 @@ def test_wake_clears_stale_worker_metrics(tmp_path: Path):
     assert internal["workers"]["w1"]["ttftMs"] is None
     assert internal["workers"]["w1"]["tokPerSec"] is None
     assert internal["workers"]["w1"]["dshStats"] is None
+
+
+def test_wake_in_timer_is_visible_and_fires(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane")
+    timer = mgr.schedule_wake("knox", 60, message="collect matrix results", channel="main")
+    assert timer["id"].startswith("tm-")
+    st = mgr.status()
+    assert len(st["timers"]) == 1
+    assert st["timers"][0]["worker"] == "knox" and st["timers"][0]["remainingSec"] > 0
+    knox = next(m for m in st["members"] if m["name"] == "knox")
+    assert knox["nextTimerAt"] == timer["dueAt"] and knox["nextTimerSec"] is not None
+    assert mgr.timers()["timers"][0]["id"] == timer["id"]
+
+    assert mgr.dispatch_timers()["fired"] == []  # not due yet
+    due = datetime.fromisoformat(timer["dueAt"].replace("Z", "+00:00"))
+    fired = mgr.dispatch_timers(now=due + timedelta(seconds=1))
+    assert len(fired["fired"]) == 1
+    assert fired["results"][0]["worker"] == "knox" and fired["results"][0]["queued"] == ["knox"]
+    posts = mgr.read_board(since=0, channel="*")["posts"]
+    assert any(p["text"].startswith("@knox [timer] collect matrix results") for p in posts)
+    assert mgr.status()["timers"] == []
+    with pytest.raises(ValueError):
+        mgr.schedule_wake("knox", 0)
+    with pytest.raises(ValueError):
+        mgr.schedule_wake("nobody", 5)
+
+
+def test_sticky_gpu_hold_survives_turn_end_until_release(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane")
+    mgr.record_worker_progress(
+        swarm_id=sid,
+        worker_name="knox",
+        telemetry={
+            "activeTools": {
+                "c1": {
+                    "tool": "bash",
+                    "task": "Run remote matrix",
+                    "command": "bash remote_runner.sh matrix_mtp_hostmap.txt",
+                    "gpu": True,
+                    "sticky": True,
+                    "startedAt": "2026-12-30T10:00:00.000Z",
+                }
+            }
+        },
+    )
+    gpu = next(r for r in mgr.status()["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] == "knox" and gpu["autoHeld"] is True
+
+    # Turn ends while the remote job keeps running: the sticky hold stays.
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "started remote job"}},
+        incoming_hop=0,
+    )
+    gpu = next(r for r in mgr.status()["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] == "knox" and gpu["autoHeld"] is True
+
+    # Waking the worker (e.g. timer) must not drop the sticky hold.
+    mgr.post_message(text="@knox timer fired", from_name="coordinator")
+    gpu = next(r for r in mgr.status()["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] == "knox" and gpu["autoHeld"] is True
+
+    # Explicit release ends the sticky hold; the next turn end cleans the flags.
+    mgr.resource("release", slot="gpu", name="knox")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    gpu = next(r for r in mgr.status()["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] is None and gpu["autoHeld"] is False
+    internal = store.load_swarm(sid, normalize=False)
+    assert internal is not None
+    assert internal["workers"]["knox"]["gpuSticky"] is False
 
 
 def test_steer_interrupts_working_worker_and_delivers_message(tmp_path: Path):

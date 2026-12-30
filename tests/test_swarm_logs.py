@@ -176,6 +176,13 @@ def test_cli_swarms_diagnose_export_and_swarm_selector(tmp_path: Path) -> None:
     assert r_old.returncode == 0, r_old.stderr
     assert json.loads(r_old.stdout)["swarmId"] == sid
 
+    # Timers: list on an idle swarm; unknown worker fails with guidance.
+    r_timers = run("timers", "--json")
+    assert r_timers.returncode == 0, r_timers.stderr
+    assert json.loads(r_timers.stdout)["timers"] == []
+    r_wake = run("wake-in", "nobody", "5", "--json")
+    assert r_wake.returncode == 2
+
     # Steering an unknown worker fails with actionable guidance.
     r_steer = run("steer", "nobody", "--json")
     assert r_steer.returncode == 2
