@@ -1,0 +1,378 @@
+/*
+ * Swarm Taskboard UI v2 — base reset, layout primitives and shared controls.
+ * Feature styles (app/board/files/stream/resources) own their components.
+ */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--track) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--track);
+  border-radius: var(--radius-pill);
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--track-hover);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  background: var(--side-bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: var(--fs-md);
+  line-height: var(--lh-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+h1, h2, h3, h4, h5, h6, p, ul, ol, dl, dd, figure, blockquote, pre {
+  margin: 0;
+}
+h1, h2, h3, h4, h5, h6 {
+  font-size: inherit;
+  font-weight: 600;
+}
+ul, ol {
+  padding-left: 1.25em;
+}
+img, svg, video, canvas {
+  display: block;
+  max-width: 100%;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+input,
+select,
+textarea {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 5px 8px;
+  font-size: var(--fs-sm);
+  outline: none;
+  min-width: 0;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+}
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+textarea {
+  resize: vertical;
+}
+::selection {
+  background: rgba(56, 189, 248, 0.28);
+  color: var(--text);
+}
+
+code,
+pre,
+kbd,
+samp,
+.mono {
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: var(--space-4) 0;
+}
+
+/* ---- shared utility classes ---- */
+.muted { color: var(--text-2); }
+.faint { color: var(--text-3); }
+.tabular { font-variant-numeric: tabular-nums; }
+.nowrap { white-space: nowrap; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.spacer { flex: 1 1 auto; min-width: 0; }
+.hidden { display: none !important; }
+.scroll-y { overflow-y: auto; overflow-x: hidden; min-height: 0; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---- shared buttons ---- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: 5px 10px;
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--text-3);
+}
+.btn.primary {
+  color: #04121a;
+  background: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.btn.primary:hover:not(:disabled) {
+  color: #04121a;
+  background: var(--accent-2);
+  border-color: var(--accent-2);
+}
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+}
+.btn.ghost:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface);
+}
+.btn.danger {
+  color: var(--err-red);
+}
+.btn.danger:hover:not(:disabled) {
+  color: var(--err-red);
+  border-color: var(--err-border);
+  background: var(--err-soft);
+}
+.btn.small {
+  padding: 3px 7px;
+  font-size: var(--fs-xs);
+  border-radius: var(--radius-sm);
+}
+.btn.icon {
+  padding: 4px 6px;
+  min-width: 26px;
+}
+.btn.active {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-color: var(--border-hi);
+}
+
+/* ---- shared badge / pill / empty state ---- */
+.badge,
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.badge.ok,
+.pill.ok {
+  color: var(--done-green);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
+.badge.warn,
+.pill.warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+.badge.err,
+.pill.err {
+  color: var(--err-red);
+  background: var(--err-soft);
+  border-color: var(--err-border);
+}
+.badge.accent,
+.pill.accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.empty {
+  padding: var(--space-6) var(--space-4);
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  text-align: center;
+}
+
+/* ---- shared form hint/error ---- */
+.field-error {
+  color: var(--err-red);
+  font-size: var(--fs-xs);
+}
+.field-hint {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+/* ---- dialog/backdrop primitive (used sparingly; file panel is docked) ---- */
+.overlay-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5);
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(2px);
+}
+.dialog {
+  width: min(420px, 100%);
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  padding: var(--space-5);
+}
+
+/* ---- markdown primitives shared by post/file renderers (component CSS may refine) ---- */
+.md-body > * + * { margin-top: 0.5em; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { color: var(--text); line-height: 1.3; }
+.md-body h1 { font-size: 1.25em; }
+.md-body h2 { font-size: 1.12em; }
+.md-body h3 { font-size: 1.02em; }
+.md-body p { margin: 0.35em 0; }
+.md-body ul, .md-body ol { margin: 0.35em 0; padding-left: 1.35em; }
+.md-body li { margin: 0.12em 0; }
+.md-body blockquote {
+  margin: 0.45em 0;
+  padding: 2px 10px;
+  border-left: 2px solid var(--border-hi);
+  color: var(--text-2);
+}
+.md-body pre {
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  overflow-x: auto;
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.md-body code {
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 3px;
+  font-size: 0.9em;
+}
+.md-body pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+.md-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+  margin: 0.5em 0;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid var(--border);
+  padding: 4px 7px;
+  text-align: left;
+  vertical-align: top;
+}
+.md-body th {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+}
+.md-body hr {
+  border-top: 1px solid var(--border);
+  margin: 0.75em 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

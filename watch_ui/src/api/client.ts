@@ -1,0 +1,578 @@
+/**
+ * Typed HTTP + SSE client for the Swarm Taskboard backend (tools/swarm/watch.py).
+ *
+ * All calls are same-origin relative URLs and rely on the browser's cookie/
+ * loopback context; mutations go through POST with JSON (the backend enforces
+ * the Host/Origin guard). Secrets (initial prompts) travel only in the
+ * X-Swarm-Prompt-Password header.
+ */
+
+import type {
+  BootInfo,
+  FileReadResponse,
+  FileStat,
+  FilesListResponse,
+  PostResponse,
+  PromptResponse,
+  StreamHandlers,
+  StreamMeta,
+  SwarmData,
+  SwarmsResponse,
+  WorkerEvent,
+} from "../types";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly payload: unknown;
+
+  constructor(status: number, message: string, payload?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+export interface RequestOptions {
+  signal?: AbortSignal;
+}
+
+function errorMessageFromPayload(payload: unknown, fallback: string): string {
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    if (typeof rec.error === "string" && rec.error) return rec.error;
+    if (typeof rec.message === "string" && rec.message) return rec.message;
+  }
+  if (typeof payload === "string" && payload.trim()) return payload.trim();
+  return fallback;
+}
+
+async function readBody(res: Response): Promise<unknown> {
+  let text = "";
+  try {
+    text = await res.text();
+  } catch {
+    return null;
+  }
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit = {},
+  opts: RequestOptions = {},
+): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: "same-origin",
+      ...init,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    throw new ApiError(0, `network error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const body = await readBody(res);
+  if (!res.ok) {
+    const message = errorMessageFromPayload(body, res.statusText || `HTTP ${res.status}`);
+    throw new ApiError(res.status, message, body);
+  }
+  return body as T;
+}
+
+function jsonPostInit(body: unknown, opts: RequestOptions): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  };
+}
+
+export function queryString(params: Record<string, string | number | null | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) continue;
+    qs.set(key, String(value));
+  }
+  const text = qs.toString();
+  return text ? `?${text}` : "";
+}
+
+/** Generic typed GET helper for path-based callers (e.g. files lane). */
+export function apiGet<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  return requestJson<T>(path, {}, opts);
+}
+
+/** Generic typed JSON POST helper (Content-Type: application/json). */
+export function apiPost<T>(path: string, body: unknown, opts: RequestOptions = {}): Promise<T> {
+  return requestJson<T>(path, jsonPostInit(body, opts), opts);
+}
+
+// ---- health / boot / swarm -------------------------------------------------
+
+export interface HealthResponse {
+  ok: boolean;
+  home?: string;
+  version?: string;
+}
+
+export function fetchHealth(opts: RequestOptions = {}): Promise<HealthResponse> {
+  return requestJson<HealthResponse>("/api/health", {}, opts);
+}
+
+/**
+ * /api/boot supplies the default worker, operator identity and UI version.
+ * Older backends without this route fall back to safe UI defaults instead of
+ * blocking the first paint.
+ */
+export async function fetchBoot(opts: RequestOptions = {}): Promise<BootInfo> {
+  try {
+    return await requestJson<BootInfo>("/api/boot", {}, opts);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return {
+        defaultWorker: null,
+        operator: { name: "operator", role: "operator" },
+        version: "unknown",
+      };
+    }
+    throw err;
+  }
+}
+
+export function fetchSwarms(opts: RequestOptions = {}): Promise<SwarmsResponse> {
+  return requestJson<SwarmsResponse>("/api/swarms", {}, opts);
+}
+
+export function fetchSwarm(id?: string | null, opts: RequestOptions = {}): Promise<SwarmData> {
+  const qs = queryString({ id: id ?? undefined });
+  return requestJson<SwarmData>(`/api/swarm${qs}`, {}, opts);
+}
+
+// ---- posting / prompts -----------------------------------------------------
+
+export interface SendPostInput {
+  swarm?: string | null;
+  channel?: string;
+  text: string;
+}
+
+/** POST /api/post. Accepts an object or a bare text string. */
+export function sendPost(input: SendPostInput | string, opts: RequestOptions = {}): Promise<PostResponse> {
+  const body: Record<string, unknown> =
+    typeof input === "string" ? { text: input } : { text: input.text };
+  if (typeof input !== "string") {
+    if (input.swarm) body.swarm = input.swarm;
+    if (input.channel) body.channel = input.channel;
+  }
+  return requestJson<PostResponse>("/api/post", jsonPostInit(body, opts), opts);
+}
+
+/** Alias kept for callers that name the operation after the message. */
+export const postMessage = sendPost;
+
+export interface PromptParams {
+  swarm: string;
+  worker: string;
+  password: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * GET /api/prompt with the operator password in X-Swarm-Prompt-Password.
+ * The password never enters the URL or logs; a wrong/missing password yields
+ * ApiError(status=403).
+ */
+export function fetchPrompt(params: PromptParams): Promise<PromptResponse>;
+export function fetchPrompt(
+  swarm: string,
+  worker: string,
+  password: string,
+  signal?: AbortSignal,
+): Promise<PromptResponse>;
+export function fetchPrompt(
+  first: PromptParams | string,
+  worker?: string,
+  password?: string,
+  signal?: AbortSignal,
+): Promise<PromptResponse> {
+  const params: PromptParams =
+    typeof first === "string"
+      ? { swarm: first, worker: worker ?? "", password: password ?? "", signal }
+      : first;
+  const qs = queryString({ swarm: params.swarm, worker: params.worker });
+  const headers: Record<string, string> = {};
+  if (params.password) headers["X-Swarm-Prompt-Password"] = params.password;
+  return requestJson<PromptResponse>(
+    `/api/prompt${qs}`,
+    { headers },
+    { signal: params.signal },
+  );
+}
+
+// ---- files -----------------------------------------------------------------
+
+export function fetchFiles(path?: string | null, opts: RequestOptions = {}): Promise<FilesListResponse> {
+  const qs = queryString({ path: path ?? "" });
+  return requestJson<FilesListResponse>(`/api/files${qs}`, {}, opts);
+}
+
+export function fetchFile(path: string, opts: RequestOptions = {}): Promise<FileReadResponse> {
+  const qs = queryString({ path });
+  return requestJson<FileReadResponse>(`/api/file${qs}`, {}, opts);
+}
+
+/**
+ * Lightweight stat for auto-reload. A 404 (deleted/unavailable file) resolves
+ * to `{exists: false, ...}` so the viewer can show a removed-file banner
+ * without treating it as a transport error; 400/403 still throw ApiError.
+ */
+export async function fetchFileStat(path: string, opts: RequestOptions = {}): Promise<FileStat> {
+  const qs = queryString({ path });
+  let res: Response;
+  try {
+    res = await fetch(`/api/file/stat${qs}`, {
+      credentials: "same-origin",
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    throw new ApiError(0, `network error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const body = await readBody(res);
+  const record = body && typeof body === "object" && !Array.isArray(body)
+    ? (body as Record<string, unknown>)
+    : null;
+
+  if (res.ok) {
+    if (record && typeof record.exists === "boolean") {
+      return {
+        path: typeof record.path === "string" ? record.path : path,
+        name: typeof record.name === "string" ? record.name : path.split(/[\\/]/).pop() ?? path,
+        size: typeof record.size === "number" ? record.size : 0,
+        mtime: typeof record.mtime === "string" ? record.mtime : "",
+        mtimeMs: typeof record.mtimeMs === "number" ? record.mtimeMs : 0,
+        exists: record.exists,
+        ...(typeof record.error === "string" ? { error: record.error } : {}),
+      };
+    }
+    // Very old backend/plain JSON body: treat as existing file metadata.
+    return {
+      path,
+      name: path.split(/[\\/]/).pop() ?? path,
+      size: record && typeof record.size === "number" ? record.size : 0,
+      mtime: record && typeof record.mtime === "string" ? record.mtime : "",
+      mtimeMs: record && typeof record.mtimeMs === "number" ? record.mtimeMs : 0,
+      exists: true,
+    };
+  }
+
+  if (res.status === 404) {
+    const name = typeof record?.name === "string"
+      ? record.name
+      : path.split(/[\\/]/).pop() ?? path;
+    return {
+      path: typeof record?.path === "string" ? record.path : path,
+      name,
+      size: 0,
+      mtime: "",
+      mtimeMs: 0,
+      exists: false,
+      ...(record && typeof record.error === "string" ? { error: record.error } : {}),
+    };
+  }
+
+  const message = errorMessageFromPayload(body, res.statusText || `HTTP ${res.status}`);
+  throw new ApiError(res.status, message, body);
+}
+
+// ---- logs / diagnostics ----------------------------------------------------
+
+export interface WorkerLogResponse {
+  swarm: string;
+  worker: string;
+  events: WorkerEvent[];
+}
+
+export function fetchWorkerLog(
+  swarm: string,
+  worker: string,
+  limit = 180,
+  opts: RequestOptions = {},
+): Promise<WorkerLogResponse> {
+  const qs = queryString({ swarm, worker, limit });
+  return requestJson<WorkerLogResponse>(`/api/worker-log${qs}`, {}, opts);
+}
+
+export interface RunnerLogResponse {
+  swarm: string;
+  worker: string;
+  path: string;
+  text: string;
+}
+
+export function fetchRunnerLog(
+  swarm: string,
+  worker: string,
+  limit = 120,
+  opts: RequestOptions = {},
+): Promise<RunnerLogResponse> {
+  const qs = queryString({ swarm, worker, limit });
+  return requestJson<RunnerLogResponse>(`/api/runner-log${qs}`, {}, opts);
+}
+
+export type DiagnoseResponse = Record<string, unknown>;
+
+export function fetchDiagnose(swarm?: string | null, opts: RequestOptions = {}): Promise<DiagnoseResponse> {
+  const qs = queryString({ swarm: swarm ?? undefined });
+  return requestJson<DiagnoseResponse>(`/api/diagnose${qs}`, {}, opts);
+}
+
+// ---- SSE stream ------------------------------------------------------------
+
+export interface StreamOptions {
+  swarm?: string | null;
+  worker?: string | null;
+  limit?: number;
+  handlers: StreamHandlers;
+  signal?: AbortSignal;
+  /** Injectable factory for tests / non-browser environments. */
+  eventSourceFactory?: (url: string) => EventSource;
+  /** Backoff cap for manual reconnect after a CLOSED EventSource (default 10s). */
+  maxReconnectDelayMs?: number;
+}
+
+export function streamUrl(opts: { swarm?: string | null; worker?: string | null; limit?: number }): string {
+  const qs = queryString({
+    swarm: opts.swarm ?? undefined,
+    worker: opts.worker ?? undefined,
+    limit: opts.limit,
+  });
+  return `/api/stream${qs}`;
+}
+
+function parseEvent<T>(ev: Event): T | null {
+  const data = (ev as MessageEvent).data;
+  if (typeof data !== "string" || !data) return null;
+  try {
+    return JSON.parse(data) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * EventSource wrapper with explicit lifecycle control.
+ * - native EventSource auto-reconnect handles transient reconnects;
+ * - if the EventSource reaches CLOSED, a bounded exponential retry re-opens it;
+ * - `close()` permanently stops the stream (abort); `reconnect()` restarts it;
+ * - `setTarget({swarm, worker})` re-opens against a new swarm/selected worker.
+ */
+export class WatchStream {
+  private opts: StreamOptions;
+  private es: EventSource | null = null;
+  private closed = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private attempts = 0;
+  private connected = false;
+  /**
+   * Per-connection epoch gate: posts/meta/worker events are only accepted
+   * after the current EventSource's `snapshot` frame. This drops stragglers
+   * from a prior connection/target while a switch/reconnect is in flight;
+   * the fresh snapshot carries the full board, so no data is lost.
+   */
+  private hasSnapshot = false;
+  private abortListener: (() => void) | null = null;
+
+  constructor(opts: StreamOptions) {
+    this.opts = { ...opts };
+    if (this.opts.signal) {
+      if (this.opts.signal.aborted) {
+        this.closed = true;
+      } else {
+        this.abortListener = () => this.close();
+        this.opts.signal.addEventListener("abort", this.abortListener, { once: true });
+      }
+    }
+    if (!this.closed) this.connectInternal();
+  }
+
+  get isConnected(): boolean {
+    return this.connected;
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  private factory(): (url: string) => EventSource {
+    if (this.opts.eventSourceFactory) return this.opts.eventSourceFactory;
+    if (typeof EventSource === "undefined") {
+      throw new Error("EventSource is not available in this environment");
+    }
+    return (url: string) => new EventSource(url);
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private detach(): void {
+    if (!this.es) return;
+    try {
+      this.es.close();
+    } catch {
+      // ignore close errors
+    }
+    this.es = null;
+    this.connected = false;
+    this.hasSnapshot = false;
+  }
+
+  private connectInternal(): void {
+    this.clearRetry();
+    this.detach();
+    if (this.closed) return;
+    let es: EventSource;
+    try {
+      es = this.factory()(streamUrl(this.opts));
+    } catch (err) {
+      this.opts.handlers.onStatus?.(false, err instanceof Error ? err.message : String(err));
+      this.closed = true;
+      return;
+    }
+    this.es = es;
+
+    es.addEventListener("open", () => {
+      if (this.es !== es) return;
+      this.attempts = 0;
+      this.connected = true;
+      this.opts.handlers.onStatus?.(true);
+    });
+
+    es.addEventListener("snapshot", (ev) => {
+      if (this.es !== es) return;
+      const data = parseEvent<SwarmData>(ev);
+      if (!data || typeof data !== "object") return;
+      this.hasSnapshot = true;
+      this.opts.handlers.onSnapshot(data);
+    });
+
+    es.addEventListener("posts", (ev) => {
+      if (this.es !== es || !this.hasSnapshot) return;
+      const data = parseEvent<{ headSeq: number; posts: NonNullable<SwarmData["posts"]> }>(ev);
+      if (data && Array.isArray(data.posts)) this.opts.handlers.onPosts(data);
+    });
+
+    es.addEventListener("meta", (ev) => {
+      if (this.es !== es || !this.hasSnapshot) return;
+      const data = parseEvent<StreamMeta>(ev);
+      if (data && typeof data === "object") this.opts.handlers.onMeta(data);
+    });
+
+    es.addEventListener("worker_init", (ev) => {
+      if (this.es !== es || !this.hasSnapshot) return;
+      const data = parseEvent<{ worker: string; events: WorkerEvent[] }>(ev);
+      const target = this.opts.worker;
+      if (data && Array.isArray(data.events) && target && data.worker === target) {
+        this.opts.handlers.onWorkerInit({ worker: data.worker, events: data.events });
+      }
+    });
+
+    es.addEventListener("worker_events", (ev) => {
+      if (this.es !== es || !this.hasSnapshot) return;
+      const data = parseEvent<{ worker: string; events: WorkerEvent[] }>(ev);
+      const target = this.opts.worker;
+      if (data && Array.isArray(data.events) && target && data.worker === target) {
+        this.opts.handlers.onWorkerEvents({ worker: data.worker, events: data.events });
+      }
+    });
+
+    es.addEventListener("error", () => {
+      if (this.es !== es) return;
+      this.connected = false;
+      this.hasSnapshot = false;
+      this.opts.handlers.onStatus?.(false, "disconnected");
+      // CONNECTING (0): native EventSource is already retrying. CLOSED (2):
+      // schedule our own bounded reconnect so a bad handshake recovers too.
+      if (!this.closed && es.readyState === 2) this.scheduleReconnect();
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.retryTimer !== null) return;
+    const cap = this.opts.maxReconnectDelayMs ?? 10_000;
+    const delay = Math.min(cap, 1000 * 2 ** Math.min(this.attempts, 4));
+    this.attempts += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.closed) this.connectInternal();
+    }, delay);
+  }
+
+  /** Restart the EventSource immediately (abort any current connection). */
+  reconnect(): void {
+    this.closed = false;
+    this.attempts = 0;
+    this.connectInternal();
+  }
+
+  /** Switch swarm/selected worker, re-opening the stream if target changed. */
+  setTarget(target: { swarm?: string | null; worker?: string | null; limit?: number }): void {
+    const changed =
+      (target.swarm !== undefined && target.swarm !== this.opts.swarm) ||
+      (target.worker !== undefined && target.worker !== this.opts.worker) ||
+      (target.limit !== undefined && target.limit !== this.opts.limit);
+    this.opts = {
+      ...this.opts,
+      ...(target.swarm !== undefined ? { swarm: target.swarm } : {}),
+      ...(target.worker !== undefined ? { worker: target.worker } : {}),
+      ...(target.limit !== undefined ? { limit: target.limit } : {}),
+    };
+    if (changed || !this.es) this.reconnect();
+  }
+
+  /** Permanently close the stream and release the AbortSignal listener. */
+  close(): void {
+    this.closed = true;
+    this.clearRetry();
+    if (this.abortListener && this.opts.signal) {
+      this.opts.signal.removeEventListener("abort", this.abortListener);
+      this.abortListener = null;
+    }
+    this.detach();
+  }
+}
+
+export interface StreamHandle {
+  (): void;
+  close(): void;
+  reconnect(): void;
+  setTarget(target: { swarm?: string | null; worker?: string | null; limit?: number }): void;
+  readonly stream: WatchStream;
+}
+
+/**
+ * Create and start a stream, returning a callable disposer with `.close()`,
+ * `.reconnect()`, `.setTarget()` and `.stream` attached. Works directly as a
+ * React effect cleanup (`return subscribeStream(...)`).
+ */
+export function subscribeStream(opts: StreamOptions): StreamHandle {
+  const stream = new WatchStream(opts);
+  const handle = (() => stream.close()) as StreamHandle;
+  handle.close = () => stream.close();
+  handle.reconnect = () => stream.reconnect();
+  handle.setTarget = (target) => stream.setTarget(target);
+  Object.defineProperty(handle, "stream", { value: stream, enumerable: false });
+  return handle;
+}

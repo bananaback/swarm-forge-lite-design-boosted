@@ -1,0 +1,101 @@
+/*
+ * Swarm Taskboard UI v2 — design tokens.
+ * Portable dark palette derived from the shipped dashboard theme; system fonts
+ * only (no external font/CDN requests).
+ */
+:root {
+  color-scheme: dark;
+
+  /* Core surfaces */
+  --side-bg: #09090b;
+  --board-bg: #0c0d10;
+  --surface: #121318;
+  --surface-hover: #181a22;
+  --surface-raised: #161820;
+  --inset: #090a0d;
+
+  /* Lines */
+  --border: #1e2028;
+  --border-hi: #2e313d;
+  --border-soft: rgba(255, 255, 255, 0.06);
+
+  /* Text */
+  --text: #ededf0;
+  --text-2: #a1a1aa;
+  --text-3: #6a6d78;
+  --text-4: #52525b;
+
+  /* Semantic palette (legacy names kept for parity) */
+  --done-green: #22c55e;
+  --err-red: #fb7185;
+  --accent: #38bdf8;
+  --accent-2: #7dd3fc;
+  --warn: #f59e0b;
+  --violet: #c4b5fd;
+  --violet-deep: #a78bfa;
+
+  /* Soft backgrounds/borders */
+  --accent-soft: rgba(56, 189, 248, 0.12);
+  --accent-border: rgba(56, 189, 248, 0.35);
+  --ok-soft: rgba(34, 197, 94, 0.12);
+  --ok-border: rgba(34, 197, 94, 0.32);
+  --err-soft: rgba(251, 113, 133, 0.12);
+  --err-border: rgba(251, 113, 133, 0.35);
+  --warn-soft: rgba(245, 158, 11, 0.08);
+  --warn-border: rgba(245, 158, 11, 0.35);
+  --violet-soft: rgba(167, 139, 250, 0.15);
+  --violet-border: rgba(167, 139, 250, 0.35);
+  --muted-soft: rgba(255, 255, 255, 0.04);
+  --muted-soft-2: rgba(255, 255, 255, 0.03);
+
+  /* Scrollbars */
+  --track: #27272d;
+  --track-hover: #3f3f48;
+
+  /* Typography (system-only stacks) */
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Courier New", monospace;
+  --fs-2xs: 10px;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --lh-base: 1.5;
+
+  /* Geometry */
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 20px;
+  --header-h: 46px;
+  --rail-w: 24px;
+  --sidebar-w: 200px;
+  --right-w: 360px;
+  --right-w-min: 260px;
+  --right-w-max: 72vw;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.38);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.5);
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-med: 180ms;
+
+  /* Layout aliases used by newer components */
+  --bg: var(--side-bg);
+  --bg-elevated: var(--surface);
+  --fg: var(--text);
+  --fg-muted: var(--text-2);
+  --fg-faint: var(--text-3);
+  --line: var(--border);
+  --line-strong: var(--border-hi);
+}

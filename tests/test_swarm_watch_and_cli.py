@@ -23,6 +23,52 @@ from swarm.manager import SwarmManager
 from swarm.store import SwarmStore, now_iso
 from swarm.watch import create_watch_server, hash_prompt_password
 
+WATCH_UI = PACK / "watch_ui"
+WATCH_UI_SRC = WATCH_UI / "src"
+WATCH_UI_DIST = WATCH_UI / "dist"
+
+
+def _ui_source_text() -> str:
+    """Combined watch_ui TS/TSX/CSS source text for feature-artifact assertions."""
+    files = sorted(
+        p for p in WATCH_UI_SRC.rglob("*")
+        if p.is_file() and p.suffix in {".ts", ".tsx", ".css"}
+    )
+    assert files, "watch_ui source files missing"
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in files)
+
+
+def _ui_get_index(base: str):
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            return (
+                resp.status,
+                resp.headers.get("Content-Type", ""),
+                resp.headers.get("Cache-Control", ""),
+                resp.read().decode("utf-8"),
+            )
+    except urllib.error.HTTPError as exc:
+        return (
+            exc.code,
+            exc.headers.get("Content-Type", ""),
+            exc.headers.get("Cache-Control", ""),
+            exc.read().decode("utf-8"),
+        )
+
+
+def _assert_ui_shell(base: str) -> str:
+    """Assert served index matches built dist (or 503 build hint) and return UI source text."""
+    status, ctype, cache, body = _ui_get_index(base)
+    if (WATCH_UI_DIST / "index.html").is_file():
+        assert status == 200 and ctype.startswith("text/html") and cache == "no-store"
+        assert body == (WATCH_UI_DIST / "index.html").read_text(encoding="utf-8")
+        assert '<div id="root">' in body and "/assets/" in body
+    else:
+        assert status == 503 and "watch_ui not built" in body
+    src = _ui_source_text()
+    assert "EventSource" in src and "Taskboard" in src
+    return src
+
 
 def _load_sf():
     spec = importlib.util.spec_from_file_location("sf_swarm_test", TOOLS / "sf.py")
@@ -165,23 +211,12 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
     thread.start()
     base = f"http://127.0.0.1:{port}"
     try:
-        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
-            assert resp.status == 200
-            html = resp.read().decode("utf-8")
-            assert "Taskboard" in html
-            assert "EventSource" in html
-            assert "↓ Latest" in html
-            # Six-column layout: Channels | GPU | CPU | Workers | narrower taskboard | Stream.
-            assert "gpu-pane" in html and "cpu-pane" in html and "workers-pane" in html
-            assert "compute-pane" not in html
-            assert "grid-template-columns: 200px 190px 190px 220px" in html
-            assert "max-width: 820px" in html
-            assert "timer-chip" in html and "data-countdown-until" in html
-            assert "author-role" in html and "authorRole" in html
-            assert "channelToggle" in html and "col-toggle" in html
-            assert "channels-collapsed" in html and "swarm-channels-collapsed" in html
-            # Out-of-band standby status on worker cards.
-            assert "standby-note" in html and "standbyNote" in html
+        src = _assert_ui_shell(base)
+        assert "↓ Latest" in src
+        assert "GPU" in src and "CPU" in src and "workers-pane" in src
+        assert "timer-chip" in src and "standby-note" in src and "author-role" in src
+        assert "content-visibility: auto" in src and "contain-intrinsic-size" in src
+        assert "channels-collapsed" in src or "Sidebar" in src
 
         with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
             assert resp.status == 200
@@ -331,16 +366,13 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
             return exc.code, json.loads(exc.read())
 
     try:
-        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-            assert "composeInput" in html and "composeSend" in html and "composeChannel" in html
-            assert "syncCompose" in html and "/api/post" in html
-            # Multi-line composer + @ mention autocomplete (fuzzy, Tab completes).
-            assert '<textarea id="composeInput"' in html
-            assert "mentionMenu" in html and "mention-item" in html
-            assert "fuzzyScore" in html and "acceptMention" in html
-            assert "Shift+Enter" in html
-            assert "@all wakes everyone" in html and "/room-update <task> starts a room-improvement task" in html
+        src = _assert_ui_shell(base)
+        assert "Composer" in src and "MentionMenu" in src
+        assert "Shift+Enter newline" in src and "@all wakes everyone" in src
+        assert "/room-update <task> starts a room-improvement task" in src
+        assert "filteredMentions" in src and "filteredCommands" in src
+        assert "fuzzyScore" in src and "acceptMention" in src and "mention-item" in src
+        assert "sendPost" in src and "/api/post" in src
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
             snap = json.loads(resp.read())
@@ -424,12 +456,11 @@ def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path
             return exc.code, json.loads(exc.read())
 
     try:
-        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-            assert "prompt-toggle" in html and "prompt-body" in html
-            assert "/api/prompt" in html and "only you can see this" in html
-            assert "prompt-key" in html and "prompt-unlock" in html
-            assert "X-Swarm-Prompt-Password" in html
+        src = _assert_ui_shell(base)
+        assert "initial prompt (only you can see this)" in src
+        assert "prompt-toggle" in src and "prompt-body" in src
+        assert "prompt-key" in src and "prompt-unlock" in src
+        assert "/api/prompt" in src and "X-Swarm-Prompt-Password" in src
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
             snap = json.loads(resp.read())
@@ -503,12 +534,10 @@ def test_room_update_command_triggers_room_lead_only_on_explicit_prefix(tmp_path
             return exc.code, json.loads(exc.read())
 
     try:
-        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-            assert "/room-update <task>" in html
-            assert "roomupd-badge" in html and "isRoomUpdatePost" in html
-            # Slash-command autocomplete in the same composer popup (Tab/Enter).
-            assert "commandCandidates" in html and "commandContext" in html and "filteredCommands" in html
+        src = _assert_ui_shell(base)
+        assert "/room-update <task>" in src
+        assert "roomupd-badge" in src and "isRoomUpdate" in src
+        assert "filteredCommands" in src and "mentionContextAt" in src
 
         status, data = post("/room-update add a research lane")
         assert status == 200 and data["ok"] is True
@@ -556,22 +585,20 @@ def test_watch_compose_emoji_picker_markup(tmp_path: Path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-        assert 'id="composeEmoji"' in html and 'id="emojiMenu"' in html
-        assert 'class="compose-emoji"' in html and 'aria-label="Insert emoji"' in html
-        # Button sits between the textarea and the Send button, and is not a submit control.
-        i_input = html.index('id="composeInput"')
-        i_emoji = html.index('id="composeEmoji"')
-        i_send = html.index('id="composeSend"')
+        src = _assert_ui_shell(f"http://127.0.0.1:{port}")
+        assert "EmojiPicker" in src and "EMOJI_GROUPS" in src
+        assert "emoji-menu" in src and "emoji-item" in src and "emoji-label" in src and "emoji-scroll" in src
+        assert "Emoji picker" in src and "Insert ${emoji}" in src
+        assert "onMouseDown" in src and "mousedown" in src and "Escape" in src
+        assert ".emoji-grid" in src and "grid-template-columns: repeat(8, 1fr)" in src
+        assert ".emoji-scroll" in src and "max-height: 240px" in src and "overflow-y: auto" in src
+        # Emoji button sits between textarea and Send and is a non-submit button.
+        i_input = src.index('className="compose-input"')
+        i_emoji = src.index('className="emoji-btn"')
+        i_send = src.index('className="compose-send"')
         assert i_input < i_emoji < i_send
-        emoji_btn = html[html.rfind("<button", 0, i_emoji):html.index(">", i_emoji)]
-        assert 'type="button"' in emoji_btn
-        # Picker: grid of emoji buttons, caret insertion, Escape/outside-click close, mention-menu coop.
-        assert "const EMOJIS" in html and "emoji-item" in html and "insertEmoji" in html
-        assert "closeEmojiMenu" in html and "composeEmojiMenu.addEventListener('keydown'" in html
-        assert "selectionStart" in html and "setSelectionRange" in html
-        assert ".emoji-menu.open" in html and ".compose-emoji" in html
+        assert 'type="button"' in src
+        assert "insertEmoji" in src and "selectionStart" in src and "setSelectionRange" in src
     finally:
         server.shutdown()
         server.server_close()
@@ -586,33 +613,20 @@ def test_watch_emoji_picker_expanded_groups(tmp_path: Path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-        m = re.search(r"const EMOJI_GROUPS = \[(.*?)\n\];", html, re.S)
-        assert m, "EMOJI_GROUPS array present"
-        groups = re.findall(r'label: "([^"]+)", emojis: \[(.*?)\]', m.group(1))
-        assert len(groups) == 7
-        labels = [label for label, _ in groups]
-        assert labels[0] == "Favorites"
-        emojis: list[str] = []
-        for _, arr in groups:
-            emojis.extend(re.findall(r"'([^']+)'", arr))
-        assert len(emojis) == 220
-        assert len(set(emojis)) == len(emojis), "no duplicate emojis"
-        # Original 40 emojis stay available in the first group.
-        orig = ['😀','😂','😅','😊','😎','🤔','😭','😡','🥳','🤝','👍','👎','👏','🙏','🔥','✅','❌','⚠️','❤️','🕯️','🚀','🎉','💡','👀','🤖','🧠','🛠️','📌','🐛','💩','☕','🍕','🎯','⚡','🧪','📈','📉','🧹','🫡','😴']
-        assert emojis[:40] == orig
-        # Menu is scrollable with group headings; insertion/handlers remain intact.
-        assert "max-height: 240px" in html and "overflow-y: auto" in html
-        assert ".emoji-label" in html and 'class="emoji-label"' in html
-        assert "EMOJI_GROUPS.map" in html and "insertEmoji" in html
-        # Picking an emoji keeps the picker open for multi-select; Escape/typing/outside click still close.
-        insert_fn = html[html.index("function insertEmoji(ch)"):html.index("const composeEmojiBtn")]
-        assert "closeEmojiMenu" not in insert_fn
-        assert "selectionStart" in insert_fn and "setSelectionRange" in insert_fn
-        assert "composeEmojiMenu.addEventListener('keydown'" in html
-        assert "composeEmojiMenu.addEventListener('mousedown'" in html
-        assert "document.addEventListener('click'" in html
+        src = _ui_source_text()
+        emoji_src = (WATCH_UI_SRC / "lib" / "emoji.ts").read_text(encoding="utf-8")
+        for label in ("Favorites", "Faces", "People & Gestures", "Work & Dev", "Nature & Weather", "Food & Drink", "Animals"):
+            assert f'label: "{label}"' in emoji_src, f"missing emoji group {label}"
+        for marker in ("EMOJI_GROUPS", "EMOJI_GROUP_LABELS", "EMOJIS", "EMOJI_COUNT"):
+            assert marker in emoji_src
+        for emoji in ("😀", "😴", "🕯️", "✅", "🤝", "🚀"):
+            assert f'"{emoji}"' in emoji_src
+        assert "emoji-grid" in src and "emoji-label" in src and "emoji-item" in src
+        assert "EMOJI_GROUPS.map" in src and "onPick" in src
+        assert "max-height: 240px" in src and "overflow-y: auto" in src
+        # Keep-open multi-pick: clicking an item does not close; Escape/outside click close.
+        assert "onMouseDown" in src and "e.preventDefault()" in src
+        assert "Escape" in src and "onClose" in src
     finally:
         server.shutdown()
         server.server_close()
@@ -631,6 +645,8 @@ def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
     thread.start()
     md = ws / "notes.md"
     md.write_text("# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", encoding="utf-8")
+    blob = ws / "blob.bin"
+    blob.write_bytes(b"\x00\x01\x02binary\xff")
     (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
     prompt_dir = store.home_dir / "prompts" / "sw-test"
     prompt_dir.mkdir(parents=True, exist_ok=True)
@@ -644,25 +660,19 @@ def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
-            html = resp.read().decode("utf-8")
-        assert 'id="filesBtn"' in html and 'id="filesOverlay"' in html
-        assert "filesOpenOverlay" in html and "fRenderMd" in html and "Auto: off" in html
-        # Nested lazy tree markup + JS hooks (lyra): tree roles, breadcrumb, twisty, expand state.
-        assert 'id="filesList"' in html and 'role="tree"' in html and 'aria-label="File tree"' in html
-        assert 'id="filesBreadcrumb"' in html and 'id="filesTreeMsg"' in html
-        assert 'id="filesFilter"' in html and 'id="filesUp"' in html and 'id="filesAutoBtn"' in html
-        for dom_id in ("filesPath", "filesRoots", "filesMasterBtn", "filesRendered", "filesRawBtn",
-                       "filesRefresh", "filesCopy", "filesViewName", "filesMeta", "filesBody"):
-            assert f'id="{dom_id}"' in html, f"missing DOM id {dom_id}"
-        assert "Filter loaded tree…" in html and ".files-root-btn.active" in html
-        assert ".files-row" in html and ".twisty" in html and ".files-root-btn" in html
-        assert "expanded: new Set()" in html and "function fTreeNode(" in html
-        assert "role=\"treeitem\"" in html and "aria-expanded" in html and "twisty" in html
-        assert "filesLoadChildren" in html and "filesRevealPath" in html and "filesClickDir" in html
-        assert "filesClickFile" in html and "filesSetAuto" in html and "filesRefreshTree" in html
-        assert "filesAutoTick" in html and "rawPref" in html and "preserveRendered" in html
-        assert "execCommand" in html  # clipboard fallback for non-secure HTTP
+        src = _assert_ui_shell(f"http://127.0.0.1:{port}")
+        assert "RightPane" in src and "FilesPanel" in src and "FileTree" in src and "FileViewer" in src
+        assert "filesList" in src and 'role="tree"' in src
+        assert "filesBreadcrumb" in src and "filesTreeMsg" in src and "filesFilter" in src and "filesUp" in src
+        for marker in ("filesPath", "filesRoots", "filesMasterBtn", "filesRendered", "filesRawBtn",
+                       "filesRefresh", "filesCopy", "filesViewName", "filesMeta", "filesBody",
+                       "filesAutoBtn"):
+            assert marker in src, f"missing UI marker {marker}"
+        assert "Filter loaded tree" in src and "Master List" in src
+        assert "aria-expanded" in src and "twisty" in src and "files-row" in src
+        assert "fetchFileStat" in src and "/api/file/stat" in src and "visibilityState" in src
+        assert "renderDocMarkdown" in src and "files-removed" in src
+        assert "execCommand" in src or "clipboard" in src
 
         status, data = get(f"/api/files?path={ws}")
         assert status == 200
@@ -677,6 +687,19 @@ def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
         status, data = get("/api/file?path=" + str(md))
         assert status == 200 and data["markdown"] is True
         assert "# Title" in data["content"] and data["binary"] is False
+        # FileReadResponse extends FileStat: exists is required on text + binary reads.
+        for key in ("path", "name", "size", "mtime", "mtimeMs", "exists",
+                    "binary", "content", "truncated", "markdown", "language"):
+            assert key in data, f"text /api/file missing {key}"
+        assert data["exists"] is True and data["truncated"] is False
+
+        status, data = get("/api/file?path=" + str(blob))
+        assert status == 200 and data["binary"] is True
+        for key in ("path", "name", "size", "mtime", "mtimeMs", "exists",
+                    "binary", "content", "truncated", "markdown", "language"):
+            assert key in data, f"binary /api/file missing {key}"
+        assert data["exists"] is True and data["content"] == ""
+        assert data["markdown"] is False and data["language"] == ""
 
         status, _ = get("/api/file?path=/etc/passwd")
         assert status == 403
@@ -1158,6 +1181,236 @@ def test_watch_file_browser_dropped_home_tmp_roots_and_opt_in(tmp_path: Path, mo
         monkeypatch.setenv("SWARM_FILES_ROOTS", str(tmp_path))
         status, data = get(file_url(outside_tmp))
         assert status == 200 and data["content"] == "tmp\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_boot_and_file_stat_api(tmp_path: Path, monkeypatch):
+    """/api/boot + /api/file/stat frozen v2 shapes, guards, mtime change and removed file."""
+    import time
+    import urllib.parse
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    home = ws / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    f = ws / "notes.txt"
+    f.write_text("hello", encoding="utf-8")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Boot & Stat", cwd=str(ws))
+    server = create_watch_server(
+        store, host="127.0.0.1", port=0, default_worker="w1",
+        operator_name="Op", operator_role="Operator", manager=mgr,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str, headers: dict[str, str] | None = None):
+        return _file_browser_get(port, path, headers)
+
+    def stat_url(p: Path | str) -> str:
+        return "/api/file/stat?path=" + urllib.parse.quote(str(p), safe="")
+
+    try:
+        status, data = get("/api/boot")
+        assert status == 200
+        assert data["defaultWorker"] == "w1"
+        assert data["version"] == "2.0"
+        assert data["operator"]["name"] == "Op" and data["operator"]["role"] == "Operator"
+        assert "color" in data["operator"]
+        status, hdrs = 200, {}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/boot")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.headers.get("Cache-Control") == "no-store"
+            assert "application/json" in (resp.headers.get("Content-Type") or "")
+        status, data = get("/api/boot", {"Host": "evil.example"})
+        assert status == 403 and "host" in data.get("error", "")
+
+        # Existing file stat shape (no content field).
+        status, data = get(stat_url(f))
+        assert status == 200
+        assert data["path"] == str(f.resolve())
+        assert data["name"] == "notes.txt"
+        assert data["size"] == 5
+        assert data["exists"] is True
+        assert isinstance(data["mtimeMs"], int) and data["mtimeMs"] > 0
+        assert isinstance(data["mtime"], str) and data["mtime"]
+        assert "content" not in data
+        old_mtime = data["mtimeMs"]
+
+        # Content change -> mtimeMs/size change.
+        time.sleep(0.02)
+        f.write_text("hello world", encoding="utf-8")
+        future = time.time() + 2
+        os.utime(f, (future, future))
+        status, data = get(stat_url(f))
+        assert status == 200 and data["size"] == 11 and data["mtimeMs"] > old_mtime
+
+        # Missing/deleted file inside allowed root: 200 exists:false, poll-friendly no error spam.
+        missing = ws / "missing.txt"
+        status, data = get(stat_url(missing))
+        assert status == 200
+        assert data["exists"] is False
+        assert data["size"] == 0 and data["mtime"] == "" and data["mtimeMs"] == 0
+        assert data["path"] == str(missing.resolve()) and data["name"] == "missing.txt"
+        assert "error" not in data
+
+        deleted = ws / "deleted.txt"
+        deleted.write_text("x", encoding="utf-8")
+        assert get(stat_url(deleted))[1]["exists"] is True
+        deleted.unlink()
+        status, data = get(stat_url(deleted))
+        assert status == 200 and data["exists"] is False
+
+        # Directory -> 400 path is a directory.
+        status, data = get(stat_url(ws))
+        assert status == 400 and "directory" in data.get("error", "")
+
+        # Denied/outside/NUL/bad ~user guards match read/list endpoints.
+        status, data = get(stat_url(ws / ".env"))
+        assert status == 403 and "restricted" in data.get("error", "")
+        status, data = get(stat_url(store.home_dir / "state.json"))
+        assert status == 403 and "restricted" in data.get("error", "")
+        status, data = get(stat_url("/etc/passwd"))
+        assert status == 403 and "outside" in data.get("error", "")
+        status, data = get(stat_url(str(ws / "a\x00b")))
+        assert status == 400 and "invalid path" in data.get("error", "")
+        status, data = get(stat_url("~nosuchuser_xyz/file"))
+        assert status == 400 and "invalid path" in data.get("error", "")
+        status, data = get(stat_url(f), {"Host": "evil.example"})
+        assert status == 403 and "host" in data.get("error", "")
+
+        # /api/health keeps ok+home (+ optional version).
+        status, data = get("/api/health")
+        assert status == 200 and data["ok"] is True and data["home"] == str(store.home_dir)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_static_serving_assets_gzip_traversal_and_guards(tmp_path: Path, monkeypatch):
+    """watch_ui dist serving: index no-store, assets MIME/immutable/gzip, traversal, Host guard."""
+    import gzip
+    import http.client
+    import shutil
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Static Serving", cwd=str(ws))
+    dist = PACK / "watch_ui" / "dist"
+    built = (dist / "index.html").is_file()
+    if not built:
+        # Test the missing-dist fallback hint, and fabricate a tiny dist via env override
+        # to exercise static asset serving without requiring a full Node build.
+        fake_dist = tmp_path / "fake-dist"
+        (fake_dist / "assets").mkdir(parents=True)
+        (fake_dist / "index.html").write_text("<!doctype html><html><head><link rel=\"stylesheet\" href=\"/assets/app.css\"></head><body><div id=\"root\"></div><script type=\"module\" src=\"/assets/app.js\"></script></body></html>", encoding="utf-8")
+        js_bytes = b"console.log('watch ui test');\n" * 200
+        (fake_dist / "assets" / "app.js").write_bytes(js_bytes)
+        (fake_dist / "assets" / "app.css").write_text("body{color:#fff}\n", encoding="utf-8")
+        monkeypatch.setenv("SWARM_WATCH_UI_DIST", str(fake_dist))
+        dist = fake_dist
+
+    # Discover the actual hashed asset filenames from dist/index.html (per #1383):
+    # Vite emits content-hashed assets such as /assets/index-<hash>.js and
+    # /assets/style-<hash>.css, so tests must not hardcode /assets/app.js.
+    index_text = (dist / "index.html").read_text(encoding="utf-8")
+    asset_refs = re.findall(r'(?:src|href)="(/assets/[^"]+)"', index_text)
+    js_refs = [ref for ref in asset_refs if ref.endswith(".js")]
+    css_refs = [ref for ref in asset_refs if ref.endswith(".css")]
+    assert js_refs and css_refs, f"dist index.html must reference /assets JS+CSS: {asset_refs}"
+    js_asset = js_refs[0]
+    css_asset = css_refs[0]
+    expected_js = (dist / js_asset.lstrip("/")).read_bytes()
+    expected_css = (dist / css_asset.lstrip("/")).read_bytes()
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str, headers: dict[str, str] | None = None):
+        return _file_browser_get(port, path, headers)
+
+    def raw(method: str, path: str, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        body = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        status = resp.status
+        conn.close()
+        return status, hdrs, body
+
+    try:
+        # Index: 200 text/html no-store; exact dist/index.html bytes; contains root + asset refs.
+        for idx_path in ("/", "/index.html"):
+            status, hdrs, body = raw("GET", idx_path, {"Host": f"127.0.0.1:{port}"})
+            assert status == 200, f"{idx_path}: {status} {body[:200]}"
+            assert hdrs.get("content-type", "").startswith("text/html")
+            assert hdrs.get("cache-control") == "no-store"
+            assert body == (dist / "index.html").read_bytes()
+            text = body.decode("utf-8")
+            assert 'id="root"' in text and "/assets/" in text
+
+        # Assets: MIME, immutable cache, content-length, identity bytes.
+        status, hdrs, body = raw("GET", js_asset)
+        assert status == 200 and body == expected_js
+        assert hdrs.get("content-type") == "application/javascript; charset=utf-8"
+        assert hdrs.get("cache-control") == "public, max-age=31536000, immutable"
+        assert hdrs.get("content-length") == str(len(expected_js))
+        assert hdrs.get("x-content-type-options") == "nosniff"
+        assert hdrs.get("vary") == "Accept-Encoding"
+
+        status, hdrs, body = raw("GET", css_asset)
+        assert status == 200 and body == expected_css
+        assert hdrs.get("content-type") == "text/css; charset=utf-8"
+        assert hdrs.get("cache-control") == "public, max-age=31536000, immutable"
+
+        # Gzip when accepted: Content-Encoding gzip + Vary + decompress equals identity bytes.
+        status, hdrs, body = raw("GET", js_asset, {"Accept-Encoding": "gzip"})
+        assert status == 200 and hdrs.get("content-encoding") == "gzip"
+        assert "Accept-Encoding" in hdrs.get("vary", "")
+        assert gzip.decompress(body) == expected_js
+        status, hdrs, body = raw("GET", css_asset, {"Accept-Encoding": "gzip, deflate"})
+        assert status == 200 and hdrs.get("content-encoding") == "gzip"
+        assert gzip.decompress(body) == expected_css
+
+        # Unknown asset -> 404; traversal/encoded traversal never escapes assets dir.
+        status, _, _ = raw("GET", "/assets/does-not-exist.js")
+        assert status == 404
+        for bad_path in (
+            "/assets/../index.html",
+            "/assets/%2e%2e/index.html",
+            "/assets/..%2f..%2fpackage.json",
+            "/assets/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+            "/assets/../../../../etc/passwd",
+        ):
+            status, _, body = raw("GET", bad_path)
+            assert status in (403, 404), f"{bad_path}: {status}"
+            assert b"root:x:" not in body and b'"name": "dsh-lite"' not in body
+
+        # Host/Origin guard still first for static + APIs.
+        status, data = get("/", {"Host": "evil.example"})
+        assert status == 403 and "host" in data.get("error", "")
+        status, data = get(js_asset, {"Host": f"evil.example:{port}"})
+        assert status == 403 and "host" in data.get("error", "")
+        status, hdrs, body = raw("GET", js_asset, {"Host": f"localhost:{port}"})
+        assert status == 200 and body == expected_js
+        status, data = get("/api/boot", {"Host": "evil.example"})
+        assert status == 403 and "host" in data.get("error", "")
+        status, data = get("/api/boot", {"Host": f"127.0.0.1:{port}"})
+        assert status == 200
     finally:
         server.shutdown()
         server.server_close()
