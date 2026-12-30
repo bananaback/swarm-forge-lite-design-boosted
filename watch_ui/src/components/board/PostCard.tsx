@@ -8,6 +8,7 @@ export interface PostCardProps {
   operator?: OperatorInfo | null;
   role?: string;
   color?: string;
+  knownMentions?: ReadonlySet<string>;
   onFetchPrompt?: (worker: string, password: string) => Promise<PromptResponse>;
 }
 
@@ -18,13 +19,60 @@ interface WelcomeFields {
 
 type PromptStatus = "idle" | "locked" | "loading" | "ready" | "unavailable";
 
-function PostCardImpl({ post, operator, role, color, onFetchPrompt }: PostCardProps) {
+const MENTION_BOUNDARY_BEFORE = /[A-Za-z0-9._+-]/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Ignore mentions quoted inside fenced/inline code or URLs. */
+function stripCodeAndUrls(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\n]+`/g, " ")
+    .replace(/https?:\/\/[^\s)]+/g, " ");
+}
+
+/**
+ * Classify a post for operator highlights (#1843):
+ *  - "own": the post author is the operator (`from === operator.name`)
+ *  - "addressed": the post text mentions `@<operator.name>` (case-insensitive,
+ *    spaces allowed) or the `@operator` fallback, with word/email boundaries
+ *    so `@Vo Trong Tin2` and `a@Vo Trong Tin` do not match
+ */
+export function operatorPostHighlight(
+  from: string,
+  text: string,
+  operator?: OperatorInfo | null,
+): "own" | "addressed" | null {
+  if (!operator) return null;
+  const name = String(operator.name || "").trim();
+  if (name && from === name) return "own";
+  const body = stripCodeAndUrls(String(text || ""));
+  if (!body.includes("@")) return null;
+  const candidates = new Set<string>();
+  if (name) candidates.add(name);
+  candidates.add("operator");
+  for (const candidate of candidates) {
+    const re = new RegExp(
+      `(^|[^A-Za-z0-9._+-])@${escapeRegExp(candidate)}(?![A-Za-z0-9_-])`,
+      "iu",
+    );
+    if (re.test(body)) return "addressed";
+  }
+  return null;
+}
+
+function PostCardImpl({ post, operator, role, color, knownMentions, onFetchPrompt }: PostCardProps) {
   const extra = post as Post & WelcomeFields;
   const isWelcome = extra.kind === "welcome";
   const worker = extra.welcome?.worker;
   const authorColor = isWelcome ? "#34d399" : color || agentColor(post.from, operator);
-  const isOperatorPost = Boolean(operator && post.from === operator.name);
   const text = String(post.text || "");
+  const highlight = operatorPostHighlight(post.from, text, operator);
+  const isOperatorPost = highlight === "own";
+  const isAddressedToOperator = highlight === "addressed";
+  const borderColor = isOperatorPost ? "#38bdf8" : isAddressedToOperator ? "#fbbf24" : authorColor;
   const head = text.slice(0, 140);
   const isRoomUpdate = /^@[A-Za-z0-9_-]+ \[room-update\]/i.test(text.trim());
   const isDone = !(post.from === "coordinator" || isOperatorPost) && (head.includes("[done]") || head.includes("[VERIFIED]"));
@@ -97,9 +145,9 @@ function PostCardImpl({ post, operator, role, color, onFetchPrompt }: PostCardPr
 
   return (
     <article
-      className={`post${isWelcome ? " welcome" : ""}`}
+      className={`post${isWelcome ? " welcome" : ""}${isOperatorPost ? " operator-own" : ""}${isAddressedToOperator ? " addressed-to-operator" : ""}`}
       id={`post-${post.seq}`}
-      style={{ borderLeftColor: authorColor }}
+      style={{ borderLeftColor: borderColor }}
     >
       <div className="post-head">
         <span className="seq">#{post.seq}</span>
@@ -107,6 +155,8 @@ function PostCardImpl({ post, operator, role, color, onFetchPrompt }: PostCardPr
           {post.from}
         </span>
         {role ? <span className="author-role mono">{role}</span> : null}
+        {isOperatorPost ? <span className="op-badge you-badge">you</span> : null}
+        {isAddressedToOperator ? <span className="op-badge to-you-badge">to you</span> : null}
         <span className="ch-tag">#{post.channel}</span>
         {isRoomUpdate ? <span className="roomupd-badge">room update</span> : null}
         {isDone ? <span className="done-badge">done</span> : null}
@@ -114,7 +164,7 @@ function PostCardImpl({ post, operator, role, color, onFetchPrompt }: PostCardPr
         <span className="post-time mono">{fmtTime(post.timestamp)}</span>
       </div>
       <div className="post-body">
-        {renderBoardMarkdown(text, (name) => agentColor(name, operator))}
+        {renderBoardMarkdown(text, (name) => agentColor(name, operator), knownMentions)}
       </div>
       {isWelcome && worker ? (
         <>
@@ -171,6 +221,7 @@ export const PostCard = memo(PostCardImpl, (prev, next) => {
     prev.operator?.color === next.operator?.color &&
     prev.role === next.role &&
     prev.color === next.color &&
+    prev.knownMentions === next.knownMentions &&
     prev.onFetchPrompt === next.onFetchPrompt
   );
 });

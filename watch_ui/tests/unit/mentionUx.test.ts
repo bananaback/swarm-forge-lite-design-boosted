@@ -1,0 +1,230 @@
+/**
+ * Mention UX regression tests (tess, #1816):
+ *  - chatbox pills only for known names / @all / @#channel, email-safe boundary
+ *  - accidental pasted/unconfirmed @tokens never become active mentions
+ *  - Taskboard -> PostCard -> boardMarkdown known-name wiring
+ */
+import { describe, expect, it } from "vitest";
+import { createElement, Fragment } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  buildKnownMentionNames,
+  renderBoardMarkdown,
+} from "../../src/lib/boardMarkdown";
+import {
+  filterConfirmedTags,
+  neutralizeUnconfirmedMentions,
+} from "../../src/components/board/MentionMenu";
+import { Composer } from "../../src/components/board/Composer";
+import { Taskboard } from "../../src/components/board/Taskboard";
+import { operatorPostHighlight } from "../../src/components/board/PostCard";
+import { makeChannel, makePost, makeWorker } from "./helpers";
+
+function htmlOf(node: unknown): string {
+  return renderToStaticMarkup(createElement(Fragment, null, node as never));
+}
+
+const mentionSpans = (html: string): string[] => html.match(/<span class="mention"[^>]*>[^<]*<\/span>/g) ?? [];
+
+describe("known mention names", () => {
+  it("collects workers (incl. historical/killed), groups, operator, special roles and channels", () => {
+    const names = buildKnownMentionNames(
+      [
+        makeWorker("aria", { state: "working" }),
+        makeWorker("knox", { state: "killed" }),
+        makeWorker("worker-1"),
+        makeWorker("worker-2"),
+      ],
+      { name: "operator", role: "owner" },
+      [makeChannel("main"), makeChannel("wave15")],
+    );
+    for (const n of ["aria", "knox", "worker-1", "worker-2", "worker", "operator", "all", "coordinator", "system", "main", "wave15"]) {
+      expect(names.has(n), `expected known mention ${n}`).toBe(true);
+    }
+    expect(names.has("ghost")).toBe(false);
+  });
+});
+
+describe("boardMarkdown mention pills", () => {
+  const known = new Set(["aria", "all", "wave15", "operator"]);
+
+  it("styles known @name/@all/@#channel as .mention pills and leaves unknown/email/code/URL plain", () => {
+    const text = "hey @aria and @all, ping @#wave15; mail a@b.com; unknown @ghost; `@aria`; https://x.com/@aria";
+    const html = htmlOf(renderBoardMarkdown(text, undefined, known));
+    const spans = mentionSpans(html);
+    expect(spans).toHaveLength(3);
+    expect(html).toContain(">@aria</span>");
+    expect(html).toContain(">@all</span>");
+    expect(html).toContain(">@#wave15</span>");
+    // Email is preserved verbatim and never split into a mention pill.
+    expect(html).toContain("a@b.com");
+    expect(html).not.toContain("a<span class=\"mention\"");
+    // Unknown name stays plain text.
+    expect(html).toContain("@ghost");
+    expect(html).not.toContain(">@ghost</span>");
+    // Inline code and URLs are not mention-pilled.
+    expect(html).toMatch(/<code>@aria<\/code>/);
+    expect(html).toMatch(/<a [^>]*>https:\/\/x\.com\/@aria<\/a>/);
+  });
+
+  it("allows punctuation boundaries like (@aria) and start-of-line mentions", () => {
+    const html = htmlOf(renderBoardMarkdown("@aria ping (@all)", undefined, known));
+    expect(mentionSpans(html)).toHaveLength(2);
+  });
+
+  it("keeps legacy 2-arg calls boundary-safe (email unstyled, standalone @name styled)", () => {
+    const html = htmlOf(renderBoardMarkdown("mail a@b.com to @aria"));
+    const spans = mentionSpans(html);
+    expect(spans).toHaveLength(1);
+    expect(html).toContain(">@aria</span>");
+    expect(html).toContain("a@b.com");
+  });
+
+  it("Taskboard passes known names to PostCard: known names pill, email/unknown plain", () => {
+    const html = renderToStaticMarkup(
+      createElement(Taskboard, {
+        swarmTitle: "Mention Board",
+        posts: [makePost(1, { text: "hey @aria and @all, ping @ghost, mail a@b.com" })],
+        postsVersion: 1,
+        operator: { name: "operator", role: "owner" },
+        workers: [makeWorker("aria")],
+        channels: [makeChannel("wave15")],
+        activeChannel: "*",
+        defaultChannel: "wave15",
+        rightOpen: false,
+        rightTab: "stream",
+        onOpenTab: () => {},
+        onSendPost: async () => ({ ok: true }),
+        onFetchPrompt: async () => ({ prompt: "" }),
+      }),
+    );
+    const spans = mentionSpans(html);
+    expect(spans).toHaveLength(2);
+    expect(html).toContain(">@aria</span>");
+    expect(html).toContain(">@all</span>");
+    expect(html).toContain("a@b.com");
+    expect(html).not.toContain(">@ghost</span>");
+    expect(html).not.toContain(">@b</span>");
+  });
+});
+
+describe("unconfirmed @token neutralization (Tab-only mentions)", () => {
+  it("neutralizes pasted/unconfirmed @all/@name but preserves Tab-confirmed tags and emails", () => {
+    const out = neutralizeUnconfirmedMentions("hi @all and @aria, mail a@b.com", ["aria"]);
+    expect(out).toBe("hi @\u200ball and @aria, mail a@b.com");
+    // Neutralized token renders as plain text in the chatbox even if name is known.
+    const html = htmlOf(renderBoardMarkdown(out, undefined, new Set(["all", "aria"])));
+    const spans = mentionSpans(html);
+    expect(spans).toHaveLength(1);
+    expect(html).toContain(">@aria</span>");
+    expect(html).not.toContain(">@all</span>");
+  });
+
+  it("neutralizes every @token when nothing was confirmed via Tab", () => {
+    const out = neutralizeUnconfirmedMentions("@all @aria @#wave15 plain", []);
+    expect(out).toBe("@\u200ball @\u200baria @\u200b#wave15 plain");
+    expect(mentionSpans(htmlOf(renderBoardMarkdown(out, undefined, new Set(["all", "aria", "wave15"]))))).toHaveLength(0);
+  });
+
+  it("filterConfirmedTags keeps only tags still present in the text (case-insensitive)", () => {
+    expect(filterConfirmedTags("hey @aria and @ALL", ["aria", "all", "bob"])).toEqual(["aria", "all"]);
+    expect(filterConfirmedTags("no tags here", ["aria"])).toEqual([]);
+    expect(filterConfirmedTags("", ["aria"])).toEqual([]);
+  });
+});
+
+describe("composer static help removed", () => {
+  it("renders no static Enter/Shift+Enter/@all help string", () => {
+    const html = renderToStaticMarkup(
+      createElement(Composer, {
+        channels: [makeChannel("main")],
+        workers: [makeWorker("aria")],
+        operator: { name: "operator", role: "owner" },
+        defaultChannel: "main",
+        activeChannel: "main",
+        onSend: async () => ({ ok: true }),
+      }),
+    );
+    expect(html).not.toContain("Enter to send");
+    expect(html).not.toContain("Shift+Enter newline");
+    expect(html).not.toContain("@all wakes everyone");
+    expect(html).toContain("textarea");
+    expect(html).toContain("/room-update &lt;task&gt;");
+  });
+});
+
+describe("operator message highlights (#1843)", () => {
+  const operator = { name: "Vo Trong Tin", role: "owner" };
+
+  it("classifies own posts and @<operator.name> mentions case-insensitively with @operator fallback", () => {
+    expect(operatorPostHighlight("Vo Trong Tin", "hello team", operator)).toBe("own");
+    // Own post wins even when the text also tags the operator.
+    expect(operatorPostHighlight("Vo Trong Tin", "note to @Vo Trong Tin", operator)).toBe("own");
+    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin please", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "PING @vo trong tin!", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@VO TRONG TIN, check this", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "cc @operator for review", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "hello", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "hello @Vo Trong Tin", null)).toBeNull();
+  });
+
+  it("does not false-positive on extended names, partial names, emails, or missing @", () => {
+    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin2", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin_2", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "mail a@Vo Trong Tin", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "mail a@operator.example", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "ping @Vo Trong", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "Vo Trong Tin said hi", operator)).toBeNull();
+  });
+
+  it("ignores @<operator.name> quoted inside inline/fenced code or URLs", () => {
+    expect(operatorPostHighlight("aria", "see `@Vo Trong Tin` in docs", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "```\n@Vo Trong Tin\n```", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "https://example.com/@Vo Trong Tin", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "`@Vo Trong Tin` but really @Vo Trong Tin", operator)).toBe("addressed");
+  });
+
+  it("renders .operator-own + 'you' badge and .addressed-to-operator + 'to you' badge in Taskboard", () => {
+    const html = renderToStaticMarkup(
+      createElement(Taskboard, {
+        swarmTitle: "Highlight Board",
+        posts: [
+          makePost(1, { from: "Vo Trong Tin", text: "my own update" }),
+          makePost(2, { from: "aria", text: "ping @vo trong tin please" }),
+          makePost(3, { from: "vera", text: "nothing special" }),
+          makePost(4, { from: "cato", text: "false positives: @Vo Trong Tin2 a@Vo Trong Tin a@operator.example" }),
+        ],
+        postsVersion: 1,
+        operator,
+        workers: [makeWorker("aria"), makeWorker("vera"), makeWorker("cato")],
+        channels: [makeChannel("wave15")],
+        activeChannel: "*",
+        defaultChannel: "wave15",
+        rightOpen: false,
+        rightTab: "stream",
+        onOpenTab: () => {},
+        onSendPost: async () => ({ ok: true }),
+        onFetchPrompt: async () => ({ prompt: "" }),
+      }),
+    );
+    expect(html.match(/class="post operator-own"/g) ?? []).toHaveLength(1);
+    expect(html.match(/class="post addressed-to-operator"/g) ?? []).toHaveLength(1);
+    expect(html).toContain("you-badge");
+    expect(html).toContain("to-you-badge");
+    // Own post has the 'you' badge; addressed post has 'to you'; false-positive post neither.
+    const ownCard = html.slice(html.indexOf('id="post-1"'), html.indexOf('id="post-2"'));
+    const addrCard = html.slice(html.indexOf('id="post-2"'), html.indexOf('id="post-3"'));
+    const plainCard = html.slice(html.indexOf('id="post-3"'), html.indexOf('id="post-4"'));
+    const falseCard = html.slice(html.indexOf('id="post-4"'));
+    expect(ownCard).toContain('class="op-badge you-badge"');
+    expect(ownCard).not.toContain('class="op-badge to-you-badge"');
+    expect(ownCard).toContain("border-left-color:#38bdf8");
+    expect(addrCard).toContain('class="op-badge to-you-badge"');
+    expect(addrCard).not.toContain('class="op-badge you-badge"');
+    expect(addrCard).toContain("border-left-color:#fbbf24");
+    expect(plainCard).not.toContain("operator-own");
+    expect(plainCard).not.toContain("addressed-to-operator");
+    expect(falseCard).not.toContain("addressed-to-operator");
+    expect(falseCard).not.toContain("to-you-badge");
+  });
+});

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { OperatorInfo } from "../types";
+import type { ChannelInfo, OperatorInfo, WorkerInfo } from "../types";
 
 const AGENT_PALETTE = [
   "#22d3ee", "#fbbf24", "#a78bfa", "#fb923c", "#60a5fa", "#f472b6", "#818cf8", "#facc15", "#c084fc", "#f87171",
@@ -21,8 +21,48 @@ export function agentColor(name: string | null | undefined, operator?: OperatorI
 }
 
 const INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|@#?[A-Za-z0-9_-]+|https?:\/\/[^\s)]+)/g;
+const WORD_BOUNDARY_BEFORE = /[A-Za-z0-9_.\-]/;
 
-function renderInline(text: string, colorFor: (name: string) => string, keyPrefix: string): ReactNode[] {
+/**
+ * Names that render as mention pills in the chatbox: live/historical workers,
+ * worker groups (prefix of `name-N` with >=2 members), the operator, special
+ * roles (`all`, `coordinator`, `system`) and channels (`@#channel`).
+ */
+export function buildKnownMentionNames(
+  workers: WorkerInfo[] | null | undefined,
+  operator?: OperatorInfo | null,
+  channels?: ChannelInfo[] | null,
+): ReadonlySet<string> {
+  const names = new Set<string>(["all", "coordinator", "system"]);
+  if (operator?.name) names.add(operator.name);
+  const groups: Record<string, number> = {};
+  for (const w of workers || []) {
+    const name = w?.name;
+    if (!name) continue;
+    names.add(name);
+    const m = /^(.+)-(\d+)$/.exec(name);
+    if (m && m[1]) groups[m[1]] = (groups[m[1]] || 0) + 1;
+  }
+  for (const [g, count] of Object.entries(groups)) {
+    if (count >= 2) names.add(g);
+  }
+  for (const c of channels || []) {
+    if (c?.name) names.add(c.name);
+  }
+  return names;
+}
+
+function isBoundary(text: string, start: number): boolean {
+  if (start <= 0) return true;
+  return !WORD_BOUNDARY_BEFORE.test(text[start - 1] ?? "");
+}
+
+function renderInline(
+  text: string,
+  colorFor: (name: string) => string,
+  keyPrefix: string,
+  knownNames?: ReadonlySet<string>,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   let last = 0;
   let index = 0;
@@ -38,7 +78,11 @@ function renderInline(text: string, colorFor: (name: string) => string, keyPrefi
       nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
     } else if (token.startsWith("**") && token.endsWith("**")) {
       nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
-    } else if (token.startsWith("@")) {
+    } else if (
+      token.startsWith("@") &&
+      isBoundary(text, start) &&
+      (!knownNames || knownNames.has(token.startsWith("@#") ? token.slice(2) : token.slice(1)))
+    ) {
       const name = token.startsWith("@#") ? token.slice(2) : token.slice(1);
       const color = token.startsWith("@#") ? "#a1a1aa" : colorFor(name);
       nodes.push(
@@ -46,6 +90,9 @@ function renderInline(text: string, colorFor: (name: string) => string, keyPrefi
           {token}
         </span>,
       );
+    } else if (token.startsWith("@")) {
+      // Email-like token (a@b.com) or unknown/pasted @name: keep as plain text.
+      nodes.push(token);
     } else {
       nodes.push(
         <a key={key} href={token} target="_blank" rel="noopener noreferrer">
@@ -67,6 +114,7 @@ function renderInline(text: string, colorFor: (name: string) => string, keyPrefi
 export function renderBoardMarkdown(
   raw: string,
   colorFor: (name: string) => string = (name) => agentColor(name),
+  knownNames?: ReadonlySet<string>,
 ): ReactNode {
   const lines = String(raw ?? "").replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
@@ -94,7 +142,7 @@ export function renderBoardMarkdown(
       continue;
     }
     const key = `b${b++}`;
-    blocks.push(<p key={key}>{renderInline(line, colorFor, key)}</p>);
+    blocks.push(<p key={key}>{renderInline(line, colorFor, key, knownNames)}</p>);
     i += 1;
   }
   return <>{blocks}</>;
@@ -103,8 +151,9 @@ export function renderBoardMarkdown(
 export interface BoardMarkdownProps {
   text: string;
   colorFor?: (name: string) => string;
+  knownNames?: ReadonlySet<string>;
 }
 
-export function BoardMarkdown({ text, colorFor }: BoardMarkdownProps) {
-  return <>{renderBoardMarkdown(text, colorFor)}</>;
+export function BoardMarkdown({ text, colorFor, knownNames }: BoardMarkdownProps) {
+  return <>{renderBoardMarkdown(text, colorFor, knownNames)}</>;
 }

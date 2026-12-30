@@ -8,7 +8,7 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { agentColor } from "../../lib/boardMarkdown";
+import { agentColor, buildKnownMentionNames } from "../../lib/boardMarkdown";
 import type {
   ChannelInfo,
   OperatorInfo,
@@ -45,6 +45,7 @@ interface BoardListProps {
   version: number;
   operator?: OperatorInfo | null;
   roles: Map<string, string>;
+  knownMentions: ReadonlySet<string>;
   onFetchPrompt: (worker: string, password: string) => Promise<PromptResponse>;
   listRef?: RefObject<HTMLDivElement | null>;
 }
@@ -54,6 +55,7 @@ const BoardList = memo(function BoardList({
   version,
   operator,
   roles,
+  knownMentions,
   onFetchPrompt,
   listRef,
 }: BoardListProps) {
@@ -69,6 +71,7 @@ const BoardList = memo(function BoardList({
             operator={operator}
             role={roles.get(post.from) || ""}
             color={agentColor(post.from, operator)}
+            knownMentions={knownMentions}
             onFetchPrompt={onFetchPrompt}
           />
         ))
@@ -112,6 +115,11 @@ export const Taskboard = memo(function Taskboard({
     if (activeChannel === "*") return posts;
     return posts.filter((p) => p.channel === activeChannel);
   }, [posts, activeChannel, postsVersion]);
+
+  const knownMentions = useMemo(
+    () => buildKnownMentionNames(workers, operator, channels),
+    [workers, operator, channels],
+  );
 
   const hiddenCount = Math.max(0, visiblePosts.length - windowLimit);
   const shownPosts = useMemo(
@@ -319,6 +327,7 @@ export const Taskboard = memo(function Taskboard({
           version={postsVersion}
           operator={operator}
           roles={roles}
+          knownMentions={knownMentions}
           onFetchPrompt={onFetchPrompt}
           listRef={listRef}
         />

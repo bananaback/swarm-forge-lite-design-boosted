@@ -1,9 +1,9 @@
 import { memo } from "react";
-import type { WorkerInfo } from "../../types";
+import type { ChannelInfo, WorkerInfo } from "../../types";
 
 export interface MentionItem {
   value: string;
-  kind: "worker" | "group" | "all" | "command";
+  kind: "worker" | "group" | "channel" | "all" | "command";
   hint: string;
 }
 
@@ -14,7 +14,7 @@ export interface MentionContext {
   mode: "mention" | "command";
 }
 
-export function mentionCandidates(workers: WorkerInfo[]): MentionItem[] {
+export function mentionCandidates(workers: WorkerInfo[], channels: ChannelInfo[] = []): MentionItem[] {
   const out: MentionItem[] = [];
   const live = (workers || []).filter((w) => w.state !== "killed");
   for (const w of live) out.push({ value: w.name, kind: "worker", hint: w.role || w.state || "worker" });
@@ -27,6 +27,9 @@ export function mentionCandidates(workers: WorkerInfo[]): MentionItem[] {
     if (members.length >= 2 && !live.some((w) => w.name === g)) {
       out.push({ value: g, kind: "group", hint: `group · ${members.join(", ")}` });
     }
+  }
+  for (const c of channels || []) {
+    if (c?.name) out.push({ value: `#${c.name}`, kind: "channel", hint: c.topic || "channel" });
   }
   out.push({ value: "all", kind: "all", hint: "wake every worker" });
   return out;
@@ -56,8 +59,12 @@ export function fuzzyScore(query: string, text: string): number {
   return 300 - gaps * 5 - first * 2 - t.length;
 }
 
-export function filteredMentions(query: string, workers: WorkerInfo[]): MentionItem[] {
-  const scored = mentionCandidates(workers)
+export function filteredMentions(
+  query: string,
+  workers: WorkerInfo[],
+  channels: ChannelInfo[] = [],
+): MentionItem[] {
+  const scored = mentionCandidates(workers, channels)
     .map((c, i) => ({ c, i, score: fuzzyScore(query, c.value) }))
     .filter((x) => x.score >= 0);
   scored.sort((a, b) => b.score - a.score || a.i - b.i || a.c.value.localeCompare(b.c.value));
@@ -78,10 +85,92 @@ export function mentionContextAt(text: string, caret: number): MentionContext | 
   if (cmd) {
     return { start: before.lastIndexOf("/"), end: caret, query: cmd[1] ?? "", mode: "command" };
   }
-  const m = /(^|[\s(])@([A-Za-z0-9_-]*)$/.exec(before);
+  const m = /(^|[\s(])@(#?[A-Za-z0-9_-]*)$/.exec(before);
   if (!m) return null;
   const query = m[2] ?? "";
   return { start: before.length - query.length - 1, end: caret, query, mode: "mention" };
+}
+
+/**
+ * Scan @tokens the same way the backend's parse_mentions does (email-safe:
+ * a word char immediately before @ means it is not a mention).
+ */
+function scanMentionTokens(text: string): Array<{ raw: string; index: number; prefix: string }> {
+  const out: Array<{ raw: string; index: number; prefix: string }> = [];
+  const re = /(^|[^A-Za-z0-9._+-])@(#?[A-Za-z0-9][A-Za-z0-9_-]*)/g;
+  let match: RegExpExecArray | null = re.exec(text);
+  while (match !== null) {
+    out.push({ prefix: match[1] ?? "", raw: match[2] ?? "", index: match.index });
+    match = re.exec(text);
+  }
+  return out;
+}
+
+/** Keep only confirmed tags that still appear as an @token in the text. */
+export function filterConfirmedTags(text: string, tags: readonly string[]): string[] {
+  if (!text || tags.length === 0) return [];
+  const present = new Set(scanMentionTokens(text).map((t) => t.raw.toLowerCase()));
+  return tags.filter((tag) => present.has(tag.toLowerCase()));
+}
+
+/**
+ * Only tags explicitly confirmed via Tab/click stay active mentions. Any
+ * other @token (pasted text, manually typed, accidental @all/@name) gets a
+ * zero-width space after '@' so the backend parser and board renderer treat
+ * it as plain text instead of waking anyone or styling it as a tag.
+ */
+export function neutralizeUnconfirmedMentions(text: string, confirmed: readonly string[]): string {
+  const allowed = new Set((confirmed || []).map((tag) => tag.toLowerCase()));
+  if (!text.includes("@")) return text;
+  // Never rewrite @tokens inside URLs, inline code, or fenced code blocks:
+  // inserting a zero-width space there would break links/code literals.
+  const protectedRanges: Array<[number, number]> = [];
+  const protectRe = /```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s)]+/g;
+  let protectedMatch: RegExpExecArray | null = protectRe.exec(text);
+  while (protectedMatch !== null) {
+    protectedRanges.push([protectedMatch.index, protectedMatch.index + protectedMatch[0].length]);
+    protectedMatch = protectRe.exec(text);
+  }
+  const isProtected = (pos: number): boolean =>
+    protectedRanges.some(([start, end]) => pos >= start && pos < end);
+  let out = "";
+  let last = 0;
+  const re = /(^|[^A-Za-z0-9._+-])@(#?[A-Za-z0-9][A-Za-z0-9_-]*)/g;
+  let match: RegExpExecArray | null = re.exec(text);
+  while (match !== null) {
+    const raw = match[2] ?? "";
+    const at = match.index + (match[1]?.length ?? 0);
+    if (!allowed.has(raw.toLowerCase()) && !isProtected(at)) {
+      out += text.slice(last, at) + "@\u200b";
+      last = at + 1;
+    }
+    match = re.exec(text);
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
+/**
+ * True when an input event is a paste/drop/replacement or a multi-character
+ * jump (never auto-open the mention menu for these).
+ */
+export function isBulkInput(prevValue: string, nextValue: string, inputType?: string): boolean {
+  if (
+    inputType === "insertFromPaste" ||
+    inputType === "insertFromDrop" ||
+    inputType === "insertReplacementText"
+  ) {
+    return true;
+  }
+  if (
+    inputType === "deleteContentBackward" ||
+    inputType === "deleteContentForward" ||
+    inputType === "deleteByCut" ||
+    inputType === "deleteWordBackward" ||
+    inputType === "deleteWordForward"
+  ) {
+    return false;
+  }
+  return nextValue.length - prevValue.length > 1;
 }
 
 export interface MentionMenuProps {

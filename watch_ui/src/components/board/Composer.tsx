@@ -2,10 +2,13 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChannelInfo, OperatorInfo, PostResponse, WorkerInfo } from "../../types";
 import { EmojiPicker } from "./EmojiPicker";
 import {
+  filterConfirmedTags,
   filteredCommands,
   filteredMentions,
+  isBulkInput,
   mentionContextAt,
   MentionMenu,
+  neutralizeUnconfirmedMentions,
   type MentionContext,
   type MentionItem,
 } from "./MentionMenu";
@@ -40,6 +43,7 @@ export const Composer = memo(function Composer({
   const [mentionMode, setMentionMode] = useState<"mention" | "command">("mention");
   const [mentionItems, setMentionItems] = useState<MentionItem[]>([]);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [confirmedTags, setConfirmedTags] = useState<string[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const emojiBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -50,6 +54,7 @@ export const Composer = memo(function Composer({
   const pendingCaretRef = useRef<number | null>(null);
   const mentionItemsRef = useRef<MentionItem[]>([]);
   const mentionIndexRef = useRef(0);
+  const confirmedTagsRef = useRef<string[]>([]);
 
   const channelNames = useMemo(() => (channels || []).map((c) => c.name), [channels]);
 
@@ -155,7 +160,10 @@ export const Composer = memo(function Composer({
       mentionQueryRef.current = ctx.query;
       setMentionIndex(0);
     }
-    const items = ctx.mode === "command" ? filteredCommands(ctx.query) : filteredMentions(ctx.query, workers);
+    const items =
+      ctx.mode === "command"
+        ? filteredCommands(ctx.query)
+        : filteredMentions(ctx.query, workers, channels);
     const capped = items.slice(0, 30);
     if (mentionIndexRef.current >= capped.length) {
       mentionIndexRef.current = 0;
@@ -166,7 +174,7 @@ export const Composer = memo(function Composer({
     setMentionMode(ctx.mode);
     setMentionItems(capped);
     setMentionOpen(true);
-  }, [closeMention, workers]);
+  }, [channels, closeMention, workers]);
 
   const acceptMention = useCallback(
     (index: number): void => {
@@ -182,6 +190,14 @@ export const Composer = memo(function Composer({
       const after = value.slice(ctx.end);
       const insertion = `${ctx.mode === "command" ? "/" : "@"}${item.value} `;
       pendingCaretRef.current = (before + insertion).length;
+      if (ctx.mode === "mention") {
+        const tag = item.value.toLowerCase();
+        if (!confirmedTagsRef.current.includes(tag)) {
+          const next = [...confirmedTagsRef.current, tag];
+          confirmedTagsRef.current = next;
+          setConfirmedTags(next);
+        }
+      }
       setText(before + insertion + after);
       closeMention();
     },
@@ -223,16 +239,19 @@ export const Composer = memo(function Composer({
       return;
     }
     const ch = channel || defaultChannel || channelNames[0] || "main";
+    const outgoing = neutralizeUnconfirmedMentions(value, confirmedTagsRef.current);
     setSending(true);
     setComposeHint("sending…", false, 0);
     try {
-      const res = await onSend(ch, value);
+      const res = await onSend(ch, outgoing);
       if (!res || !res.ok || !res.post) {
         setComposeHint((res && res.error) || "send failed", true);
         return;
       }
       const post = res.post;
       setText("");
+      confirmedTagsRef.current = [];
+      setConfirmedTags([]);
       closeMention();
       setEmojiOpen(false);
       const woke = res.woken || [];
@@ -279,13 +298,6 @@ export const Composer = memo(function Composer({
         }
         return;
       }
-      if (e.key === "Enter" && !e.shiftKey) {
-        if (mentionItemsRef.current.length) {
-          e.preventDefault();
-          acceptMention(mentionIndexRef.current);
-          return;
-        }
-      }
       if (e.key === "Escape") {
         e.preventDefault();
         closeMention();
@@ -294,14 +306,33 @@ export const Composer = memo(function Composer({
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       e.preventDefault();
+      closeMention();
       void send();
     }
   };
 
-  const onInput = (value: string): void => {
+  const onInput = (value: string, inputType?: string): void => {
+    const pasteLike =
+      inputType === "insertFromPaste" ||
+      inputType === "insertFromDrop" ||
+      inputType === "insertReplacementText";
+    const bulk = pasteLike || isBulkInput(text, value, inputType);
     setText(value);
     if (emojiOpen) setEmojiOpen(false);
-    updateMention();
+    if (bulk) {
+      // Pasted/dropped/bulk input never auto-opens the mention menu. Existing
+      // confirmed tags are kept unless filterConfirmedTags drops removed ones.
+      closeMention();
+    } else {
+      updateMention();
+    }
+    if (confirmedTagsRef.current.length > 0) {
+      const kept = filterConfirmedTags(value, confirmedTagsRef.current);
+      if (kept.length !== confirmedTagsRef.current.length) {
+        confirmedTagsRef.current = kept;
+        setConfirmedTags(kept);
+      }
+    }
     if (hintErr) setComposeHint("", false, 0);
   };
 
@@ -330,6 +361,15 @@ export const Composer = memo(function Composer({
         }}
       >
         <div className="compose-input-wrap">
+          {confirmedTags.length > 0 ? (
+            <div className="compose-tags" aria-label="Confirmed tags">
+              {confirmedTags.map((tag) => (
+                <span key={tag} className="compose-tag mono">
+                  @{tag}
+                </span>
+              ))}
+            </div>
+          ) : null}
           <textarea
             ref={textareaRef}
             className="compose-input"
@@ -338,10 +378,25 @@ export const Composer = memo(function Composer({
             placeholder={placeholder}
             maxLength={CHAR_LIMIT}
             aria-label="Message"
-            onChange={(e) => onInput(e.target.value)}
-            onClick={updateMention}
+            onChange={(e) =>
+              onInput(e.target.value, (e.nativeEvent as InputEvent).inputType)
+            }
+            onPaste={() => {
+              closeMention();
+            }}
+            onDrop={() => {
+              closeMention();
+            }}
+            onClick={() => {
+              if (mentionOpen) closeMention();
+            }}
             onKeyUp={(e) => {
-              if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) updateMention();
+              if (
+                mentionOpen &&
+                ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
+              ) {
+                closeMention();
+              }
             }}
             onKeyDown={onKeyDown}
             onBlur={() => {

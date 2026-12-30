@@ -373,6 +373,24 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
         assert "COMPOSE_HELP" not in src
         assert "filteredMentions" in src and "filteredCommands" in src
         assert "fuzzyScore" in src and "acceptMention" in src and "mention-item" in src
+        # #1816: Tab-only mention accept, paste guard, confirmed-tag pills, boundary-safe chat pills.
+        assert 'e.key === "Tab"' in src and 'e.key === "Enter" && !e.shiftKey' in src
+        assert "onPaste" in src
+        # #1878 P1: paste/drop close the menu but must not clear already-confirmed tags.
+        for attr in ("onPaste={() => {", "onDrop={() => {"):
+            i = src.index(attr)
+            assert "confirmedTags" not in src[i:i + 160]
+        # #1846: click/arrow keyup must only close an already-open menu, never reopen it.
+        assert "onDrop" in src and "insertFromPaste" in src and "isBulkInput" in src
+        assert "if (mentionOpen) closeMention();" in src
+        assert "neutralizeUnconfirmedMentions" in src and "filterConfirmedTags" in src
+        assert "\\u200b" in src
+        assert "compose-tags" in src and "compose-tag" in src
+        assert "buildKnownMentionNames" in src and "WORD_BOUNDARY_BEFORE" in src
+        assert ".mention {" in src and "background: rgba(96, 165, 250" in src
+        # #1843/#1856: operator own posts + posts addressed to operator are highlighted.
+        assert "operator-own" in src and "addressed-to-operator" in src
+        assert "you-badge" in src and "to-you-badge" in src
         assert "sendPost" in src and "/api/post" in src
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
