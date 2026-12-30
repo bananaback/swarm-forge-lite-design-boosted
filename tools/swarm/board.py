@@ -332,5 +332,84 @@ def read_board(
     }
 
 
+RESOURCE_DIRECTIVE_RE = re.compile(
+    r"\[(REQ|RELEASE|CANCEL):([a-z0-9][a-z0-9_-]{0,23})\](?:[ \t]*\((high|normal|low)\))?(?:[ \t]+([^\n\r]*))?",
+    re.IGNORECASE,
+)
+
+
+def is_post_targeted_to_worker(
+    post: Mapping[str, Any],
+    worker_name: str,
+    worker_channels: Iterable[str] = (),
+) -> bool:
+    if not post or not worker_name or post.get("from") == worker_name:
+        return False
+    mentions = post.get("mentions")
+    if not isinstance(mentions, Mapping):
+        return False
+    if mentions.get("all"):
+        return True
+    if worker_name in (mentions.get("users") or ()):
+        return True
+    for g in mentions.get("groups") or ():
+        prefix = f"{g}-"
+        if worker_name.startswith(prefix) and worker_name[len(prefix) :].isdigit():
+            return True
+    subs = set(worker_channels)
+    if subs:
+        for ch in mentions.get("channels") or ():
+            if ch in subs:
+                return True
+    return False
+
+
+def read_worker_inbox(
+    board: Mapping[str, Any],
+    *,
+    since: int = 0,
+    worker_name: str,
+    worker_channels: Iterable[str] = (),
+    limit: int = 50,
+) -> dict[str, Any]:
+    since_num = int(since) if isinstance(since, (int, float)) else 0
+    max_items = max(1, min(int(limit) if isinstance(limit, (int, float)) else 50, 500))
+    filtered = [
+        p
+        for p in board.get("posts", [])
+        if int(p.get("seq", 0)) > since_num
+        and is_post_targeted_to_worker(p, worker_name, worker_channels)
+    ]
+    posts = filtered[-max_items:]
+    return {
+        "headSeq": int(board.get("headSeq", 0)),
+        "truncated": len(filtered) > len(posts),
+        "posts": posts,
+    }
+
+
+def parse_resource_directives(text: str) -> list[dict[str, str]]:
+    if not isinstance(text, str) or "[" not in text:
+        return []
+    directives: list[dict[str, str]] = []
+    for m in RESOURCE_DIRECTIVE_RE.finditer(text):
+        raw_op = m.group(1).upper()
+        slot = m.group(2).lower()
+        if raw_op == "REQ":
+            directives.append(
+                {
+                    "op": "request",
+                    "slot": slot,
+                    "priority": m.group(3).lower() if m.group(3) else "normal",
+                    "task": (m.group(4) or "").strip()[:160],
+                }
+            )
+        elif raw_op == "RELEASE":
+            directives.append({"op": "release", "slot": slot})
+        elif raw_op == "CANCEL":
+            directives.append({"op": "cancel", "slot": slot})
+    return directives
+
+
 def format_post_line(post: Mapping[str, Any]) -> str:
     return f"#{post['seq']} [{post['channel']}] {post['from']}: {post['text']}"

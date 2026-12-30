@@ -39,6 +39,7 @@ SUBCOMMANDS = (
     "logs",
     "model",
     "channel",
+    "resource",
     "kill",
     "reset",
     "watch",
@@ -159,6 +160,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--worker", default="", help="worker name, group, or all")
     p_ch.add_argument("--json", action="store_true")
 
+    p_res = sub.add_parser("resource", help="manage GPU/CPU compute board slots and queues")
+    p_res.add_argument(
+        "op",
+        nargs="?",
+        default="list",
+        choices=("list", "define", "remove", "request", "grant", "release", "cancel"),
+    )
+    p_res.add_argument("slot", nargs="?", default="", help="slot id (e.g. gpu, cpu, gpu-0)")
+    p_res.add_argument("--kind", default="gpu", choices=("gpu", "cpu", "other"))
+    p_res.add_argument("--label", default="")
+    p_res.add_argument("--worker", default="", help="worker name")
+    p_res.add_argument("--task", default="", help="short task description")
+    p_res.add_argument("--priority", default="normal", choices=("high", "normal", "low"))
+    p_res.add_argument("--eta", type=int, default=None, help="estimated hold seconds")
+    p_res.add_argument("--force", action="store_true")
+    p_res.add_argument("--handoff", action="store_true", help="grant & wake next queued worker on release")
+    p_res.add_argument("--wake", action="store_true", help="post @worker [resource-granted] on grant")
+    p_res.add_argument("--channel", default=DEFAULT_CHANNEL)
+    p_res.add_argument("--json", action="store_true")
+
     p_kill = sub.add_parser("kill", help="terminate a worker/group/all and remove managed worktrees")
     p_kill.add_argument("name", help="worker name, group prefix, or all")
     p_kill.add_argument("--json", action="store_true")
@@ -176,12 +197,38 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_resources(slots: list[dict[str, Any]]) -> str:
+    if not slots:
+        return "compute: (no slots defined)"
+    lines = ["compute:"]
+    for s in slots:
+        if s.get("holder"):
+            held = f" ({s['heldSec']}s)" if s.get("heldSec") is not None else ""
+            task = f" — {s['task']}" if s.get("task") else ""
+            holder = f"HELD by @{s['holder']}{held}{task}"
+        else:
+            holder = "FREE"
+        q = s.get("queue") or []
+        q_part = (
+            "  queue=[" + ", ".join(
+                f"@{item['worker']}({item['priority']})" if item.get("priority") not in (None, "", "normal") else f"@{item['worker']}"
+                for item in q
+            ) + "]"
+            if q
+            else ""
+        )
+        lines.append(f"  - {s['id']} [{str(s.get('kind') or 'other').upper()}]: {holder}{q_part}")
+    return "\n".join(lines)
+
+
 def _format_status(st: dict[str, Any]) -> str:
     lines = [
         f"swarm: {st['swarmId']}  title={st['title']!r}  headSeq={st['headSeq']}",
         f"watch: {st['watchCommand']}  home={st['homeDir']}",
         "channels: " + ", ".join(f"#{c['name']}" for c in st["channels"]),
     ]
+    if st.get("resources") is not None:
+        lines.append(_format_resources(st["resources"]))
     if not st["members"]:
         lines.append("workers: (none)")
         return "\n".join(lines)
@@ -348,6 +395,27 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 txt = json.dumps(res)
+            return _emit(res, as_json=args.json, text=txt)
+
+        if args.command == "resource":
+            res = mgr.resource(
+                args.op,
+                slot=args.slot or None,
+                kind=args.kind,
+                label=args.label,
+                name=args.worker or None,
+                task=args.task,
+                priority=args.priority,
+                eta_sec=args.eta,
+                force=args.force,
+                handoff=args.handoff,
+                wake=args.wake,
+                channel=args.channel,
+            )
+            if args.op == "list":
+                txt = _format_resources(res["resources"])
+            else:
+                txt = _format_resources(res["resources"])
             return _emit(res, as_json=args.json, text=txt)
 
         if args.command == "kill":

@@ -12,21 +12,41 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "<swarm_worker_protocol>",
         "You are a worker in a multi-agent DeepSeek Harness swarm led by planner-lead.",
         "",
-        "BOARD COMMUNICATION RULES:",
+        "BOARD COMMUNICATION & TARGETED DELIVERY:",
         "- Your final response for this turn is posted automatically to the shared task board under your name.",
+        "- ONLY workers you @mention (or @group, @#<channel> subscribers, or @all) receive your message and wake up.",
+        "- @coordinator always sees every board post automatically — do NOT CC @coordinator on routine peer discussions.",
         "- Address recipients with @mentions:",
         "  * @coordinator [done] <concise summary>   — when your assigned task is finished (include files changed and test output).",
         "  * @coordinator [blocked] <reason>         — if you are blocked or need a decision.",
-        "  * @<peer-name> <message>                  — to hand off directly to another worker. Do NOT CC @coordinator on peer handoffs.",
+        "  * @<peer-name> <message>                  — talk directly to any peer(s) to brainstorm, ask questions, share findings, or hand off.",
         "  * @all <message>                          — broadcast only for shared decisions affecting every worker.",
-        "  * @#<channel> <message>                   — address a whole channel (never @#main).",
+        "  * @#<channel> <message>                   — address subscribers of a channel (never @#main).",
+        "- ANTI-SILENCE / PROACTIVE BRAINSTORMING: Do NOT hide findings, bugs, doubts, or open questions in private thinking. Post them on the board and @tag the relevant peer(s) directly. Debate trade-offs and cross-check assumptions openly.",
         "- Refer to earlier board messages by sequence number (e.g., #4) instead of repeating them verbatim.",
-        "- Never post empty \"standing by\" / \"ack\" replies that @mention peers or @#channel — omit @mentions when no action is needed so you do not trigger wake loops.",
+        "- Anti-echo: never post empty \"standing by\" / \"ack\" replies that @mention peers or @#channel — omit @mentions when no action is needed so you do not trigger wake loops.",
+        "",
+        "COMPUTE BOARD (GPU / CPU SCHEDULING):",
+        "- Check <resource_board> before running heavy GPU or CPU jobs — never step on another worker's active slot.",
+        "- Request a slot on the board with [REQ:gpu] <task> or [REQ:cpu] <task> (optional priority: [REQ:gpu] (high) <task>); @tag @coordinator and/or the current @<holder> to coordinate scheduling.",
+        "- Release immediately when done with [RELEASE:gpu] or [RELEASE:cpu] (cancel a pending request with [CANCEL:gpu] or [CANCEL:cpu]).",
+        "",
         "- Stay strictly within your owned files/scope.",
         "- Never merge into main or push to remotes unless explicitly instructed by the operator.",
         "</swarm_worker_protocol>",
     ]
 )
+
+
+def _format_roster(roster: Iterable[Mapping[str, Any]] | None) -> str:
+    if not roster:
+        return "(no other active peers)"
+    lines: list[str] = []
+    for p in roster:
+        role = f" — {p['role']}" if p.get("role") else ""
+        chs = f" [{', '.join(p['channels'])}]" if p.get("channels") else ""
+        lines.append(f"- @{p['name']} [{p.get('state') or 'waiting'}]{role}{chs}")
+    return "\n".join(lines) if lines else "(no other active peers)"
 
 
 def build_worker_initial_prompt(
@@ -39,6 +59,8 @@ def build_worker_initial_prompt(
     branch: str | None = None,
     channels: Iterable[str] = ("main",),
     fork_context: str | None = None,
+    roster: Iterable[Mapping[str, Any]] | None = None,
+    resource_summary: str = "",
 ) -> str:
     ch_list = ", ".join(channels)
     role_suffix = f" (role: {role})" if role else ""
@@ -58,6 +80,13 @@ def build_worker_initial_prompt(
         )
     lines.append("</worker_identity>")
 
+    roster_list = list(roster) if roster is not None else []
+    if roster_list:
+        lines.extend(["", "<swarm_roster>", "Active peers you can @tag directly:", _format_roster(roster_list), "</swarm_roster>"])
+
+    if resource_summary:
+        lines.extend(["", "<resource_board>", resource_summary, "</resource_board>"])
+
     if fork_context:
         lines.extend(["", "<fork_context>", fork_context, "</fork_context>"])
 
@@ -69,17 +98,27 @@ def build_worker_wake_prompt(
     *,
     worker_name: str,
     unread_posts: Iterable[Mapping[str, Any]],
+    roster: Iterable[Mapping[str, Any]] | None = None,
+    resource_summary: str = "",
 ) -> str:
     formatted = "\n".join(format_post_line(p) for p in unread_posts)
-    return "\n".join(
+    lines = [
+        "<swarm_wake>",
+        f'Worker "{worker_name}", new board messages arrived since your last turn (targeted via @tag):',
+        "",
+        formatted,
+    ]
+    roster_list = list(roster) if roster is not None else []
+    if roster_list:
+        lines.extend(["", "<swarm_roster>", _format_roster(roster_list), "</swarm_roster>"])
+    if resource_summary:
+        lines.extend(["", "<resource_board>", resource_summary, "</resource_board>"])
+    lines.extend(
         [
-            "<swarm_wake>",
-            f'Worker "{worker_name}", new board messages arrived since your last turn:',
-            "",
-            formatted,
             "",
             "Respond to the request above and continue your work. Your final message will be posted to the board automatically.",
-            "Remember: start with @coordinator [done] <summary> when complete, @coordinator [blocked] <reason> if stuck, or @<peer> when handing off.",
+            "Remember: share findings/questions openly with @<peer> (only tagged workers receive it; @coordinator sees all). Use [REQ:gpu]/[RELEASE:gpu] or [REQ:cpu]/[RELEASE:cpu] for heavy compute. Start with @coordinator [done] <summary> when complete or @coordinator [blocked] <reason> if stuck.",
             "</swarm_wake>",
         ]
     )
+    return "\n".join(lines)

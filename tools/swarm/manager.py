@@ -19,7 +19,9 @@ from swarm.board import (
     create_board_state,
     create_channel,
     list_channels,
+    parse_resource_directives,
     read_board,
+    read_worker_inbox,
     resolve_mention_targets,
     subscribe_channel,
     unsubscribe_channel,
@@ -32,6 +34,19 @@ from swarm.models import (
     write_model_patch,
 )
 from swarm.prompts import build_worker_initial_prompt, build_worker_wake_prompt
+from swarm.resources import (
+    cancel_request,
+    create_resource_state,
+    define_slot,
+    ensure_resource_state,
+    format_resource_board,
+    grant_slot,
+    list_resources,
+    release_all_for_worker,
+    release_slot,
+    remove_slot,
+    request_slot,
+)
 from swarm.runner import (
     DEFAULT_IDLE_TIMEOUT_S,
     DEFAULT_TURN_TIMEOUT_S,
@@ -42,7 +57,7 @@ from swarm.workspace import cleanup_workspace, prepare_workspace
 
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 RESERVED_NAMES = frozenset({"all", "coordinator"})
-DEFAULT_MAX_HOPS = 6
+DEFAULT_MAX_HOPS = 12
 
 
 LauncherFn = Callable[[str, str, str, dict[str, Any]], int | None]
@@ -133,6 +148,7 @@ class SwarmManager:
             "createdAt": now_iso(),
             "updatedAt": now_iso(),
             "board": create_board_state(),
+            "resources": create_resource_state(),
             "workers": {},
         }
         self.store.save_swarm(swarm)
@@ -149,6 +165,7 @@ class SwarmManager:
             return self._create_swarm_locked()
         if normalize_stale_workers(swarm):
             self.store.save_swarm(swarm)
+        ensure_resource_state(swarm)
         return swarm
 
     def _launch(self, swarm_id: str, worker_name: str, payload: dict[str, Any]) -> int | None:
@@ -199,16 +216,63 @@ class SwarmManager:
             lines.append(f"#{p['seq']} [{p['channel']}] {p['from']}: {str(p['text'])[:1000]}")
         return "\n".join(lines)
 
+    def _active_roster(
+        self, swarm: dict[str, Any], exclude_name: str | None = None
+    ) -> list[dict[str, Any]]:
+        roster: list[dict[str, Any]] = []
+        for w in swarm.get("workers", {}).values():
+            wname = str(w.get("name") or "")
+            if w.get("state") == "killed" or not wname or wname == exclude_name:
+                continue
+            roster.append(
+                {
+                    "name": wname,
+                    "role": w.get("role") or "",
+                    "state": w.get("state") or "waiting",
+                    "channels": self._worker_channels(swarm, wname),
+                }
+            )
+        roster.sort(key=lambda r: r["name"])
+        return roster
+
+    def _apply_resource_directives(
+        self, swarm: dict[str, Any], *, from_name: str, text: str
+    ) -> list[dict[str, Any]]:
+        if from_name in {"coordinator", "system"}:
+            return []
+        resources = ensure_resource_state(swarm)
+        changes: list[dict[str, Any]] = []
+        for d in parse_resource_directives(text):
+            try:
+                if d["op"] == "request":
+                    res = request_slot(
+                        resources,
+                        slot=d["slot"],
+                        worker=from_name,
+                        task=d.get("task", ""),
+                        priority=d.get("priority", "normal"),
+                    )
+                    changes.append({**d, **res})
+                elif d["op"] == "release":
+                    res = release_slot(resources, slot=d["slot"], worker=from_name, force=False)
+                    changes.append({**d, **res})
+                elif d["op"] == "cancel":
+                    res = cancel_request(resources, slot=d["slot"], worker=from_name)
+                    changes.append({**d, **res})
+            except ValueError:
+                pass
+        return changes
+
     def _unread_for_worker(self, swarm: dict[str, Any], worker: dict[str, Any]) -> list[dict[str, Any]]:
         last_seen = int(worker.get("lastSeenSeq") or 0)
-        visible = set(self._worker_channels(swarm, worker["name"]))
-        return [
-            p
-            for p in swarm.get("board", {}).get("posts", [])
-            if int(p.get("seq", 0)) > last_seen
-            and p.get("channel") in visible
-            and p.get("from") != worker["name"]
-        ]
+        worker_channels = self._worker_channels(swarm, worker["name"])
+        return read_worker_inbox(
+            swarm["board"],
+            since=last_seen,
+            worker_name=worker["name"],
+            worker_channels=worker_channels,
+            limit=50,
+        )["posts"]
 
     def _build_launch_payload(
         self,
@@ -466,6 +530,8 @@ class SwarmManager:
                     branch=ws["branch"],
                     channels=self._worker_channels(swarm, wname),
                     fork_context=fork_context,
+                    roster=self._active_roster(swarm, exclude_name=wname),
+                    resource_summary=format_resource_board(ensure_resource_state(swarm)),
                 )
                 self._wake_worker_locked(
                     swarm,
@@ -490,6 +556,108 @@ class SwarmManager:
             self.store.save_swarm(swarm)
             return {"swarmId": swarm["id"], "added": added}
 
+    def resource(
+        self,
+        op: str = "list",
+        *,
+        slot: str | None = None,
+        kind: str = "gpu",
+        label: str = "",
+        name: str | None = None,
+        task: str = "",
+        priority: str = "normal",
+        eta_sec: Any = None,
+        force: bool = False,
+        handoff: bool = False,
+        wake: bool = False,
+        channel: str = DEFAULT_CHANNEL,
+    ) -> dict[str, Any]:
+        with self.store.locked():
+            swarm = self._load_locked()
+            resources = ensure_resource_state(swarm)
+            if op == "list":
+                return {"op": op, "resources": list_resources(resources)}
+            if op == "define":
+                if not slot:
+                    raise ValueError("slot id is required for define")
+                updated = define_slot(resources, slot=slot, kind=kind, label=label)
+                self.store.save_swarm(swarm)
+                return {"op": op, "slot": updated, "resources": list_resources(resources)}
+            if op == "remove":
+                if not slot:
+                    raise ValueError("slot id is required for remove")
+                res = remove_slot(resources, slot=slot, force=force)
+                self.store.save_swarm(swarm)
+                return {"op": op, **res, "resources": list_resources(resources)}
+            if op == "request":
+                if not slot or not name:
+                    raise ValueError("slot and worker name are required for request")
+                res = request_slot(
+                    resources,
+                    slot=slot,
+                    worker=name,
+                    task=task,
+                    priority=priority,
+                    eta_sec=eta_sec,
+                )
+                self.store.save_swarm(swarm)
+                return {"op": op, **res, "resources": list_resources(resources)}
+            if op == "grant":
+                if not slot or not name:
+                    raise ValueError("slot and worker name are required for grant")
+                res = grant_slot(
+                    resources,
+                    slot=slot,
+                    worker=name,
+                    task=task,
+                    eta_sec=eta_sec,
+                    force=force,
+                )
+                self.store.save_swarm(swarm)
+                grant_res: dict[str, Any] = {"op": op, **res, "woken": [], "resources": list_resources(resources)}
+                wake_target = name if (wake and name in swarm.get("workers", {}) and swarm["workers"][name].get("state") != "killed") else None
+            elif op == "release":
+                if not slot:
+                    raise ValueError("slot id is required for release")
+                res = release_slot(
+                    resources,
+                    slot=slot,
+                    worker=name or None,
+                    force=force,
+                    handoff=handoff,
+                )
+                self.store.save_swarm(swarm)
+                grant_res = {"op": op, **res, "woken": [], "resources": list_resources(resources)}
+                nxt = res.get("nextGranted")
+                wake_target = nxt if (nxt and nxt in swarm.get("workers", {}) and swarm["workers"][nxt].get("state") != "killed") else None
+            elif op == "cancel":
+                if not name:
+                    raise ValueError("worker name is required for cancel")
+                res = cancel_request(resources, slot=slot or "*", worker=name)
+                self.store.save_swarm(swarm)
+                return {"op": op, **res, "resources": list_resources(resources)}
+            else:
+                raise ValueError(
+                    f'Unknown resource op "{op}". Expected list, define, remove, request, grant, release, or cancel.'
+                )
+
+        if wake_target:
+            slot_obj = grant_res["slot"]
+            if op == "release":
+                msg = (
+                    f"@{wake_target} [resource-granted] {slot_obj['id']} "
+                    f"(handoff from {grant_res.get('previousHolder')})"
+                    f"{' — ' + grant_res['nextTask'] if grant_res.get('nextTask') else ''}"
+                )
+            else:
+                msg = (
+                    f"@{wake_target} [resource-granted] {slot_obj['id']}"
+                    f"{' — ' + slot_obj['task'] if slot_obj.get('task') else ''}"
+                )
+            posted = self.post_message(text=msg, from_name="coordinator", channel=channel, hop=0)
+            grant_res["woken"] = posted.get("woken", [])
+        return grant_res
+
     def post_message(
         self,
         *,
@@ -511,6 +679,7 @@ class SwarmManager:
                 worker_names=list(swarm["workers"].keys()),
                 hop=hop,
             )
+            res_changes = self._apply_resource_directives(swarm, from_name=from_name, text=clean)
             targets = [
                 t
                 for t in resolve_mention_targets(
@@ -523,6 +692,7 @@ class SwarmManager:
                 "post": post,
                 "woken": [],
                 "queued": [],
+                **({"resourceChanges": res_changes} if res_changes else {}),
             }
             if targets and int(hop) >= self.max_hops:
                 result["hopLimitReached"] = True
@@ -559,6 +729,8 @@ class SwarmManager:
                         branch=worker.get("branch"),
                         channels=self._worker_channels(swarm, worker["name"]),
                         fork_context=worker.get("forkContext"),
+                        roster=self._active_roster(swarm, exclude_name=worker["name"]),
+                        resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
                 else:
                     unread = self._unread_for_worker(swarm, worker)
@@ -567,6 +739,8 @@ class SwarmManager:
                     prompt = build_worker_wake_prompt(
                         worker_name=worker["name"],
                         unread_posts=unread,
+                        roster=self._active_roster(swarm, exclude_name=worker["name"]),
+                        resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
                 self._wake_worker_locked(
                     swarm,
@@ -684,7 +858,9 @@ class SwarmManager:
                 worker_names=list(swarm["workers"].keys()),
                 hop=incoming_hop,
             )
-            worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
+            self._apply_resource_directives(swarm, from_name=worker_name, text=final_text)
+            if not isinstance(worker.get("pendingWake"), dict):
+                worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
 
             targets = [
                 t
@@ -727,12 +903,16 @@ class SwarmManager:
                             branch=peer.get("branch"),
                             channels=self._worker_channels(swarm, peer["name"]),
                             fork_context=peer.get("forkContext"),
+                            roster=self._active_roster(swarm, exclude_name=peer["name"]),
+                            resource_summary=format_resource_board(ensure_resource_state(swarm)),
                         )
                     else:
                         unread = self._unread_for_worker(swarm, peer) or [post]
                         prompt = build_worker_wake_prompt(
                             worker_name=peer["name"],
                             unread_posts=unread,
+                            roster=self._active_roster(swarm, exclude_name=peer["name"]),
+                            resource_summary=format_resource_board(ensure_resource_state(swarm)),
                         )
                     self._wake_worker_locked(
                         swarm,
@@ -745,13 +925,15 @@ class SwarmManager:
 
             self_next_run_id: str | None = None
             pending = worker.get("pendingWake")
-            if isinstance(pending, dict) and worker.get("state") != "killed":
+            if isinstance(pending, dict) and worker.get("state") == "waiting":
                 worker["pendingWake"] = None
                 unread = self._unread_for_worker(swarm, worker)
                 if unread:
                     next_prompt = build_worker_wake_prompt(
                         worker_name=worker_name,
                         unread_posts=unread,
+                        roster=self._active_roster(swarm, exclude_name=worker_name),
+                        resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
                     worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
                     worker["state"] = "working"
@@ -893,6 +1075,7 @@ class SwarmManager:
                 "homeDir": str(self.store.home_dir),
                 "watchCommand": "python3 tools/sf.py swarm watch",
                 "channels": list_channels(swarm["board"]),
+                "resources": list_resources(ensure_resource_state(swarm)),
                 "members": members,
             }
 
@@ -1010,11 +1193,13 @@ class SwarmManager:
                 worker["currentRunStartedAt"] = None
                 worker["pendingWake"] = None
                 worker["state"] = "killed"
+                released = release_all_for_worker(ensure_resource_state(swarm), worker["name"])
                 cleanup = cleanup_workspace(worker)
                 killed.append(
                     {
                         "name": worker["name"],
                         "worktreeRemoved": bool(cleanup.get("removed")),
+                        "releasedSlots": released["releasedSlots"],
                         **({"branch": worker["branch"]} if worker.get("branch") else {}),
                     }
                 )

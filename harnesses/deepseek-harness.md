@@ -30,12 +30,21 @@ python3 tools/sf.py swarm add w2 --model opencode-go/deepseek-v4.1-flash:low --w
 python3 tools/sf.py swarm wait --since 0 --timeout 110
 python3 tools/sf.py swarm status
 
-# 4. Follow up, switch models, inspect raw JSONL stream, or clean up
+# 4. Follow up, schedule GPU/CPU slots, switch models, inspect raw JSONL stream, or clean up
 python3 tools/sf.py swarm post "@w1 Fix edge case noted in #3."
+python3 tools/sf.py swarm resource grant gpu --worker w1 --task "nsys profile" --wake
+python3 tools/sf.py swarm resource release gpu --worker w1 --handoff
 python3 tools/sf.py swarm model w1 opencode-go/deepseek-v4.1-flash:high --resume
 python3 tools/sf.py swarm logs w1 --tail 40
 python3 tools/sf.py swarm kill all
 ```
+
+`sf swarm` uses **strict `@tag` delivery** (only tagged workers receive and
+wake on a board post; `planner-lead` sees every post), injects a live
+`<swarm_roster>` and `<resource_board>` into worker prompts so peers can
+brainstorm freely without hiding questions in thinking, and ships a persistent
+GPU/CPU **Compute Board** (`sf swarm resource ...` + worker
+`[REQ:gpu]`/`[RELEASE:gpu]` tags).
 
 `sf swarm` reuses `$DSH_HOME/profiles/{web,headless}/cordis.patch.yml` to
 discover all configured providers (for example `opencode-go`, `marin`,

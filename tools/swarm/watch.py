@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from swarm.resources import create_resource_state, list_resources
 from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
 
 STATE_RANK = {"working": 0, "waiting": 1, "stopped": 2, "error": 2, "killed": 3}
@@ -167,6 +168,7 @@ class _WatchState:
             return None
         normalize_stale_workers(s)
         board = s.get("board") or {}
+        raw_res = s.get("resources") if isinstance(s.get("resources"), dict) else create_resource_state()
         return {
             "id": s.get("id", sid),
             "title": s.get("title") or s.get("id", sid),
@@ -174,6 +176,7 @@ class _WatchState:
             "updatedAt": s.get("updatedAt") or s.get("createdAt") or "",
             "headSeq": int(board.get("headSeq", 0)),
             "channels": _as_list(board.get("channels")),
+            "resources": list_resources(raw_res),
             "posts": _as_list(board.get("posts")),
             "workers": self.map_workers(sid, s.get("workers")),
         }
@@ -318,6 +321,18 @@ _HTML_TEMPLATE = """<!doctype html>
   .muted-num { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
   .link-btn { background: none; border: none; color: var(--text-3); font-size: 10.5px; cursor: pointer; padding: 0; }
   .link-btn:hover { color: var(--text); }
+  .res-card { padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 5px; }
+  .res-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .res-name { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--text-2); display: flex; align-items: center; gap: 5px; }
+  .res-kind { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border-hi); color: var(--text-3); }
+  .res-free { font-size: 9.5px; font-weight: 700; color: var(--done-green); background: rgba(34,197,94,0.1); border: 1px solid rgba(34,197,94,0.28); border-radius: 999px; padding: 0 6px; }
+  .res-held { font-size: 10px; font-weight: 600; color: #f59e0b; background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.3); border-radius: 999px; padding: 0 6px; font-variant-numeric: tabular-nums; }
+  .res-holder { margin-top: 4px; font-size: 11.5px; font-weight: 600; display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  .res-holder:hover { text-decoration: underline; }
+  .res-task { margin-top: 2px; font-size: 10.4px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .res-queue { margin-top: 4px; font-size: 10.2px; color: var(--text-3); display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .res-qchip { cursor: pointer; padding: 0 5px; border-radius: 4px; background: rgba(255,255,255,0.04); border: 1px solid var(--border); }
+  .res-qchip:hover { border-color: var(--border-hi); }
   .worker-card {
     padding: 9px 10px; border: 1px solid transparent; border-left: 3px solid var(--border-hi);
     border-radius: 7px; background: transparent; margin-bottom: 4px; cursor: pointer;
@@ -414,6 +429,8 @@ _HTML_TEMPLATE = """<!doctype html>
       <select id="swarmSelect"></select>
       <div class="sec-label">Channels</div>
       <div id="channelList"></div>
+      <div class="sec-label">Compute Board</div>
+      <div id="resourceList"></div>
       <div class="sec-label"><span>Workers</span><button id="toggleKilled" class="link-btn"></button></div>
       <div id="workerList"></div>
     </div>
@@ -511,12 +528,19 @@ function renderSidebar(force=false) {
   const wc = s.workers.filter((w) => w.state === 'working').length;
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
   updateInspectorHeader();
-  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), ws: s.workers.map((w)=>[w.name,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,(r.queue||[]).map((q)=>[q.worker,q.priority])]), ws: s.workers.map((w)=>[w.name,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
   $('channelList').innerHTML = chans.map((name)=>'<button class="chan-btn '+(state.channel===name?'active':'')+'" data-ch="'+esc(name)+'"><span>'+esc(name==='*'?'All':'#'+name)+'</span><span class="muted-num">'+(counts[name]||0)+'</span></button>').join('');
   for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; renderSidebar(true); renderBoardFull(); };
+  const resList = s.resources || [];
+  $('resourceList').innerHTML = resList.map((r)=>{
+    const held = Boolean(r.holder); const hc = held ? agentColor(r.holder) : ''; const q = Array.isArray(r.queue) ? r.queue : [];
+    const qHtml = q.length ? '<div class="res-queue"><span>Queue:</span>'+q.map((item)=>{ const qc=agentColor(item.worker); const pr=item.priority&&item.priority!=='normal'?' ('+esc(item.priority)+')':''; return '<span class="res-qchip mono" data-pick-w="'+esc(item.worker)+'" style="color:'+qc+'">@'+esc(item.worker)+pr+'</span>'; }).join('')+'</div>' : '';
+    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(r.acquiredAt?' data-elapsed-since="'+esc(r.acquiredAt)+'"':'')+'>'+(r.acquiredAt?fmtElapsed(r.acquiredAt):'held')+'</span>':'<span class="res-free mono">FREE</span>')+'</div>'+(held?'<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+'</div>'+(r.task?'<div class="res-task" title="'+esc(r.task)+'">'+esc(r.task)+'</div>':''):'')+qHtml+'</div>';
+  }).join('') || '<div class="muted-num" style="padding:2px 4px">No slots</div>';
+  for (const pick of $('resourceList').querySelectorAll('[data-pick-w]')) pick.onclick = () => { const t=pick.dataset.pickW; if (!t) return; if (state.selectedWorker!==t) { state.selectedWorker=t; state.streamAutoScroll=true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
   const killed = s.workers.filter((w)=>w.state==='killed');
   const shown = state.showKilled ? s.workers : s.workers.filter((w)=>w.state!=='killed');
   $('toggleKilled').textContent = killed.length ? (state.showKilled ? 'Hide killed' : 'Killed ('+killed.length+')') : '';
@@ -596,7 +620,7 @@ function connectStream() {
   });
   es.addEventListener('meta', (ev) => {
     const meta = JSON.parse(ev.data); if (!state.swarm) return;
-    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
+    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
     renderSidebar(); pulseDot();
   });
   es.addEventListener('worker_init', (ev) => { state.workerEvents = JSON.parse(ev.data).events || []; renderStreamFull(); pulseDot(); });
@@ -709,6 +733,7 @@ def create_watch_server(
                     {
                         "workers": initial["workers"],
                         "channels": initial["channels"],
+                        "resources": initial["resources"],
                         "title": initial["title"],
                         "headSeq": initial["headSeq"],
                     },
@@ -722,6 +747,7 @@ def create_watch_server(
                     "title": swarm_id,
                     "headSeq": 0,
                     "channels": [],
+                    "resources": list_resources(create_resource_state()),
                     "posts": [],
                     "workers": [],
                 }
@@ -756,6 +782,7 @@ def create_watch_server(
                         meta_obj = {
                             "workers": snap["workers"],
                             "channels": snap["channels"],
+                            "resources": snap["resources"],
                             "title": snap["title"],
                             "headSeq": snap["headSeq"],
                         }

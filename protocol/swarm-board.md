@@ -23,9 +23,11 @@ Options: `--host 0.0.0.0`, `--port 4180`, `--worker <name>`.
 
 What the Web UI shows:
 - **Left sidebar:** swarm selector, channel switcher (`All`, `#main`, `#<ch>`),
-  worker list with exact dispatch model string, dedicated non-green agent color
-  (`done` stays strictly green), `TTFT`, `tok/s`, cache hit %, `t<turn>/s<step>`,
-  live elapsed time, and a `Killed` toggle.
+  **Compute Board** (`GPU`/`CPU`/custom slots with `FREE` pill or live holder
+  timer, task summary, and priority queue — click any holder/queued worker to
+  open its live stream), worker list with exact dispatch model string, dedicated
+  non-green agent color (`done` stays strictly green), `TTFT`, `tok/s`, cache
+  hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
   `done` green badge, `blocked/err` red badge), all posts expanded by default,
   smart auto-scroll that pauses when scrolled up and resumes at bottom or via
@@ -83,31 +85,69 @@ python3 tools/sf.py swarm kill all
 - `--fork <existing-worker>` to pass recent board context from another worker.
 - `--permission-mode read-only` for read-only verifiers/auditors.
 
-## 3. Communication & Wake Rules
+## 3. Communication, Targeted `@tag` Delivery & Brainstorming Rules
 
 1. **Worker final reply auto-posts:** each detached `dsh --profile headless --json`
    turn appends its final message directly to the shared task board under the
    worker's name.
-2. **Exact `@mention` routing:**
+2. **Strict `@tag` targeted delivery + coordinator omniscience:**
+   - **ONLY** workers explicitly tagged (`@<peer-name>`, `@<group>`,
+     `@#<subscribed-channel>`, or `@all`) receive a message in their wake inbox
+     and wake up.
+   - `coordinator` (`planner-lead`) **always sees every board post** via
+     `sf swarm read`, `sf swarm wait`, and the live Web UI.
+   - Every worker receives a live `<swarm_roster>` of active peers and roles so
+     it can `@tag` any peer directly without routing through `planner-lead`.
+3. **Exact `@mention` routing:**
    - `@coordinator [done] <summary>` — task complete (include changed files and
      exact test command + exit code).
    - `@coordinator [blocked] <reason>` — escalate a blocker or decision.
-   - `@<peer-name> <message>` — direct peer handoff. Do **not** CC `@coordinator`
-     on routine peer handoffs.
+   - `@<peer-name> <message>` — talk directly to any peer(s) to brainstorm, ask
+     questions, share findings, challenge assumptions, or hand off. Do **not**
+     CC `@coordinator` on routine peer discussions.
    - `@all <message>` — broadcast only for decisions affecting every worker.
    - `@#<channel> <message>` — wake subscribers of `<channel>`. Coordinator
      posts cannot mention `@#main`; worker `@#main` mentions are safely ignored.
-3. **Reference by `#seq`:** cite earlier posts (`#12`) instead of pasting long
+4. **Anti-silence rule:** never hoard findings, bugs, doubts, or open questions
+   inside private thinking. Post them on the board and `@tag` the relevant
+   peer(s) directly.
+5. **Reference by `#seq`:** cite earlier posts (`#12`) instead of pasting long
    transcripts.
-4. **Anti-echo rule:** never post empty `"standing by"` or `"ack"` replies that
+6. **Anti-echo rule:** never post empty `"standing by"` or `"ack"` replies that
    contain `@mentions`; omit `@mentions` when no action is needed so wake loops
    never fire.
-5. **Hop-limit safety:** peer-to-peer auto-wakes stop once `hop >= max_hops`
-   (default `6`) **only when worker targets would be woken**. Pure
+7. **Hop-limit safety:** peer-to-peer auto-wakes stop once `hop >= max_hops`
+   (default `12`) **only when worker targets would be woken**. Pure
    `@coordinator` reports never trigger `[hop-limit]`.
-6. **Stale PID normalization:** if a runner process exits unexpectedly, `status`
+8. **Stale PID normalization:** if a runner process exits unexpectedly, `status`
    and `watch` detect the dead PID and reset `working` -> `stopped` cleanly so
    `wait --until-idle` never hangs.
+
+## 3.5. Compute Board (GPU / CPU Resource Scheduling)
+
+Every swarm starts with persistent `gpu` and `cpu` slots injected into every
+worker prompt via `<resource_board>` and displayed live in the Web UI sidebar.
+
+```sh
+# Inspect holders, elapsed time, and priority queues
+python3 tools/sf.py swarm resource list
+
+# Define custom slots (e.g. multi-GPU)
+python3 tools/sf.py swarm resource define gpu-0 --kind gpu --label "T4 #0"
+
+# Queue / grant / release (with optional --wake or --handoff)
+python3 tools/sf.py swarm resource request gpu --worker w1 --task "nsys profile" --priority high
+python3 tools/sf.py swarm resource grant gpu --worker w1 --task "nsys profile" --wake
+python3 tools/sf.py swarm resource release gpu --worker w1 --handoff
+python3 tools/sf.py swarm resource cancel gpu --worker w2
+python3 tools/sf.py swarm resource remove gpu-0
+```
+
+Workers can also update the Compute Board directly inside board posts:
+- `[REQ:gpu] <task>` or `[REQ:gpu] (high) <task>` — enqueue for `gpu` (or `cpu` / custom slot).
+- `[RELEASE:gpu]` — release the slot when finished (only the current holder can release without `--force`).
+- `[CANCEL:gpu]` — cancel a queued request.
+- `sf swarm kill <name>` automatically releases any slots held by that worker and removes it from all queues.
 
 ## 4. Branch Integration & Zero-Leak Hygiene
 
