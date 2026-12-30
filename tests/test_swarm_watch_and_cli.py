@@ -339,7 +339,7 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
             assert "mentionMenu" in html and "mention-item" in html
             assert "fuzzyScore" in html and "acceptMention" in html
             assert "Shift+Enter" in html
-            assert "@all wakes everyone now" in html and "untagged reaches workers on their next wake" in html
+            assert "@all wakes everyone" in html and "/room-update <task> starts a room-improvement task" in html
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
             snap = json.loads(resp.read())
@@ -454,6 +454,91 @@ def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path
 
         status, _ = get_prompt("nobody", "test-pass-123")
         assert status == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Path):
+    """Only `/room-update <request>` at the start triggers the room-update lane."""
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="atlas", brief="Room coordinator", role="Co-Coordinator")
+    mgr.add(name="w1", brief="Other lane")
+    for name in ("atlas", "w1"):
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name=name,
+            result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+            incoming_hop=0,
+        )
+    launched.clear()
+    server = create_watch_server(
+        store, host="127.0.0.1", port=0, manager=mgr, operator_name="Vo Trong Tin", operator_role="Operator"
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def post(text: str) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"{base}/api/post",
+            data=json.dumps({"swarm": sid, "channel": "main", "text": text}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert "/room-update <task>" in html
+            assert "roomupd-badge" in html and "isRoomUpdatePost" in html
+
+        status, data = post("/room-update add a research lane")
+        assert status == 200 and data["ok"] is True
+        post_obj = data["post"]
+        assert post_obj["from"] == "Vo Trong Tin"
+        assert post_obj["text"] == "@atlas [room-update] add a research lane"
+        assert data["woken"] == ["atlas"] and data["queued"] == []
+        assert launched == ["atlas"]
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name="atlas",
+            result={"ok": True, "telemetry": {"sessionId": "s-atlas", "finalText": "done"}},
+            incoming_hop=0,
+        )
+
+        # Normal chat — even mentioning the phrase — must NOT trigger the lane.
+        launched.clear()
+        status, data = post("just chatting about the room-update idea, no command")
+        assert status == 200 and data["woken"] == []
+        assert data["post"]["text"] == "just chatting about the room-update idea, no command"
+        assert launched == []
+
+        # @atlas alone is normal coordination, not a room-update task.
+        launched.clear()
+        status, data = post("@atlas status check")
+        assert status == 200 and data["post"]["text"] == "@atlas status check"
+        assert data["woken"] == ["atlas"] and launched == ["atlas"]
+
+        # Empty command is rejected with usage, nothing posted.
+        head_before = mgr.read_board(since=0, channel="*")["headSeq"]
+        status, data = post("/room-update   ")
+        assert status == 400 and "Usage: /room-update" in data["error"]
+        assert mgr.read_board(since=0, channel="*")["headSeq"] == head_before
     finally:
         server.shutdown()
         server.server_close()

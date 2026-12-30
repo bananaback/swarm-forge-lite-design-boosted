@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -434,6 +435,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .prompt-toggle:hover { color: var(--text); background: var(--surface-hover); }
   .prompt-toggle:disabled { opacity: 0.6; cursor: default; }
   .prompt-body { margin: 6px 0 0; padding: 8px 10px; max-height: 340px; overflow: auto; background: var(--inset); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
+  .roomupd-badge { font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; background: rgba(167,139,250,0.15); color: #c4b5fd; border: 1px solid rgba(167,139,250,0.35); border-radius: 4px; padding: 1px 6px; }
   .prompt-unlock-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .prompt-key { background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 5px; padding: 4px 7px; font-size: 11px; width: 150px; outline: none; }
   .prompt-key:focus { border-color: var(--text-3); }
@@ -557,7 +559,7 @@ _HTML_TEMPLATE = """<!doctype html>
         <textarea id="composeInput" class="compose-input" rows="1" maxlength="4000" placeholder="Message the team…" aria-label="Message the team"></textarea>
         <button id="composeSend" class="compose-send" type="submit">Send</button>
       </form>
-      <div id="composeHint" class="compose-hint mono">Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete) · @all wakes everyone now; untagged reaches workers on their next wake</div>
+      <div id="composeHint" class="compose-hint mono">Enter to send · Shift+Enter newline · @ to mention (↑↓ choose, Tab complete) · @all wakes everyone · /room-update <task> starts a room-improvement task</div>
       <div id="mentionMenu" class="mention-menu" role="listbox" aria-label="Mention suggestions"></div>
     </div>
   </main>
@@ -633,6 +635,7 @@ function authorRole(name) {
   return w?.role || '';
 }
 function isOperatorPost(p) { return Boolean(state.swarm?.operator && p.from === state.swarm.operator.name); }
+function isRoomUpdatePost(p) { return /^@atlas \\[room-update\\]/i.test(String(p.text || '').trim()); }
 function isDonePost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
 function isErrPost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
 function buildPostEl(p, animate) {
@@ -646,7 +649,7 @@ function buildPostEl(p, animate) {
   if (isWelcome && p.welcome && p.welcome.worker) {
     promptUi = '<button class="prompt-toggle mono" type="button" data-prompt-worker="'+esc(p.welcome.worker)+'" data-prompt-seq="'+p.seq+'">▸ initial prompt (only you can see this)</button><pre class="prompt-body" data-prompt-body="'+p.seq+'" hidden></pre>';
   }
-  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span>'+roleHtml+'<span class="ch-tag">#'+esc(p.channel)+'</span>'+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>'+promptUi;
+  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span>'+roleHtml+'<span class="ch-tag">#'+esc(p.channel)+'</span>'+(isRoomUpdatePost(p)?'<span class="roomupd-badge">room update</span>':'')+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>'+promptUi;
   return el;
 }
 function updateInspectorHeader() {
@@ -820,7 +823,7 @@ function roomDefaultChannel(s) {
   for (let i = posts.length - 1; i >= 0; i--) { if (names.includes(posts[i].channel)) return posts[i].channel; }
   return names[0] || 'main';
 }
-const COMPOSE_HELP = 'Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete) · @all wakes everyone now; untagged reaches workers on their next wake';
+const COMPOSE_HELP = 'Enter to send · Shift+Enter newline · @ to mention (↑↓ choose, Tab complete) · @all wakes everyone · /room-update <task> starts a room-improvement task';
 let composeHintTimer = null;
 let composeMentionQuery = null;
 let composeMentionIndex = 0;
@@ -836,7 +839,7 @@ function syncCompose() {
   const want = names.includes(prev) ? prev : roomDefaultChannel(s);
   sel.value = want; state.composeChannel = want;
   const input = $('composeInput');
-  if (input) input.placeholder = 'Message the team as ' + op.name + ' — type @ to mention (Tab completes)';
+  if (input) input.placeholder = 'Message the team as ' + op.name + ' — @ to mention (Tab completes), or /room-update <task>';
   const hint = $('composeHint');
   if (hint && !hint.textContent.trim()) hint.textContent = COMPOSE_HELP;
 }
@@ -1271,6 +1274,18 @@ def create_watch_server(
             if len(text) > 4000:
                 self._send_json(400, {"error": "Message too long (max 4000 chars)"})
                 return
+            # Explicit room-improvement trigger: only a message that starts with
+            # the operator command `/room-update <request>` becomes a room-update
+            # task. It posts as `@atlas [room-update] <request>` (operator author)
+            # so atlas is woken and the crew can collaborate visibly. Normal chat,
+            # @atlas mentions, or the word "room-update" mid-sentence never trigger.
+            room_update = re.match(r"^/room-update(?:\s+(.*))?$", text, flags=re.IGNORECASE | re.DOTALL)
+            if room_update:
+                request = (room_update.group(1) or "").strip()
+                if not request:
+                    self._send_json(400, {"error": "Usage: /room-update <request>"})
+                    return
+                text = f"@atlas [room-update] {request}"
             channel = str(payload.get("channel") or "").strip() or DEFAULT_CHANNEL
             sid = str(payload.get("swarm") or payload.get("swarmId") or "").strip()
             if sid and not is_safe_id(sid):

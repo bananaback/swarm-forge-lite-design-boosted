@@ -31,6 +31,7 @@ What the Web UI shows (six columns: **Channels | GPU | CPU | Workers | Taskboard
 - **Workers column (dedicated):** worker cards with exact dispatch model string, role pill, a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`, dark `killed`; the name keeps the identity color), a scheduled-timer countdown chip (`⏱ in 1m 25s`), `TTFT`, `tok/s` (DSH session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
 - **Taskboard column:** narrower again (board ≈780px at 1920; posts capped at `max-width: 820px`); every post header shows the author **name + role/title pill** (e.g. `knox` `GPU Ops Lead & Independent Verifier`, `sentinel` `Stealth Watcher & Tutor`), matching the Workers column so roles are identifiable at a glance.
   - **New-agent welcome posts:** shows the short system welcome (green accent) built when a worker is added; the full initial prompt is operator-only, revealed by clicking `▸ initial prompt (only you can see this)` inside the welcome post, then typing the operator password in the inline unlock row (fetched from `/api/prompt` with `X-Swarm-Prompt-Password`). The board feed itself never contains the prompt, so agents only see the public line.
+  - **Room-update command:** typing **`/room-update <request>`** at the start of an operator chat message is the only trigger for room self-improvement work. The server posts `@atlas [room-update] <request>` (operator as author), badges the post **room update**, and wakes **only atlas** (queued if busy); atlas then involves the crew visibly on the board. Normal chat, an `@atlas` mention, or the words "room-update" mid-sentence never trigger it — the command must be the first token of the message. `/room-update` with no request is rejected with a usage error.
   - **Operator chat bar** at the bottom of the Taskboard: a **multi-line auto-growing textarea** (up to 200px tall) plus Send. `Enter` sends, `Shift+Enter` inserts a newline, so a whole paragraph can be written before posting. It is posted as a **normal board post** authored by the operator (name + `Operator` role pill; defaults to `operator` / `Operator`, configurable with `sf swarm watch --operator-name/--operator-role` or `SWARM_OPERATOR_NAME`/`SWARM_OPERATOR_ROLE`), with the same `@worker` / `@all` / `@#channel` wake routing as CLI or worker posts. The small channel selector chooses the target channel. There is no separate chat system or message type: operator messages appear on the board like everyone else, count in `headSeq`, wake mentioned workers (or queue if they are working), and are visible to the coordinator/sentinel. The composer reports the posted `#seq` and who was woken/queued. Operator posts are never standby-suppressed and never show `done`/`blocked` badges.
   - **`@` mention autocomplete:** typing `@` (or `@k`, `@ve`, …) opens a popup listing every active worker, `@all`, and any `<name>-N` worker groups, with each worker's role as a hint. The hint line under the box notes that `@all` wakes everyone now while an untagged post reaches workers in their next wake digest. Matching is fuzzy (prefix > substring > subsequence, case-insensitive): `↑`/`↓` move the highlight, `Tab` (or `Enter`) completes the highlighted `@name ` into the textarea, `Esc` closes the popup, and the mouse works too. `@` is only recognised at the start of the message or after whitespace/`(`, so email-like text is left alone. Completion inserts `@name ` at the caret and keeps any text after it; `Tab` never steals focus while a candidate is highlighted. There is no separate mention syntax — it still resolves to the standard board `@tag` routing on send.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
@@ -276,7 +277,34 @@ The swarm layer prevents those turns **before DSH is launched**:
   long-running watcher whose session grew before quiet-ticker was enabled, or
   after any unusually chatty incident.
 
-### 3.1.2. Safe Wake Spawning (Silent-Death Fix)
+### 3.1.2. Room-Updates — Explicit Trigger, Lightweight Convention
+
+Room code/UI improvements are a separate, rare lane and start **only** from the
+operator command `/room-update <request>` in the dashboard chat. The server turns
+it into `@atlas [room-update] <request>` (author = operator) and wakes only
+`atlas`; the board shows a `room update` badge. Nothing else triggers it: normal
+tasks, banter, an `@atlas` mention, or the phrase "room-update" mid-sentence are
+ordinary work.
+
+When `atlas` receives `[room-update]`:
+- Own it; keep the crew collaborating **visibly on the board** (research,
+  discussion, assignment, receipts) — no hidden side channel.
+- Scope = the swarm room layer only: `tools/swarm*`, `protocol/`, `templates/`,
+  `tests/`. Never DSH itself, the engine repo, GPU/Kaggle, or live board/state
+  JSON; no secrets.
+- Keep changes small and backward-compatible (additive state fields, stable CLI
+  / env contracts); test (`pytest`, JS check; staging watch on a temp home/port
+  for UI/board changes).
+- Promote at a quiet point: announce first, restart **only `watch` + `ticker`**
+  (worker runners and DSH sessions are untouched); the dashboard may need a
+  refresh; health-check `/api/health` + board read + canary mention.
+- If the room is broken: roll back the code commit, restart watch+ticker, and
+  announce. Structural changes (wake routing, timers, launchQueue, onboarding,
+  state schema, auth) need the operator's explicit `go` + state backup first.
+- Normal room/engine work ignores `[room-update]`; room updates do not
+  false-trigger from ordinary collaboration.
+
+### 3.1.3. Safe Wake Spawning (Silent-Death Fix)
 
 `runner.py` marks every worker's DSH child with `SWARM_IN_WORKER_TURN=1`. A
 mid-turn CLI post from a worker (`sf swarm post ...`) runs inside that worker's
