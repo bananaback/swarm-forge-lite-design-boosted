@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,7 +11,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from swarm.board import DEFAULT_CHANNEL
 from swarm.diagnostics import diagnose_swarm
+from swarm.manager import SwarmManager
 from swarm.resources import create_resource_state, list_activity, list_resources
 from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
 
@@ -55,9 +58,21 @@ def _timers_view(raw: Any) -> list[dict[str, Any]]:
 
 
 class _WatchState:
-    def __init__(self, store: SwarmStore, default_worker: str | None = None) -> None:
+    def __init__(
+        self,
+        store: SwarmStore,
+        default_worker: str | None = None,
+        *,
+        operator_name: str | None = None,
+        operator_role: str | None = None,
+    ) -> None:
         self.store = store
         self.default_worker = default_worker
+        self.operator_name = (operator_name or os.environ.get("SWARM_OPERATOR_NAME") or "operator").strip() or "operator"
+        self.operator_role = (operator_role or os.environ.get("SWARM_OPERATOR_ROLE") or "Operator").strip() or "Operator"
+
+    def operator(self) -> dict[str, str]:
+        return {"name": self.operator_name, "role": self.operator_role, "color": "#34d399"}
 
     def get_active_swarm_id(self) -> str | None:
         active = self.store.read_state().get("activeSwarmId")
@@ -141,6 +156,7 @@ class _WatchState:
             "timers": _timers_view(s.get("timers")),
             "posts": _as_list(board.get("posts")),
             "workers": self.map_workers(sid, s.get("workers")),
+            "operator": self.operator(),
         }
 
     def read_jsonl_tail(self, log_file: Path, limit: int = 180) -> tuple[list[dict[str, Any]], int]:
@@ -348,6 +364,19 @@ _HTML_TEMPLATE = """<!doctype html>
   .board-title { font-size: 14px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .board-stats { font-size: 11.5px; color: var(--text-3); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .board-scroll { padding: 16px 20px 44px; }
+  .board-pane .jump-btn { bottom: 76px; }
+  .compose-wrap { border-top: 1px solid var(--border); background: var(--board-bg); padding: 8px 14px 9px; flex-shrink: 0; }
+  .compose-row { display: flex; align-items: center; gap: 6px; max-width: 820px; margin: 0 auto; }
+  .compose-channel { background: var(--surface); color: var(--text-2); border: 1px solid var(--border-hi); border-radius: 6px; padding: 6px 5px; font-size: 11px; max-width: 88px; outline: none; }
+  .compose-input { flex: 1; min-width: 0; background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 7px; padding: 8px 10px; font: inherit; font-size: 12.5px; outline: none; }
+  .compose-input:focus { border-color: var(--text-3); }
+  .compose-input::placeholder { color: var(--text-3); }
+  .compose-send { background: var(--text); color: #09090b; border: none; border-radius: 7px; padding: 8px 13px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .compose-send:hover { opacity: 0.9; }
+  .compose-send:disabled { opacity: 0.45; cursor: default; }
+  .compose-hint { max-width: 820px; margin: 5px auto 0; font-size: 10px; color: var(--text-3); }
+  .compose-hint:empty { display: none; }
+  .compose-hint.err { color: var(--err-red); }
   .post {
     max-width: 820px; margin: 0 auto 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-hi);
     border-radius: 8px; background: var(--surface); padding: 13px 16px;
@@ -464,6 +493,14 @@ _HTML_TEMPLATE = """<!doctype html>
     </div>
     <div id="boardScroll" class="pane-scroll board-scroll"><div id="boardList"></div></div>
     <button id="boardJumpBtn" class="jump-btn">↓ Latest</button>
+    <div class="compose-wrap">
+      <form id="compose" class="compose-row" autocomplete="off">
+        <select id="composeChannel" class="compose-channel mono" title="Channel to post in"></select>
+        <input id="composeInput" class="compose-input" type="text" maxlength="4000" placeholder="Message the team…" aria-label="Message the team" />
+        <button id="composeSend" class="compose-send" type="submit">Send</button>
+      </form>
+      <div id="composeHint" class="compose-hint mono"></div>
+    </div>
   </main>
   <aside class="pane right-pane">
     <div class="stream-head">
@@ -483,6 +520,7 @@ const DEFAULT_WORKER = __DEFAULT_WORKER__;
 const AGENT_PALETTE = ['#22d3ee','#fbbf24','#a78bfa','#fb923c','#60a5fa','#f472b6','#818cf8','#facc15','#c084fc','#f87171'];
 function agentColor(name) {
   if (!name) return '#a1a1aa';
+  if (state.swarm?.operator && name === state.swarm.operator.name) return state.swarm.operator.color || '#34d399';
   if (name === 'coordinator') return '#e4e4e7';
   if (name === 'sentinel') return '#f59e0b';
   if (name === 'system') return '#71717a';
@@ -499,7 +537,7 @@ function stateDotColor(state) {
     default: return '#52525b'; // waiting / idle: deliberately grey, not an identity color
   }
 }
-const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '', channelsCollapsed: (() => { try { const v = localStorage.getItem('swarm-channels-collapsed'); return v === null ? true : v === 'true'; } catch (e) { return true; } })() };
+const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '', composeChannel: '', channelsCollapsed: (() => { try { const v = localStorage.getItem('swarm-channels-collapsed'); return v === null ? true : v === 'true'; } catch (e) { return true; } })() };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtTime = (iso) => { if (!iso) return ''; const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
@@ -529,13 +567,15 @@ function renderMd(raw) {
 }
 function authorRole(name) {
   if (!name) return '';
+  if (state.swarm?.operator && name === state.swarm.operator.name) return state.swarm.operator.role || 'Operator';
   if (name === 'coordinator') return 'Coordinator';
   if (name === 'system') return 'System';
   const w = (state.swarm?.workers || []).find((x) => x.name === name);
   return w?.role || '';
 }
-function isDonePost(p) { if (p.from === 'coordinator') return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
-function isErrPost(p) { if (p.from === 'coordinator') return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
+function isOperatorPost(p) { return Boolean(state.swarm?.operator && p.from === state.swarm.operator.name); }
+function isDonePost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
+function isErrPost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
 function buildPostEl(p, animate) {
   const color = agentColor(p.from); const el = document.createElement('article');
   el.id = 'post-'+p.seq; el.className = 'post'+(animate?' enter':''); el.style.borderLeftColor = color;
@@ -573,7 +613,7 @@ function renderSidebar(force=false) {
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
   $('channelList').innerHTML = chans.map((name)=>'<button class="chan-btn '+(state.channel===name?'active':'')+'" data-ch="'+esc(name)+'"><span>'+esc(name==='*'?'All':'#'+name)+'</span><span class="muted-num">'+(counts[name]||0)+'</span></button>').join('');
-  for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; renderSidebar(true); renderBoardFull(); };
+  for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; if (state.channel !== '*') state.composeChannel = state.channel; syncCompose(); renderSidebar(true); renderBoardFull(); };
   const resList = s.resources || [];
   const acts = s.activity || [];
   const cpuActs = acts.filter((a)=> (a.kind || 'cpu') !== 'gpu');
@@ -637,7 +677,7 @@ function renderBoardFull() {
 }
 function appendPostsLive(newPosts) {
   const sc = $('boardScroll'); const list = $('boardList'); const empty = list.querySelector('.empty'); if (empty) empty.remove();
-  let added = false; for (const p of newPosts) { if (state.channel !== '*' && p.channel !== state.channel) continue; list.appendChild(buildPostEl(p, true)); added = true; }
+  let added = false; for (const p of newPosts) { if ($('post-'+p.seq)) continue; if (state.channel !== '*' && p.channel !== state.channel) continue; list.appendChild(buildPostEl(p, true)); added = true; }
   if (!added) return;
   if (state.boardAutoScroll) { requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; }); $('boardJumpBtn').classList.remove('show'); } else { $('boardJumpBtn').classList.add('show'); }
 }
@@ -681,7 +721,7 @@ function connectStream() {
   const es = new EventSource('/api/stream?'+qs.toString()); state.es = es;
   es.onopen = () => setLive(true, 'Live'); es.onerror = () => setLive(false, 'Retry');
   es.addEventListener('snapshot', (ev) => {
-    const s = JSON.parse(ev.data); state.swarm = s;
+    const s = JSON.parse(ev.data); state.swarm = s; syncCompose();
     if (!state.selectedWorker) {
       const first = s.workers.find((w)=>w.state==='working') || s.workers.find((w)=>w.state!=='killed') || s.workers[0];
       if (first) { state.selectedWorker = first.name; renderSidebar(true); renderBoardFull(); connectStream(); return; }
@@ -696,7 +736,7 @@ function connectStream() {
   es.addEventListener('meta', (ev) => {
     const meta = JSON.parse(ev.data); if (!state.swarm) return;
     state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; if (meta.activity) state.swarm.activity = meta.activity; if (meta.timers) state.swarm.timers = meta.timers; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
-    renderSidebar(); pulseDot();
+    syncCompose(); renderSidebar(); pulseDot();
   });
   es.addEventListener('worker_init', (ev) => { state.workerEvents = JSON.parse(ev.data).events || []; renderStreamFull(); pulseDot(); });
   es.addEventListener('worker_events', (ev) => { const d = JSON.parse(ev.data); if (d.events?.length) { appendStreamLive(d.events); pulseDot(); } });
@@ -708,6 +748,61 @@ async function loadSwarms() {
   if (key === state.lastSwarmListKey) return; state.lastSwarmListKey = key;
   $('swarmSelect').innerHTML = data.swarms.map((x)=>'<option value="'+esc(x.id)+'" '+(x.id===state.swarmId?'selected':'')+'>'+esc(x.id)+' · '+x.workingCount+' live</option>').join('');
 }
+function roomDefaultChannel(s) {
+  const names = (s.channels || []).map((c) => c.name);
+  if (state.channel !== '*' && names.includes(state.channel)) return state.channel;
+  const posts = s.posts || [];
+  for (let i = posts.length - 1; i >= 0; i--) { if (names.includes(posts[i].channel)) return posts[i].channel; }
+  return names[0] || 'main';
+}
+function syncCompose() {
+  const s = state.swarm; if (!s) return;
+  const op = s.operator || { name: 'operator', role: 'Operator' };
+  const sel = $('composeChannel'); if (!sel) return;
+  const names = (s.channels || []).map((c) => c.name);
+  const prev = state.composeChannel || sel.value || '';
+  sel.innerHTML = names.map((n) => '<option value="'+esc(n)+'">#'+esc(n)+'</option>').join('');
+  const want = names.includes(prev) ? prev : roomDefaultChannel(s);
+  sel.value = want; state.composeChannel = want;
+  const input = $('composeInput');
+  if (input) {
+    const mentions = (s.workers || []).filter((w) => w.state !== 'killed').map((w) => '@' + w.name);
+    input.placeholder = 'Message the team as ' + op.name + ' — ' + mentions.join(', ') + ', @all';
+  }
+}
+function setComposeHint(text, isErr) {
+  const el = $('composeHint'); if (!el) return;
+  el.textContent = text || ''; el.classList.toggle('err', !!isErr);
+}
+async function sendCompose() {
+  const s = state.swarm; if (!s) return;
+  const input = $('composeInput'); const txt = (input?.value || '').trim();
+  if (!txt) { input?.focus(); return; }
+  const ch = $('composeChannel')?.value || roomDefaultChannel(s);
+  const btn = $('composeSend'); if (btn) btn.disabled = true;
+  setComposeHint('sending…');
+  try {
+    const res = await fetch('/api/post', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ swarm: state.swarmId, channel: ch, text: txt }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok || !data.post) { setComposeHint(data.error || ('send failed (' + res.status + ')'), true); return; }
+    const p = data.post;
+    if (input) input.value = '';
+    state.boardAutoScroll = true;
+    const seen = new Set((state.swarm.posts || []).map((x) => x.seq));
+    if (!seen.has(p.seq)) { state.swarm.posts.push(p); state.swarm.headSeq = Math.max(state.swarm.headSeq || 0, p.seq); renderSidebar(); appendPostsLive([p]); pulseDot(); }
+    const woke = data.woken || []; const queued = data.queued || [];
+    const wokeTxt = woke.length ? ' — woke ' + woke.map((n) => '@' + n).join(', ') : '';
+    const queuedTxt = queued.length ? ' — queued for ' + queued.map((n) => '@' + n).join(', ') : '';
+    setComposeHint('#' + p.seq + ' posted to #' + p.channel + (wokeTxt || queuedTxt || ' — no @mentions, no wake'));
+    input?.focus();
+  } catch (e) {
+    setComposeHint('send failed: ' + String(e?.message || e), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+$('compose').onsubmit = (e) => { e.preventDefault(); sendCompose(); };
+$('composeChannel').onchange = (e) => { state.composeChannel = e.target.value; };
 function wireAutoScroll(scrollId, btnId, key) {
   const sc = $(scrollId); const btn = $(btnId);
   sc.addEventListener('scroll', () => { if (isNearBottom(sc)) { state[key]=true; btn.classList.remove('show'); } else { state[key]=false; btn.classList.add('show'); } });
@@ -715,7 +810,7 @@ function wireAutoScroll(scrollId, btnId, key) {
 }
 wireAutoScroll('boardScroll', 'boardJumpBtn', 'boardAutoScroll');
 wireAutoScroll('streamScroll', 'streamJumpBtn', 'streamAutoScroll');
-$('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; connectStream(); };
+$('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; state.composeChannel = ''; connectStream(); };
 $('toggleKilled').onclick = () => { state.showKilled = !state.showKilled; renderSidebar(true); };
 function applyChannelCollapse() {
   const app = document.querySelector('.app'); if (!app) return;
@@ -745,9 +840,18 @@ def create_watch_server(
     host: str = "127.0.0.1",
     port: int = 4177,
     default_worker: str | None = None,
+    operator_name: str | None = None,
+    operator_role: str | None = None,
+    manager: SwarmManager | None = None,
 ) -> ThreadingHTTPServer:
-    watch_state = _WatchState(store, default_worker=default_worker)
+    watch_state = _WatchState(
+        store,
+        default_worker=default_worker,
+        operator_name=operator_name,
+        operator_role=operator_role,
+    )
     html_bytes = _render_html(default_worker)
+    post_manager = manager
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -899,6 +1003,66 @@ def create_watch_server(
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
 
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path or "/")
+            if parsed.path not in {"/api/post", "/api/say"}:
+                self._send_json(404, {"error": "Not found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 64_000:
+                self._send_json(400, {"error": "Invalid request body"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "JSON object expected"})
+                return
+            text = str(payload.get("text") or "").strip()
+            if not text:
+                self._send_json(400, {"error": "Message text is required"})
+                return
+            if len(text) > 4000:
+                self._send_json(400, {"error": "Message too long (max 4000 chars)"})
+                return
+            channel = str(payload.get("channel") or "").strip() or DEFAULT_CHANNEL
+            sid = str(payload.get("swarm") or payload.get("swarmId") or "").strip()
+            if sid and not is_safe_id(sid):
+                self._send_json(400, {"error": "Invalid swarm id"})
+                return
+            try:
+                mgr = post_manager
+                if mgr is None:
+                    mgr = SwarmManager(store, swarm_id=sid or None, create_if_missing=False)
+                res = mgr.post_message(
+                    text=text,
+                    from_name=watch_state.operator_name,
+                    channel=channel,
+                    hop=0,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "from": watch_state.operator_name,
+                    "operator": watch_state.operator(),
+                    "post": res.get("post"),
+                    "woken": res.get("woken") or [],
+                    "queued": res.get("queued") or [],
+                },
+            )
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path or "/")
             qs = parse_qs(parsed.query)
@@ -999,8 +1163,17 @@ def serve_watch(
     host: str = "127.0.0.1",
     port: int = 4177,
     default_worker: str | None = None,
+    operator_name: str | None = None,
+    operator_role: str | None = None,
 ) -> None:
-    server = create_watch_server(store, host=host, port=port, default_worker=default_worker)
+    server = create_watch_server(
+        store,
+        host=host,
+        port=port,
+        default_worker=default_worker,
+        operator_name=operator_name,
+        operator_role=operator_role,
+    )
     bound_host, bound_port = server.server_address[:2]
     display_host = "127.0.0.1" if bound_host in {"0.0.0.0", ""} else str(bound_host)
     print(

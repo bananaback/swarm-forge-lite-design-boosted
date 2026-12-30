@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -285,3 +286,95 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.set_title("Operator Chat")
+    mgr.add(name="w1", brief="task one")
+    mgr.add(name="w2", brief="task two")
+    for name in ("w1", "w2"):
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name=name,
+            result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+            incoming_hop=0,
+        )
+    launched.clear()
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def post(payload: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"{base}/api/post",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert "composeInput" in html and "composeSend" in html and "composeChannel" in html
+            assert "syncCompose" in html and "/api/post" in html
+
+        with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
+            snap = json.loads(resp.read())
+            assert snap["operator"]["name"] == "operator"
+            assert snap["operator"]["role"] == "Operator"
+
+        # A normal announcement: posts as the operator, stays on the board, and
+        # @all/@worker wake the usual targets (same post_message path as CLI).
+        status, data = post({"swarm": sid, "channel": "main", "text": "@all @w2 team announcement"})
+        assert status == 200 and data["ok"] is True
+        assert data["post"]["from"] == "operator"
+        assert data["post"]["text"] == "@all @w2 team announcement"
+        assert set(data["woken"]) == {"w1", "w2"} and set(launched) == {"w1", "w2"}
+        swarm = store.load_swarm(sid, normalize=False)
+        assert swarm["board"]["posts"][-1]["from"] == "operator"
+        assert store.load_swarm(sid, normalize=False)["board"]["posts"][-1]["channel"] == "main"
+
+        # Channel switch: directed @mention wakes only that worker.
+        for name in ("w1", "w2"):
+            mgr.finish_worker_turn(
+                swarm_id=sid,
+                worker_name=name,
+                result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+                incoming_hop=0,
+            )
+        launched.clear()
+        status, data = post({"swarm": sid, "channel": "main", "text": "@w2 direct ping from operator"})
+        assert status == 200 and data["woken"] == ["w2"] and launched == ["w2"]
+
+        # Validation errors are JSON, not a traceback.
+        status, data = post({"swarm": sid, "channel": "main", "text": "   "})
+        assert status == 400 and "error" in data
+        status, data = post({"swarm": sid, "channel": "nope", "text": "hello"})
+        assert status == 400 and "Unknown channel" in data["error"]
+
+        # Operator identity is configurable (name + role pill on the board).
+        from swarm.watch import _WatchState
+
+        custom = _WatchState(store, operator_name="Vo Trong Tin", operator_role="Operator (you)").get_swarm(sid)
+        assert custom["operator"]["name"] == "Vo Trong Tin"
+        assert custom["operator"]["role"] == "Operator (you)"
+    finally:
+        server.shutdown()
+        server.server_close()

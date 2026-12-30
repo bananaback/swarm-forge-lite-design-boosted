@@ -300,6 +300,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
     p_watch.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 4177))
     p_watch.add_argument("--worker", default="", help="pre-select a worker in the UI")
+    p_watch.add_argument(
+        "--operator-name",
+        default="",
+        help="author name for Taskboard chat posts (default: $SWARM_OPERATOR_NAME or 'operator')",
+    )
+    p_watch.add_argument(
+        "--operator-role",
+        default="",
+        help="role pill shown next to the operator name (default: $SWARM_OPERATOR_ROLE or 'Operator')",
+    )
 
     return parser
 
@@ -432,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
             default_worker=args.worker or None,
+            operator_name=args.operator_name or None,
+            operator_role=args.operator_role or None,
         )
         return 0
 
