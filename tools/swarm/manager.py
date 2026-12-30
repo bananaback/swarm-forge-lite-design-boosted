@@ -20,6 +20,7 @@ from swarm.board import (
     archive_channel,
     create_board_state,
     create_channel,
+    is_post_targeted_to_worker,
     list_channels,
     parse_resource_directives,
     read_board,
@@ -429,6 +430,54 @@ class SwarmManager:
             worker_channels=worker_channels,
             limit=50,
         )["posts"]
+
+    _AMBIENT_WAKE_LIMIT = 25
+
+    @staticmethod
+    def _is_wake_control_post(post: dict[str, Any]) -> bool:
+        """Ticker/timer/steer control posts are mechanics, not room chatter."""
+        if post.get("from") != "coordinator":
+            return False
+        text = str(post.get("text") or "")
+        return any(tag in text for tag in ("[tick]", "[timer]", "[coordinator][steer]", "[steer]"))
+
+    def _wake_prompt_data(
+        self,
+        swarm: dict[str, Any],
+        worker: dict[str, Any],
+        trigger_post: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """All unread posts for a wake: (directed, ambient, ambient_truncated).
+
+        A wake delivers the whole room since the worker's last *delivered* seq:
+        directed posts (@all/@me/timer) are the wake trigger; everything else
+        (untagged chat, peer-to-peer messages, operator notes) is ambient
+        context so the worker is aware of the board without a separate wake or
+        a manual ``swarm read``. Self posts and ticker/timer/steer control posts
+        are excluded from ambient. Ambient is capped for context hygiene; the
+        full board remains available via ``swarm read``.
+        """
+        last_seen = int(worker.get("lastSeenSeq") or 0)
+        name = worker["name"]
+        channels = self._worker_channels(swarm, name)
+        directed: list[dict[str, Any]] = []
+        ambient: list[dict[str, Any]] = []
+        for post in swarm["board"].get("posts", []):
+            if int(post.get("seq", 0)) <= last_seen:
+                continue
+            if post.get("from") == name:
+                continue
+            if is_post_targeted_to_worker(post, name, channels):
+                directed.append(post)
+            elif not self._is_wake_control_post(post):
+                ambient.append(post)
+        if trigger_post is not None and int(trigger_post.get("seq", 0)) > last_seen:
+            tseq = trigger_post.get("seq")
+            if all(p.get("seq") != tseq for p in directed) and all(p.get("seq") != tseq for p in ambient):
+                directed.append(trigger_post)
+        truncated = len(ambient) > self._AMBIENT_WAKE_LIMIT
+        ambient = ambient[-self._AMBIENT_WAKE_LIMIT :]
+        return directed[-50:], ambient, truncated
 
     def _build_launch_payload(
         self,
@@ -1046,12 +1095,14 @@ class SwarmManager:
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
                 else:
-                    unread = self._unread_for_worker(swarm, worker)
-                    if not unread:
-                        unread = [post]
+                    unread, ambient, ambient_truncated = self._wake_prompt_data(
+                        swarm, worker, trigger_post=post
+                    )
                     prompt = build_worker_wake_prompt(
                         worker_name=worker["name"],
                         unread_posts=unread,
+                        ambient_posts=ambient,
+                        ambient_truncated=ambient_truncated,
                         roster=self._active_roster(swarm, exclude_name=worker["name"]),
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
@@ -1193,8 +1244,9 @@ class SwarmManager:
                 # turns in anyone's DSH session.
                 worker["standby"] = {"note": standby_note(final_text), "since": now_iso()}
                 post = None
-                if not isinstance(worker.get("pendingWake"), dict):
-                    worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
+                # lastSeenSeq intentionally stays at the value delivered with this
+                # turn's prompt: posts that arrived while we were working remain
+                # unread and ride along as ambient in the next wake digest.
                 targets = []
             else:
                 worker["standby"] = None
@@ -1207,8 +1259,11 @@ class SwarmManager:
                     hop=incoming_hop,
                 )
                 self._apply_resource_directives(swarm, from_name=worker_name, text=final_text)
-                if not isinstance(worker.get("pendingWake"), dict):
-                    worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
+                # lastSeenSeq intentionally stays at the value delivered with this
+                # turn's prompt: posts that arrived while we were working remain
+                # unread and ride along as ambient in the next wake digest. (Own
+                # posts are excluded from ambient; directed posts during the turn
+                # are handled by pendingWake below.)
 
                 targets = [
                     t
@@ -1264,10 +1319,14 @@ class SwarmManager:
                             resource_summary=format_resource_board(ensure_resource_state(swarm)),
                         )
                     else:
-                        unread = self._unread_for_worker(swarm, peer) or [post]
+                        unread, ambient, ambient_truncated = self._wake_prompt_data(
+                            swarm, peer, trigger_post=post
+                        )
                         prompt = build_worker_wake_prompt(
                             worker_name=peer["name"],
                             unread_posts=unread,
+                            ambient_posts=ambient,
+                            ambient_truncated=ambient_truncated,
                             roster=self._active_roster(swarm, exclude_name=peer["name"]),
                             resource_summary=format_resource_board(ensure_resource_state(swarm)),
                         )
@@ -1292,11 +1351,13 @@ class SwarmManager:
                 or (worker.get("state") == "stopped" and timed_out)
             ):
                 worker["pendingWake"] = None
-                unread = self._unread_for_worker(swarm, worker)
-                if unread:
+                unread, ambient, ambient_truncated = self._wake_prompt_data(swarm, worker)
+                if unread or ambient:
                     next_prompt = build_worker_wake_prompt(
                         worker_name=worker_name,
                         unread_posts=unread,
+                        ambient_posts=ambient,
+                        ambient_truncated=ambient_truncated,
                         roster=self._active_roster(swarm, exclude_name=worker_name),
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
@@ -1968,11 +2029,13 @@ class SwarmManager:
                             fork_context=worker.get("forkContext"),
                         )
                     else:
-                        unread = self._unread_for_worker(swarm, worker)
-                        if unread:
+                        unread, ambient, ambient_truncated = self._wake_prompt_data(swarm, worker)
+                        if unread or ambient:
                             prompt = build_worker_wake_prompt(
                                 worker_name=worker["name"],
                                 unread_posts=unread,
+                                ambient_posts=ambient,
+                                ambient_truncated=ambient_truncated,
                             )
                         else:
                             prompt = (

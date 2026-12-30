@@ -284,3 +284,22 @@ def test_prompts_static_prefix_and_protocol_rules():
         unread_posts=[{"seq": 5, "channel": "main", "from": "beta", "text": "@alpha check"}],
     )
     assert "#5 [main] beta: @alpha check" in wake
+    assert "[Directed to you / @all" in wake
+    assert "[Ambient room posts" not in wake
+
+    # Ambient room posts ride along for awareness, capped + tagged as context.
+    long_ambient = "x" * 700
+    wake2 = build_worker_wake_prompt(
+        worker_name="alpha",
+        unread_posts=[{"seq": 8, "channel": "main", "from": "coordinator", "text": "@alpha please review"}],
+        ambient_posts=[
+            {"seq": 6, "channel": "main", "from": "beta", "text": "untagged room chatter"},
+            {"seq": 7, "channel": "main", "from": "gamma", "text": long_ambient},
+        ],
+        ambient_truncated=True,
+    )
+    assert "#8 [main] coordinator: @alpha please review" in wake2
+    assert "#6 [main] beta: untagged room chatter" in wake2
+    assert "Ambient room posts since your last turn" in wake2
+    assert "chars omitted" in wake2 and "older ambient posts omitted" in wake2
+    assert "never wake workers" in wake2 and "@all" in wake2

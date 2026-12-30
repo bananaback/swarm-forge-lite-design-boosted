@@ -854,3 +854,95 @@ def test_rotate_session_detaches_session_and_resets_context(tmp_path: Path):
     mgr.add(name="knox", brief="Own A")
     with pytest.raises(ValueError):
         mgr.rotate_session("knox")
+
+
+def test_wake_digest_includes_ambient_room_posts_once(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="Own A")
+    mgr.add(name="w2", brief="Own B")
+    for name in ("w1", "w2"):
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name=name,
+            result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+            incoming_hop=0,
+        )
+    launched.clear()
+
+    # Untagged post: nobody is woken, but it is on the board for the next digest.
+    r = mgr.post_message(text="ambient note from w1 about the break", from_name="w1", channel="main")
+    assert r["woken"] == [] and r["queued"] == []
+    assert launched == []
+
+    # A directed mention wakes w2 only; its prompt carries the ambient post.
+    r2 = mgr.post_message(text="@w2 please review the untagged note", from_name="coordinator", channel="main")
+    assert r2["woken"] == ["w2"]
+    w2_prompt = launched[-1][1]
+    directed_part, _, ambient_part = w2_prompt.partition("[Ambient room posts")
+    assert "please review the untagged note" in directed_part
+    assert "ambient note from w1 about the break" in ambient_part
+    # Untagged ambient for w1 did not wake w1; w2's own posts never appear ambient.
+    assert launched[-1][0] == "w2" and len(launched) == 1
+    assert "done" not in ambient_part.split("#")[-1][:80]
+
+    # While w2 is working, w1 posts another untagged note. A normal finish must
+    # NOT mark it seen: it stays unread and appears as ambient on w2's next wake.
+    mgr.post_message(text="second ambient note while w2 works", from_name="w1", channel="main")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w2",
+        result={"ok": True, "telemetry": {"sessionId": "s-w2", "finalText": "done w2"}},
+        incoming_hop=0,
+    )
+    swarm = store.load_swarm(sid, normalize=False)
+    w2 = swarm["workers"]["w2"]
+    amb2 = next(p for p in swarm["board"]["posts"] if "second ambient note while w2 works" in p["text"])
+    assert int(w2["lastSeenSeq"]) < amb2["seq"]
+
+    launched.clear()
+    r3 = mgr.post_message(text="@w2 follow-up", from_name="coordinator", channel="main")
+    assert r3["woken"] == ["w2"]
+    w2_prompt2 = launched[-1][1]
+    directed2, _, ambient2 = w2_prompt2.partition("[Ambient room posts")
+    assert "follow-up" in directed2
+    assert "second ambient note while w2 works" in ambient2
+    assert "ambient note from w1 about the break" not in ambient2
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w2",
+        result={"ok": True, "telemetry": {"sessionId": "s-w2", "finalText": "done follow-up"}},
+        incoming_hop=0,
+    )
+
+    # Coordinator tick/timer control posts are excluded from ambient digests.
+    mgr.add(name="sentinel", brief="Watch the room")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "s-sentinel", "finalText": "watcher ready"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    first_tick = mgr.tick("sentinel", channel="main")
+    assert first_tick["skipped"] is False
+    tick_prompt = launched[-1][1]
+    assert "@sentinel [tick]" in tick_prompt
+    # A worker wake does not inherit the watcher's tick control post as ambient.
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w1",
+        result={"ok": True, "telemetry": {"sessionId": "s-w1", "finalText": "done w1 again"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    mgr.post_message(text="@w2 after tick", from_name="coordinator", channel="main")
+    after_tick = launched[-1][1]
+    assert "[tick]" not in after_tick.partition("[Ambient room posts")[2]

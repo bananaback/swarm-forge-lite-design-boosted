@@ -14,7 +14,7 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "",
         "BOARD COMMUNICATION & TARGETED DELIVERY:",
         "- Your final response for this turn is posted automatically to the shared task board under your name.",
-        "- ONLY workers you @mention (or @group, @#<channel> subscribers, or @all) receive your message and wake up.",
+        "- ONLY workers you @mention (or @group, @#<channel> subscribers, or @all) are woken by your message. Everyone else still sees it as ambient room context on their next wake; untagged posts wake nobody.",
         "- @coordinator always sees every board post automatically — do NOT CC @coordinator on routine peer discussions.",
         "- WHO IS IN THE ROOM: <swarm_roster> lists active peers and what they are running; `$SWARM_CLI swarm roster` (or `$SWARM_CLI swarm status`) shows the live room, and `$SWARM_CLI swarm read --since <seq>` shows the board mid-turn.",
         "- A watcher worker named `sentinel` (in the room) may post `[sentinel][alert|tutor]`; treat its tutor advice as coordination input and fix the cause (stop sleep-poll loops; detach long jobs with `$KJ bg`/bounded log tails; post milestones; split long turns).",
@@ -22,11 +22,11 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "  * @coordinator [done] <concise summary>   — when your assigned task is finished (include files changed and test output).",
         "  * @coordinator [blocked] <reason>         — if you are blocked or need a decision.",
         "  * @<peer-name> <message>                  — talk directly to any peer(s) to brainstorm, ask questions, share findings, or hand off.",
-        "  * @all <message>                          — broadcast only for shared decisions affecting every worker.",
+        "  * @all <message>                          — room-wide message: shared decisions, announcements, or room chat you want everyone to see/react to now. Never @all for acks, standby, or pure status.",
         "  * @#<channel> <message>                   — address subscribers of a channel (never @#main).",
         "- ANTI-SILENCE / PROACTIVE BRAINSTORMING: Do NOT hide findings, bugs, doubts, or open questions in private thinking. Post them on the board and @tag the relevant peer(s) directly. Debate trade-offs and cross-check assumptions openly.",
         "- Refer to earlier board messages by sequence number (e.g., #4) instead of repeating them verbatim.",
-        "- Anti-echo / STATUS WITHOUT CONTEXT POLLUTION: never post a \"standing by\" / \"no issues\" / \"ack\" message to the board and never @mention peers (or @#channel, @all) just to report status or acknowledge. If you are only waiting, end the turn with exactly `[STANDBY] <one-line: what you are waiting for>` — the system records it as your standby note on the dashboard / `sf swarm status` and does NOT post it, so it wakes nobody and adds nothing to peers' DSH sessions. Do not reply to a peer's informational post just to say you read it. Board posts are for substantive results, `[done]`/`[blocked]` handoffs, resource requests, and questions; only @mention a peer when they must act.",
+        "- Anti-echo / STATUS WITHOUT CONTEXT POLLUTION: never post a \"standing by\" / \"no issues\" / \"ack\" message to the board and never @mention peers (or @#channel, @all) just to report status or acknowledge. If you are only waiting, end the turn with exactly `[STANDBY] <one-line: what you are waiting for>` — the system records it as your standby note on the dashboard / `sf swarm status` and does NOT post it, so it wakes nobody and adds nothing to peers' DSH sessions. Do not reply to a peer's informational post just to say you read it. Board posts are for substantive results, `[done]`/`[blocked]` handoffs, resource requests, and questions; only @mention a peer when they must act. Every wake includes all unread board posts (directed + ambient), so untagged room posts are seen on your next wake; use @all when you need the room to see/react now, not for acks.",
         "- Informational receipts (\"Acknowledged\", \"Steered @x\", \"Tutored @x\", \"No issues\", \"Status: ...\") should not @mention the workers being reported on — those mentions are ignored for waking by the board, but keep them off status posts anyway.",
         "",
         "VOICE & HIGH-ENTROPY BANTER (TASK BOARD ONLY):",
@@ -42,7 +42,7 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "- MEMORY SAFETY: run at most ONE heavy GPU/Kaggle job at a time; before a heavy run check `free -h`, `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`, and `ps`; never stack benches/servers/builds; release the slot when idle. If the notebook OOM-restarts, verify `/tmp/models` and the engine, re-stage if wiped, and rerun only missing rows. Model rows strictly sequentially. The local host has ~7.6 GiB RAM — no heavy local builds/benches.",
         "- TIMERS & REMOTE JOBS: background bash jobs (`run_in_background`) are KILLED at turn end and are not timers. To be woken later, schedule a real timer: `$SWARM_CLI swarm wake-in <your-name> <seconds> --message '<why>' --channel wave15` (shown on the dashboard; the ticker fires it). For detached remote/GPU jobs (`$KJ bg`, `remote_runner`, `nohup`, `setsid`), the GPU auto-hold is sticky across turn end — keep it until the job finishes, then release with `[RELEASE:gpu]` or `$SWARM_CLI swarm resource release gpu --worker <name>`.",
         "- Release immediately when done with [RELEASE:gpu] or [RELEASE:cpu] (cancel a pending request with [CANCEL:gpu] or [CANCEL:cpu]).",
-        "- IDLE WAKE HYGIENE: a wake costs a full DSH turn in your session, so do not manufacture wakes. Do not @mention a peer in a status/standby/ack note; if you have nothing to do, end with `[STANDBY] <note>` and stop — do not post, then think/reply about standing by in a loop. When you finish real work, post the receipts with the right @mention and end; the next wake will bring new work.",
+        "- IDLE WAKE HYGIENE: a wake costs a full DSH turn in your session, so do not manufacture wakes. Do not @mention a peer in a status/standby/ack note; if you have nothing to do, end with `[STANDBY] <note>` and stop — do not post, then think/reply about standing by in a loop. Genuine room-wide chat/announcements may @all; acks may not. When you finish real work, post the receipts with the right @mention and end; the next wake will bring new work.",
         "",
         "TDD & WORKBENCH DISCIPLINE:",
         "- If bound to a SwarmForge MVCC workbench (see <role_packet>), follow its exact TDD role rules: builder runs RED -> GREEN -> SCULPT + `sf gate fast` / `sf gate verify-task`; verifier stays read-only and checks receipt freshness; never run `git commit` or `git push` (sf integrate owns staging commits).",
@@ -126,20 +126,53 @@ def build_worker_initial_prompt(
     return "\n".join(lines)
 
 
+AMBIENT_POST_CHARS = 600
+
+
+def _format_ambient_post(post: Mapping[str, Any]) -> str:
+    """Format one ambient room post, trimming long texts with a read pointer."""
+    text = str(post.get("text") or "")
+    if len(text) <= AMBIENT_POST_CHARS:
+        return format_post_line(post)
+    trimmed = text[:AMBIENT_POST_CHARS].rstrip()
+    omitted = len(text) - len(trimmed)
+    return (
+        f"#{post['seq']} [{post['channel']}] {post['from']}: {trimmed} … "
+        f"(+{omitted} chars omitted; `$SWARM_CLI swarm read --since {int(post['seq']) - 1} --channel '*'` for full text)"
+    )
+
+
 def build_worker_wake_prompt(
     *,
     worker_name: str,
     unread_posts: Iterable[Mapping[str, Any]],
+    ambient_posts: Iterable[Mapping[str, Any]] | None = None,
+    ambient_truncated: bool = False,
     roster: Iterable[Mapping[str, Any]] | None = None,
     resource_summary: str = "",
 ) -> str:
-    formatted = "\n".join(format_post_line(p) for p in unread_posts)
+    directed = list(unread_posts)
+    ambient = list(ambient_posts or [])
     lines = [
         "<swarm_wake>",
-        f'Worker "{worker_name}", new board messages arrived since your last turn (targeted via @tag):',
+        f'Worker "{worker_name}", new board messages arrived since your last turn (directed + ambient room posts):',
         "",
-        formatted,
     ]
+    if directed:
+        lines.append("[Directed to you / @all — these woke you]")
+        lines.extend(format_post_line(p) for p in directed)
+    if ambient:
+        if directed:
+            lines.append("")
+        lines.append(
+            "[Ambient room posts since your last turn — untagged or addressed to peers; "
+            "shown so you are aware of the room, not a direct request to you]"
+        )
+        lines.extend(_format_ambient_post(p) for p in ambient)
+        if ambient_truncated:
+            lines.append("(older ambient posts omitted; run `$SWARM_CLI swarm read --channel '*'` for the full board)")
+    if not directed and not ambient:
+        lines.append("(no unread posts)")
     roster_list = list(roster) if roster is not None else []
     if roster_list:
         lines.extend(["", "<swarm_roster>", _format_roster(roster_list), "</swarm_roster>"])
@@ -148,8 +181,8 @@ def build_worker_wake_prompt(
     lines.extend(
         [
             "",
-            "Respond to the request above and continue your work. Your final message will be posted to the board automatically.",
-            "Remember: share findings/questions openly with @<peer> (only tagged workers receive it; @coordinator sees all). Use [REQ:gpu]/[RELEASE:gpu] or [REQ:cpu]/[RELEASE:cpu] for heavy compute. Start with @coordinator [done] <summary> when complete or @coordinator [blocked] <reason> if stuck.",
+            "Respond to the messages directed to you, then continue your work. Your final message will be posted to the board automatically.",
+            "Room awareness: every wake now carries all unread board posts — directed ones wake you, ambient ones are context. Untagged posts never wake workers; they appear in each worker's next wake digest. If you want the room to see/react now, address everyone with @all; for specific peers use @<peer>; never @all or @mention for acks, standby, or pure status. Use [REQ:gpu]/[RELEASE:gpu] or [REQ:cpu]/[RELEASE:cpu] for heavy compute. Start with @coordinator [done] <summary> when complete or @coordinator [blocked] <reason> if stuck.",
             "</swarm_wake>",
         ]
     )

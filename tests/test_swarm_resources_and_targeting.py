@@ -380,12 +380,16 @@ def test_manager_targeted_delivery_auto_tags_handoff_and_kill_release(tmp_path: 
     assert gpu["queue"][0]["worker"] == "w1"
     assert gpu["queue"][0]["priority"] == "high"
 
-    # Coordinator pings w3 -> w3 must NOT see w1's earlier @w2-only post
+    # Coordinator pings w3 -> only w3 is WOKEN. w1's earlier @w2-only post did
+    # not wake w3, but it is included in w3's wake packet as ambient room context
+    # (so workers are aware of board chatter without a manual `swarm read`).
     launched.clear()
     mgr.post_message(text="@w3 report status", from_name="coordinator")
     assert len(launched) == 1 and launched[0][0] == "w3"
-    assert "should we fuse rmsnorm" not in launched[0][1]
-    assert "report status" in launched[0][1]
+    w3_prompt = launched[0][1]
+    directed_part, _, ambient_part = w3_prompt.partition("[Ambient room posts")
+    assert "report status" in directed_part
+    assert "should we fuse rmsnorm" in ambient_part
 
     # Coordinator still sees ALL posts
     all_posts = mgr.read_board(since=0, channel="*")["posts"]

@@ -505,7 +505,7 @@ _HTML_TEMPLATE = """<!doctype html>
         <textarea id="composeInput" class="compose-input" rows="1" maxlength="4000" placeholder="Message the team…" aria-label="Message the team"></textarea>
         <button id="composeSend" class="compose-send" type="submit">Send</button>
       </form>
-      <div id="composeHint" class="compose-hint mono">Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete)</div>
+      <div id="composeHint" class="compose-hint mono">Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete) · @all wakes everyone now; untagged reaches workers on their next wake</div>
       <div id="mentionMenu" class="mention-menu" role="listbox" aria-label="Mention suggestions"></div>
     </div>
   </main>
@@ -762,7 +762,7 @@ function roomDefaultChannel(s) {
   for (let i = posts.length - 1; i >= 0; i--) { if (names.includes(posts[i].channel)) return posts[i].channel; }
   return names[0] || 'main';
 }
-const COMPOSE_HELP = 'Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete)';
+const COMPOSE_HELP = 'Enter to send · Shift+Enter newline · @ to mention (↑↓ to choose, Tab to complete) · @all wakes everyone now; untagged reaches workers on their next wake';
 let composeHintTimer = null;
 let composeMentionQuery = null;
 let composeMentionIndex = 0;
@@ -909,7 +909,7 @@ async function sendCompose() {
     const woke = data.woken || []; const queued = data.queued || [];
     const wokeTxt = woke.length ? ' — woke ' + woke.map((n) => '@' + n).join(', ') : '';
     const queuedTxt = queued.length ? ' — queued for ' + queued.map((n) => '@' + n).join(', ') : '';
-    setComposeHint('#' + p.seq + ' posted to #' + p.channel + (wokeTxt || queuedTxt || ' — no @mentions, no wake'));
+    setComposeHint('#' + p.seq + ' posted to #' + p.channel + (wokeTxt || queuedTxt || ' — no @mentions; workers see it on their next wake (use @all to wake now)'));
     input?.focus();
   } catch (e) {
     setComposeHint('send failed: ' + String(e?.message || e), true);

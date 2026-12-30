@@ -339,6 +339,7 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
             assert "mentionMenu" in html and "mention-item" in html
             assert "fuzzyScore" in html and "acceptMention" in html
             assert "Shift+Enter" in html
+            assert "@all wakes everyone now" in html and "untagged reaches workers on their next wake" in html
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
             snap = json.loads(resp.read())

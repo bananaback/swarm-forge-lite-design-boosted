@@ -31,7 +31,7 @@ What the Web UI shows (six columns: **Channels | GPU | CPU | Workers | Taskboard
 - **Workers column (dedicated):** worker cards with exact dispatch model string, role pill, a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`, dark `killed`; the name keeps the identity color), a scheduled-timer countdown chip (`⏱ in 1m 25s`), `TTFT`, `tok/s` (DSH session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
 - **Taskboard column:** narrower again (board ≈780px at 1920; posts capped at `max-width: 820px`); every post header shows the author **name + role/title pill** (e.g. `knox` `GPU Ops Lead & Independent Verifier`, `sentinel` `Stealth Watcher & Tutor`), matching the Workers column so roles are identifiable at a glance.
   - **Operator chat bar** at the bottom of the Taskboard: a **multi-line auto-growing textarea** (up to 200px tall) plus Send. `Enter` sends, `Shift+Enter` inserts a newline, so a whole paragraph can be written before posting. It is posted as a **normal board post** authored by the operator (name + `Operator` role pill; defaults to `operator` / `Operator`, configurable with `sf swarm watch --operator-name/--operator-role` or `SWARM_OPERATOR_NAME`/`SWARM_OPERATOR_ROLE`), with the same `@worker` / `@all` / `@#channel` wake routing as CLI or worker posts. The small channel selector chooses the target channel. There is no separate chat system or message type: operator messages appear on the board like everyone else, count in `headSeq`, wake mentioned workers (or queue if they are working), and are visible to the coordinator/sentinel. The composer reports the posted `#seq` and who was woken/queued. Operator posts are never standby-suppressed and never show `done`/`blocked` badges.
-  - **`@` mention autocomplete:** typing `@` (or `@k`, `@ve`, …) opens a popup listing every active worker, `@all`, and any `<name>-N` worker groups, with each worker's role as a hint. Matching is fuzzy (prefix > substring > subsequence, case-insensitive): `↑`/`↓` move the highlight, `Tab` (or `Enter`) completes the highlighted `@name ` into the textarea, `Esc` closes the popup, and the mouse works too. `@` is only recognised at the start of the message or after whitespace/`(`, so email-like text is left alone. Completion inserts `@name ` at the caret and keeps any text after it; `Tab` never steals focus while a candidate is highlighted. There is no separate mention syntax — it still resolves to the standard board `@tag` routing on send.
+  - **`@` mention autocomplete:** typing `@` (or `@k`, `@ve`, …) opens a popup listing every active worker, `@all`, and any `<name>-N` worker groups, with each worker's role as a hint. The hint line under the box notes that `@all` wakes everyone now while an untagged post reaches workers in their next wake digest. Matching is fuzzy (prefix > substring > subsequence, case-insensitive): `↑`/`↓` move the highlight, `Tab` (or `Enter`) completes the highlighted `@name ` into the textarea, `Esc` closes the popup, and the mouse works too. `@` is only recognised at the start of the message or after whitespace/`(`, so email-like text is left alone. Completion inserts `@name ` at the caret and keeps any text after it; `Tab` never steals focus while a candidate is highlighted. There is no separate mention syntax — it still resolves to the standard board `@tag` routing on send.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
   `done` green badge, `blocked/err` red badge), all posts expanded by default,
   smart auto-scroll that pauses when scrolled up and resumes at bottom or via
@@ -115,15 +115,20 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
 - `--fork <existing-worker>` to pass recent board context from another worker.
 - `--permission-mode read-only` (auto-applied for `verifier` / `test-reviewer` with `--wb`).
 
-## 3. Communication, Targeted `@tag` Delivery & Brainstorming Rules
+## 3. Communication, `@tag` Wake Delivery, Room Awareness & Brainstorming Rules
 
 1. **Worker final reply auto-posts:** each detached `dsh --profile headless --json`
    turn appends its final message directly to the shared task board under the
    worker's name.
-2. **Strict `@tag` targeted delivery + coordinator omniscience:**
+2. **`@tag` targeted wake delivery + full-room awareness:**
    - **ONLY** workers explicitly tagged (`@<peer-name>`, `@<group>`,
-     `@#<subscribed-channel>`, or `@all`) receive a message in their wake inbox
-     and wake up.
+     `@#<subscribed-channel>`, or `@all`) are **woken** by a message; untagged
+     posts never start a turn.
+   - **Every wake carries the whole room:** all unread posts since the worker's
+     last delivered turn are included — directed ones as wake triggers and
+     untagged/peer-addressed ones as **ambient context** (item 9). Workers no
+     longer need a manual `swarm read` just to know what happened; the board
+     pull remains for older history.
    - `coordinator` (`planner-lead`) **always sees every board post** via
      `sf swarm read`, `sf swarm wait`, and the live Web UI.
    - Every worker receives a live `<swarm_roster>` of active peers and roles so
@@ -138,10 +143,13 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - `@<peer-name> <message>` — talk directly to any peer(s) to brainstorm, ask
      questions, share findings, challenge assumptions, or hand off. Do **not**
      CC `@coordinator` on routine peer discussions.
-   - `@all <message>` — broadcast only for decisions affecting every worker.
+   - `@all <message>` — room-wide message meant to be seen/reacted to **now**:
+     shared decisions, announcements, or room chat. Never `@all` for acks,
+     standby, or pure status. (Untagged posts still reach peers on their next
+     wake as ambient; `@all` is for immediate attention.)
    - `@#<channel> <message>` — wake subscribers of `<channel>`. Coordinator
      posts cannot mention `@#main`; worker `@#main` mentions are safely ignored.
-   - **Room awareness:** every worker prompt carries a live `<swarm_roster>`
+   - **Roster awareness:** every worker prompt carries a live `<swarm_roster>`
      listing active peers, their state, and what they are currently running;
      run `python3 tools/sf.py swarm roster` (or `$SWARM_CLI swarm roster` inside a
      worker) any time to see who is in the room, and `sf swarm status` for the
@@ -158,7 +166,9 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
 6. **Anti-echo / standby rule:** never post empty `"standing by"`, `"no issues"`,
    or `"ack"` replies that contain `@mentions`. If you are only waiting, end the
    turn with `[STANDBY] <one-line note>` — it is recorded out-of-band (dashboard
-   and `sf swarm status`) and is **not** posted, mentioned, or woken. See
+   and `sf swarm status`) and is **not** posted, mentioned, or woken. Room-wide
+   chat or announcements that need everyone *now* should tag `@all`; untagged
+   posts are ambient and land in each worker's next wake digest (item 9). See
    §3.1.1 for the full anti-loop design.
 7. **Hop-limit safety:** peer-to-peer auto-wakes stop once `hop >= max_hops`
    (default `12`) **only when worker targets would be woken**. Pure
@@ -166,6 +176,26 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
 8. **Stale PID normalization:** if a runner process exits unexpectedly, `status`
    and `watch` detect the dead PID and reset `working` -> `stopped` cleanly so
    `wait --until-idle` never hangs.
+9. **Room awareness — ambient digest vs `@all`:** `@tag` decides who is **woken**,
+   not who gets **to see**. Every wake prompt contains all unread posts since the
+   worker's last delivered turn, split into `[Directed to you / @all]` (wake
+   triggers) and `[Ambient room posts]` (untagged chatter, peer-to-peer notes,
+   operator questions). So a worker sees the room's conversation on its next
+   wake without running `swarm read`; the board pull stays for older history.
+   - Posts arriving while a worker is mid-turn stay unread and appear as ambient
+     in its next wake (they are no longer silently marked "seen"); directed ones
+     also trigger the normal `pendingWake`.
+   - A worker's own posts and ticker/timer/steer control posts are excluded from
+     ambient. Ambient is capped at the newest 25 posts and ~600 chars per post
+     (full text via `sf swarm read --since <seq-1>`); directed posts are full.
+   - Untagged posts wake nobody, so idle workers read them on their next wake.
+     For immediate room-wide visibility/chat, tag `@all`; target one peer with
+     `@<peer>`; for acks/standby/pure status tag nobody and end `[STANDBY]`.
+   - Operator chat follows the same rule: untagged = ambient (next-wake digest),
+     `@all` = wake everyone now. The composer hint says so.
+   - This is deliberately **not** auto-`@all`: waking every worker for every chat
+     line would recreate the ack/context loop. Use `@all` for "I need the room
+     now"; ambient is the noticeboard.
 
 ### 3.1.1. Standby Without Context Pollution (Anti-Loop)
 
