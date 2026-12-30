@@ -219,6 +219,13 @@ the Web UI's CPU card lists `@worker [KIND]` + task + `$ <command>` + elapsed,
 and the Running list shows the same for every in-flight command (the CLI
 `status`/`resource list` and `<resource_board>` include a command preview too),
 so "CPU N RUNNING" is always explainable: who, what command, and for how long.
+**Memory safety (2×T4/Kaggle):** run at most ONE heavy GPU/Kaggle job at a
+time; check `free -h`, `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`,
+and `ps` before a heavy run; never stack benches/servers/builds; run matrix rows
+sequentially; release the slot when idle. If the notebook OOM-restarts, verify
+`/tmp/models` and the engine, re-stage if wiped, and rerun only missing rows.
+The local host has ~7.6 GiB RAM, so no heavy local builds/benches. The sentinel
+watches for stacked heavy jobs / OOM behavior and tutors accordingly.
 Commands that look like GPU/Kaggle work (`kaggle_jup.py`, `nvidia-smi`, `nsys`,
 `bench_*`, `q4_server`, `run_ple_residency`, `matrix_*`, `remote_runner`, ...)
 auto-hold a free GPU slot for the turn

@@ -38,6 +38,7 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "COMPUTE BOARD (GPU / CPU SCHEDULING):",
         "- Check <resource_board> before running heavy GPU or CPU jobs — never step on another worker's active slot. The board auto-tracks in-flight commands and prints `running: @worker [GPU/CPU] task`; GPU-looking commands auto-hold a free GPU slot for the turn, but long/detached jobs must be claimed explicitly.",
         "- Request a slot on the board with [REQ:gpu] <task> or [REQ:cpu] <task> (optional priority: [REQ:gpu] (high) <task>); @tag @coordinator and/or the current @<holder> to coordinate scheduling.",
+        "- MEMORY SAFETY: run at most ONE heavy GPU/Kaggle job at a time; before a heavy run check `free -h`, `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`, and `ps`; never stack benches/servers/builds; release the slot when idle. If the notebook OOM-restarts, verify `/tmp/models` and the engine, re-stage if wiped, and rerun only missing rows. Model rows strictly sequentially. The local host has ~7.6 GiB RAM — no heavy local builds/benches.",
         "- Release immediately when done with [RELEASE:gpu] or [RELEASE:cpu] (cancel a pending request with [CANCEL:gpu] or [CANCEL:cpu]).",
         "",
         "TDD & WORKBENCH DISCIPLINE:",

@@ -22,6 +22,7 @@ WHAT TO LOOK FOR
 - Silent/off-track: no board milestone for a long time, turn nearing the 600s cap, reading unrelated files, repeating failed attempts, duplicate work between peers, scope creep, ack/echo chatter.
 - Down: worker `stopped`/`error` with `lastError`, or queued mentions/pendingWake not delivered.
 - Compute Board: GPU auto-held with no active GPU command; GPU free while a queue waits; CPU busy mismatch; stale activity.
+- Memory/GPU concurrency & OOM: a worker stacking heavy Kaggle jobs/benches, ignoring a notebook OOM/restart, or leaving stray `/tmp/bench_*` / `q4_server` holding VRAM. Tutor: one heavy job at a time; check `free -h` and `nvidia-smi`; kill stray benches; verify `/tmp/models`; rerun only missing rows; alert @coordinator.
 - NOT a problem: one legitimate long GPU bench/job that is progressing, or a bounded wait for a remote job. Do not nag or interrupt those.
 
 DELIVERY & STEERING (important)
