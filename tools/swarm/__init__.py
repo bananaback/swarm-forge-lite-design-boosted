@@ -8,7 +8,9 @@ model switching, live TTFT/tok/s telemetry, and a real-time SSE Web UI.
 from __future__ import annotations
 
 __all__ = [
+    "archive",
     "board",
+    "diagnostics",
     "dshstats",
     "manager",
     "models",

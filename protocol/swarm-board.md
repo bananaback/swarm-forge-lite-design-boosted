@@ -243,7 +243,65 @@ Workers can also update the Compute Board directly inside board posts:
 - `[CANCEL:gpu]` — cancel a queued request.
 - `sf swarm kill <name>` automatically releases any slots held by that worker and removes it from all queues.
 
-## 4. Branch Integration & Zero-Leak Hygiene
+## 4. Logs, Diagnostics & Archive (Self-Improvement Loop)
+
+Every swarm keeps enough evidence for a later orchestrator to reconstruct what
+went wrong and fix it — no guessing from the board alone.
+
+### 4.1 What is recorded
+
+| File (under `<PACK>/tmp/swarm/`, or `$SWARM_BOARD_HOME`) | Contents |
+|---|---|
+| `swarms/<id>.json` | full swarm state: board posts, channels, workers, resources/activity |
+| `logs/<swarm>/<worker>.jsonl` | raw DSH event stream: `thinking`, `text`, `tool_call` (full input), `tool_result` (full result), `final`, `error` |
+| `logs/<swarm>/<worker>.runner.log` | runner stdout/stderr: lifecycle `[runner] start/end` lines, Python tracebacks, spawn errors |
+| `logs/<swarm>/<worker>.prompts.jsonl` | every prompt sent to that worker (role packet, roster, resource board, wake/unread posts) |
+| `logs/<swarm>/failures.jsonl` | append-only failure ledger: failed/timed-out turns, runner crashes, spawn failures |
+| `~/.dsh/sessions/*/<session-id>/session.v4.jsonl.zstd` | full DSH session log (stream chunks, retries, usage) used for DSH-native metrics |
+| `archive/<swarm-id>/` | bundle created by `export` / auto-archive; survives `sf clean` |
+
+### 4.2 Orchestrator access
+
+```sh
+# list every swarm (active + old), archive paths included
+python3 tools/sf.py swarm swarms
+
+# read/diagnose an older swarm without switching the active one
+python3 tools/sf.py swarm --swarm <swarm-id> status
+python3 tools/sf.py swarm --swarm <swarm-id> read --since 0 --channel "*"
+python3 tools/sf.py swarm --swarm <swarm-id> logs <worker> --tail 80 [--errors]
+
+# single "what is wrong" report: issues + exact file paths
+python3 tools/sf.py swarm diagnose [--worker <name>] [--json]
+
+# bundle all logs/state for forensics or commit
+python3 tools/sf.py swarm export [--out DIR] [--no-session]
+```
+
+`diagnose` checks each worker's last error, error/timeout events, runner
+tracebacks (`EACCES`, `Traceback`, `PermissionError`, spawn failures), the
+failure ledger, and board `[error]` / `[blocked]` / `[hop-limit]` posts, then
+prints file paths for every issue. `ok=false` means at least one error-level
+issue. `logs --errors` filters the event stream to error/timeout events. The
+Web UI API also exposes `GET /api/diagnose?swarm=<id>`,
+`GET /api/runner-log?swarm=<id>&worker=<name>`, and the existing
+`/api/worker-log`.
+
+`export` (alias `archive`) copies `swarm.json`, `board.md`,
+`diagnostics.json`, `failures.jsonl`, per-worker `events/runner/prompts` logs,
+the DSH session `.zstd` when available, and `manifest.json` to
+`archive/<swarm-id>/` (or `<DIR>/<swarm-id>/`). The previous active swarm is
+auto-archived on `sf swarm reset`, and the swarm is archived on
+`sf swarm kill all`. Pass `--out <repo-dir>` to keep a durable committed copy
+(e.g. `optimization/wave15/archive/`); avoid committing full prompts/logs that
+may contain sensitive tool output.
+
+**Self-improvement rule:** when a worker fails, stalls, or misbehaves, run
+`sf swarm diagnose`, read the listed files, fix the root cause (runner/tooling/
+prompt/workflow), add a regression test, and push both the fix and the relevant
+archive. Do not silently retry without recording what changed.
+
+## 5. Branch Integration & Zero-Leak Hygiene
 
 - **Native `--wb` workers:** `sf swarm kill <name>` stops the runner and
   releases Compute Board slots **without** deleting the MVCC workbench;

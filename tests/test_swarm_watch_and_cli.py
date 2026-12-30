@@ -152,6 +152,9 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
     ]
     log_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
 
+    runner_log = store.logs_dir / mgr.active_swarm_id / "w1.runner.log"
+    runner_log.write_text("[runner] start worker=w1\nTraceback (most recent call last):\n", encoding="utf-8")
+
     server = create_watch_server(store, host="127.0.0.1", port=0)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -218,6 +221,20 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
         ) as resp:
             log_data = json.loads(resp.read())
             assert len(log_data["events"]) == 4
+
+        with urllib.request.urlopen(
+            f"{base}/api/runner-log?swarm={mgr.active_swarm_id}&worker=w1", timeout=5
+        ) as resp:
+            runner_data = json.loads(resp.read())
+            assert "Traceback" in runner_data["text"]
+
+        with urllib.request.urlopen(
+            f"{base}/api/diagnose?swarm={mgr.active_swarm_id}", timeout=5
+        ) as resp:
+            diag = json.loads(resp.read())
+            assert diag["swarmId"] == mgr.active_swarm_id
+            assert isinstance(diag["issues"], list)
+            assert "w1" in diag["workers"]
 
         # Open SSE stream, verify initial snapshot, then post a new message and verify live push!
         with urllib.request.urlopen(

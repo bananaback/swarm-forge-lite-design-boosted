@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from swarm.archive import archive_swarm, default_archive_home
 from swarm.board import (
     DEFAULT_CHANNEL,
     append_post,
@@ -26,6 +27,7 @@ from swarm.board import (
     subscribe_channel,
     unsubscribe_channel,
 )
+from swarm.diagnostics import diagnose_swarm, record_failure
 from swarm.models import (
     default_dsh_home,
     discover_models,
@@ -147,10 +149,12 @@ class SwarmManager:
         launcher: LauncherFn | None = None,
         turn_timeout_s: float | None = None,
         idle_timeout_s: float | None = None,
+        create_if_missing: bool = True,
     ) -> None:
         self.store = store
         self.dsh_home = Path(dsh_home) if dsh_home is not None else default_dsh_home()
         self.max_hops = int(max_hops)
+        self.create_if_missing = bool(create_if_missing)
         if turn_timeout_s is None:
             turn_timeout_s = float(os.environ.get("SWARM_TURN_TIMEOUT_S", DEFAULT_TURN_TIMEOUT_S))
         if idle_timeout_s is None:
@@ -165,11 +169,12 @@ class SwarmManager:
         with self.store.locked():
             if swarm_id:
                 loaded = self.store.load_swarm(swarm_id, normalize=False)
-                if loaded is not None:
-                    if normalize_stale_workers(loaded):
-                        self.store.save_swarm(loaded)
-                    self.active_swarm_id = swarm_id
-                    return
+                if loaded is None:
+                    raise ValueError(f'Unknown swarm "{swarm_id}"')
+                if normalize_stale_workers(loaded):
+                    self.store.save_swarm(loaded)
+                self.active_swarm_id = swarm_id
+                return
             state = self.store.read_state()
             active = state.get("activeSwarmId")
             if isinstance(active, str) and active:
@@ -179,7 +184,10 @@ class SwarmManager:
                         self.store.save_swarm(loaded)
                     self.active_swarm_id = active
                     return
-            self._create_swarm_locked(title="", cwd=str(Path.cwd()))
+            if self.create_if_missing:
+                self._create_swarm_locked(title="", cwd=str(Path.cwd()))
+            else:
+                self.active_swarm_id = None
 
     def _create_swarm_locked(self, *, title: str = "", cwd: str | None = None) -> dict[str, Any]:
         sid = f"sw-{uuid.uuid4().hex[:8]}"
@@ -416,6 +424,10 @@ class SwarmManager:
         worker["ttftMs"] = None
         worker["tokPerSec"] = None
         worker["dshStats"] = None
+        # A new turn clears the previous turn's transient error; failures stay in
+        # logs/failures.jsonl for diagnosis.
+        worker["lastError"] = None
+        worker["lastStderr"] = ""
         worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
         worker["pendingWake"] = None
         worker["state"] = "working"
@@ -428,7 +440,20 @@ class SwarmManager:
             extra_env=worker.get("extraEnv"),
             extra_paths=worker.get("extraPaths"),
         )
-        pid = self._launch(swarm["id"], worker["name"], payload)
+        try:
+            pid = self._launch(swarm["id"], worker["name"], payload)
+        except Exception as exc:
+            try:
+                record_failure(
+                    self.store,
+                    swarm["id"],
+                    worker=worker["name"],
+                    kind="runner_spawn_failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         worker["runnerPid"] = pid
 
     def _resolve_workbench_binding(
@@ -472,6 +497,17 @@ class SwarmManager:
 
     def reset(self, *, title: str = "", cwd: str | None = None) -> dict[str, Any]:
         with self.store.locked():
+            # Keep the previous swarm's logs/board before switching away from it.
+            old_id = self.store.read_state().get("activeSwarmId")
+            if isinstance(old_id, str) and old_id:
+                old = self.store.load_swarm(old_id, normalize=False)
+                if old and (
+                    old.get("workers") or (old.get("board") or {}).get("posts")
+                ):
+                    try:
+                        archive_swarm(self.store, old_id)
+                    except Exception:  # noqa: BLE001 - archiving is best-effort
+                        pass
             swarm = self._create_swarm_locked(title=title, cwd=cwd)
             return {"swarmId": swarm["id"], "title": swarm["title"], "cwd": swarm["cwd"]}
 
@@ -1047,6 +1083,19 @@ class SwarmManager:
                 self.store.save_swarm(swarm)
                 return {"ok": False, "killed": True, "selfNextRunId": None}
 
+            if not result.get("ok") and worker.get("state") != "killed":
+                try:
+                    record_failure(
+                        self.store,
+                        swarm_id,
+                        worker=worker_name,
+                        kind="turn_timeout" if result.get("timedOut") else "turn_error",
+                        error=str(result.get("error") or "turn failed"),
+                        turn=int(worker.get("turnCount") or 0),
+                        incoming_hop=incoming_hop,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             worker["state"] = "waiting" if result.get("ok") else "stopped"
             target_ch = post_channel or worker.get("postChannel") or DEFAULT_CHANNEL
             if target_ch not in swarm["board"]["channels"] or swarm["board"]["channels"][target_ch].get("archived"):
@@ -1308,6 +1357,45 @@ class SwarmManager:
                 "members": members,
             }
 
+    def list_swarms(self) -> dict[str, Any]:
+        active = self.store.read_state().get("activeSwarmId")
+        items: list[dict[str, Any]] = []
+        for sid in self.store.list_swarms():
+            swarm = self.store.load_swarm(sid, normalize=False)
+            if not swarm:
+                continue
+            workers = swarm.get("workers") or {}
+            archive_dir = default_archive_home(self.store) / sid
+            items.append(
+                {
+                    "id": sid,
+                    "title": swarm.get("title") or "",
+                    "updatedAt": swarm.get("updatedAt") or swarm.get("createdAt") or "",
+                    "headSeq": int((swarm.get("board") or {}).get("headSeq", 0)),
+                    "workerCount": len(workers),
+                    "workers": {
+                        str(name): (w.get("state") or "unknown")
+                        for name, w in workers.items()
+                        if isinstance(w, dict)
+                    },
+                    "active": sid == active,
+                    "archivePath": str(archive_dir) if archive_dir.is_dir() else None,
+                }
+            )
+        items.sort(key=lambda x: str(x.get("updatedAt") or ""), reverse=True)
+        return {"activeSwarmId": active, "swarms": items}
+
+    def diagnose(self, *, worker: str | None = None) -> dict[str, Any]:
+        return diagnose_swarm(self.store, self.active_swarm_id, worker=worker)
+
+    def export(self, *, out_dir: str | None = None, include_session: bool = True) -> dict[str, Any]:
+        return archive_swarm(
+            self.store,
+            self.active_swarm_id,
+            out_dir=out_dir,
+            include_session=include_session,
+        )
+
     def roster(self) -> dict[str, Any]:
         with self.store.locked():
             swarm = self._load_locked()
@@ -1337,6 +1425,13 @@ class SwarmManager:
                             file_events.append({"type": "raw", "text": line})
                 except OSError:
                     pass
+            runner_log = self.store.logs_dir / swarm["id"] / f"{worker_name}.runner.log"
+            prompt_log = self.store.logs_dir / swarm["id"] / f"{worker_name}.prompts.jsonl"
+            errors = [
+                ev
+                for ev in (file_events if file_events else list(worker.get("recentEvents") or [])[-tail:])
+                if ev.get("type") == "error" or "timeout" in str(ev.get("error") or "").lower()
+            ]
             return {
                 "name": worker["name"],
                 "state": worker.get("state"),
@@ -1345,7 +1440,10 @@ class SwarmManager:
                 "lastTool": worker.get("lastTool"),
                 "lastError": worker.get("lastError"),
                 "logPath": str(log_file),
+                "runnerLogPath": str(runner_log),
+                "promptsLogPath": str(prompt_log),
                 "events": file_events if file_events else list(worker.get("recentEvents") or [])[-tail:],
+                "errorEvents": errors,
                 "stderr": worker.get("lastStderr") or "",
             }
 
@@ -1445,4 +1543,9 @@ class SwarmManager:
                     }
                 )
             self.store.save_swarm(swarm)
+            if name in {"all"}:
+                try:
+                    archive_swarm(self.store, swarm["id"])
+                except Exception:  # noqa: BLE001
+                    pass
             return {"swarmId": swarm["id"], "killed": killed}

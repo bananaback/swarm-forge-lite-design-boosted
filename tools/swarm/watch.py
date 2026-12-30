@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from swarm.diagnostics import diagnose_swarm
 from swarm.resources import create_resource_state, list_activity, list_resources
 from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
 
@@ -849,6 +850,40 @@ def create_watch_server(
                     store.logs_dir / swarm / f"{worker}.jsonl", limit
                 )
                 self._send_json(200, {"swarm": swarm, "worker": worker, "events": events})
+                return
+
+            if route == "/api/runner-log":
+                swarm = (qs.get("swarm") or [""])[0]
+                worker = (qs.get("worker") or [""])[0]
+                try:
+                    limit = max(10, min(400, int((qs.get("limit") or ["120"])[0])))
+                except ValueError:
+                    limit = 120
+                if not is_safe_id(swarm) or not is_safe_id(worker):
+                    self._send_json(400, {"error": "Invalid params"})
+                    return
+                runner_file = store.logs_dir / swarm / f"{worker}.runner.log"
+                text = ""
+                try:
+                    if runner_file.is_file():
+                        lines = runner_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                        text = "\n".join(lines[-limit:])
+                except OSError:
+                    text = ""
+                self._send_json(
+                    200,
+                    {"swarm": swarm, "worker": worker, "path": str(runner_file), "text": text},
+                )
+                return
+
+            if route == "/api/diagnose":
+                sid = (qs.get("swarm") or qs.get("id") or [None])[0]
+                try:
+                    report = diagnose_swarm(store, sid)
+                except ValueError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                self._send_json(200, report)
                 return
 
             if route == "/api/stream":

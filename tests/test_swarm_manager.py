@@ -377,6 +377,14 @@ print(json.dumps({"type": "final", "sessionId": "ses-fake-1", "reason": "complet
         assert members["alpha"]["ttftMs"] is None
         assert members["alpha"]["tokPerSec"] is None
         assert members["beta"]["turnCount"] >= 2
+
+        # Runner stdout/stderr and every prompt must be retained for later diagnosis.
+        beta_logs = mgr.logs("beta")
+        assert Path(beta_logs["runnerLogPath"]).is_file()
+        assert Path(beta_logs["promptsLogPath"]).is_file()
+        assert Path(beta_logs["logPath"]).is_file()
+        prompts = Path(beta_logs["promptsLogPath"]).read_text(encoding="utf-8")
+        assert "Stand ready for alpha" in prompts
     finally:
         mgr.kill("all")
         time.sleep(0.05)

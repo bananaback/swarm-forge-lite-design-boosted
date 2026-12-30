@@ -24,6 +24,7 @@ for _candidate in (_TOOLS / "shared", _TOOLS):
 
 import packconfig
 from swarm.board import DEFAULT_CHANNEL, format_post_line
+from swarm.diagnostics import format_diagnosis_text
 from swarm.manager import SwarmManager
 from swarm.store import SwarmStore, default_swarm_home
 from swarm.watch import serve_watch
@@ -43,6 +44,10 @@ SUBCOMMANDS = (
     "kill",
     "reset",
     "roster",
+    "swarms",
+    "diagnose",
+    "export",
+    "archive",
     "watch",
 )
 
@@ -82,6 +87,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dsh-home",
         default="",
         help="override DSH_HOME for model discovery (default: $DSH_HOME or ~/.dsh)",
+    )
+    parser.add_argument(
+        "--swarm",
+        default="",
+        help="target a specific swarm id instead of the active one (read logs of older swarms)",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -160,6 +170,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_logs = sub.add_parser("logs", help="inspect tail of a worker's JSONL event stream")
     p_logs.add_argument("name", help="worker name")
     p_logs.add_argument("--tail", type=int, default=40)
+    p_logs.add_argument("--errors", action="store_true", help="show error/timeout events only")
     p_logs.add_argument("--json", action="store_true")
 
     p_model = sub.add_parser("model", help="switch a worker/group/all model")
@@ -211,6 +222,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "roster", help="list who is in the room (active workers and what they are running)"
     )
     p_roster.add_argument("--json", action="store_true")
+
+    p_swarms = sub.add_parser("swarms", help="list all swarms (including archived ones) and their logs")
+    p_swarms.add_argument("--json", action="store_true")
+
+    p_diag = sub.add_parser("diagnose", help="summarize issues, error logs, and file paths for a swarm")
+    p_diag.add_argument("--worker", default="", help="limit to one worker")
+    p_diag.add_argument("--json", action="store_true")
+
+    p_export = sub.add_parser("export", help="archive all logs/state for a swarm (alias: archive)")
+    p_export.add_argument("--out", default="", help="destination root dir (default: <home>/archive/)")
+    p_export.add_argument("--no-session", action="store_true", help="skip copying DSH session .zstd logs")
+    p_export.add_argument("--json", action="store_true")
+    p_archive = sub.add_parser("archive", help="alias for export")
+    p_archive.add_argument("--out", default="", help="destination root dir (default: <home>/archive/)")
+    p_archive.add_argument("--no-session", action="store_true", help="skip copying DSH session .zstd logs")
+    p_archive.add_argument("--json", action="store_true")
 
     p_watch = sub.add_parser("watch", help="start the live SSE Task Board Web UI server")
     p_watch.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
@@ -349,7 +376,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     dsh_home = Path(args.dsh_home).expanduser() if args.dsh_home else None
-    mgr = SwarmManager(store, dsh_home=dsh_home)
+    read_only_swarm_cmds = {"swarms", "diagnose", "export", "archive", "reset"}
+    try:
+        mgr = SwarmManager(
+            store,
+            swarm_id=args.swarm or None,
+            dsh_home=dsh_home,
+            create_if_missing=args.command not in read_only_swarm_cmds,
+        )
+    except (ValueError, RuntimeError) as exc:
+        return _err(
+            str(exc),
+            expected="a valid swarm id or an initialized board",
+            next_cmd="python3 tools/sf.py swarm swarms",
+        )
 
     try:
         if args.command == "title":
@@ -419,8 +459,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "logs":
             res = mgr.logs(args.name, tail=args.tail)
-            lines = [f"{res['name']} [{res['state']}] model={res['model']} log={res['logPath']}"]
-            for ev in res["events"]:
+            lines = [
+                f"{res['name']} [{res['state']}] model={res['model']}",
+                f"events:  {res['logPath']}",
+                f"runner:  {res['runnerLogPath']}",
+                f"prompts: {res['promptsLogPath']}",
+            ]
+            events = res["errorEvents"] if args.errors else res["events"]
+            for ev in events:
                 lines.append(f"  {json.dumps(ev)}")
             if res["stderr"]:
                 lines.append("stderr:\n" + res["stderr"].strip())
@@ -466,6 +512,32 @@ def main(argv: list[str] | None = None) -> int:
                 txt = _format_resources(res["resources"], res.get("activity"))
             else:
                 txt = _format_resources(res["resources"], res.get("activity"))
+            return _emit(res, as_json=args.json, text=txt)
+
+        if args.command == "swarms":
+            res = mgr.list_swarms()
+            lines = [f"active: {res['activeSwarmId']}", f"swarms ({len(res['swarms'])}):"]
+            for item in res["swarms"]:
+                states = ", ".join(f"{n}:{st}" for n, st in item["workers"].items()) or "-"
+                marker = " *" if item["active"] else ""
+                lines.append(
+                    f"  - {item['id']}{marker} headSeq={item['headSeq']} workers=[{states}] "
+                    f"title={item['title']!r}"
+                )
+                if item.get("archivePath"):
+                    lines.append(f"      archive: {item['archivePath']}")
+            return _emit(res, as_json=args.json, text="\n".join(lines))
+
+        if args.command == "diagnose":
+            res = mgr.diagnose(worker=args.worker or None)
+            return _emit(res, as_json=args.json, text=format_diagnosis_text(res))
+
+        if args.command in {"export", "archive"}:
+            res = mgr.export(out_dir=args.out or None, include_session=not args.no_session)
+            txt = (
+                f"archived {res['swarmId']} -> {res['archivePath']} "
+                f"({res['fileCount']} files, {res['bytes']} bytes, diagnosisOk={res['diagnosisOk']})"
+            )
             return _emit(res, as_json=args.json, text=txt)
 
         if args.command == "roster":

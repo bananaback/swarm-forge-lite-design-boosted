@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from swarm.diagnostics import prompt_log_path, record_failure
 from swarm.dshstats import load_session_stats
 from swarm.store import SwarmStore, now_iso
 
@@ -454,7 +456,12 @@ def spawn_detached_runner(
     worker_name: str,
     run_id: str,
 ) -> int:
-    """Spawn a detached Python process executing one worker turn (and any wake chain)."""
+    """Spawn a detached Python process executing one worker turn (and any wake chain).
+
+    Runner stdout/stderr (including Python tracebacks) are appended to
+    ``<home>/logs/<swarm>/<worker>.runner.log`` so later diagnosis can see why a
+    launch or turn failed instead of losing it to /dev/null.
+    """
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -467,17 +474,46 @@ def spawn_detached_runner(
         "--run-id",
         str(run_id),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(_TOOLS_DIR.parent),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-        env=os.environ.copy(),
-    )
+    log_dir = Path(home_dir) / "logs" / str(swarm_id)
+    log_fh = None
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_fh = open(log_dir / f"{worker_name}.runner.log", "a", encoding="utf-8")
+    except OSError:
+        log_fh = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(_TOOLS_DIR.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=os.environ.copy(),
+        )
+    finally:
+        if log_fh is not None:
+            log_fh.close()
     return int(proc.pid)
+
+
+def _append_prompt_log(store: SwarmStore, swarm_id: str, worker_name: str, run_id: str, payload: dict[str, Any]) -> None:
+    path = prompt_log_path(store, swarm_id, worker_name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "ts": now_iso(),
+            "runId": run_id,
+            "incomingHop": payload.get("incomingHop"),
+            "postChannel": payload.get("postChannel"),
+            "prompt": str(payload.get("prompt") or ""),
+        }
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+    except OSError:
+        pass
 
 
 def _run_detached_main(argv: list[str] | None = None) -> int:
@@ -506,114 +542,137 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
         telemetry["ttftMs"] = stats.get("ttftMs") if stats else None
         telemetry["tokPerSec"] = stats.get("tokPerSec") if stats else None
 
-    while current_run_id:
-        payload = store.read_run_payload(current_run_id)
-        store.remove_run_payload(current_run_id)
-        if not payload:
-            return 1
-
-        prompt = str(payload.get("prompt") or "")
-        incoming_hop = int(payload.get("incomingHop") or 0)
-        dsh_bin = payload.get("dshBin")
-        turn_timeout_s = float(payload.get("turnTimeoutS") or DEFAULT_TURN_TIMEOUT_S)
-        idle_timeout_s = float(payload.get("idleTimeoutS") or DEFAULT_IDLE_TIMEOUT_S)
-        post_channel = payload.get("postChannel")
-        extra_env = payload.get("extraEnv") if isinstance(payload.get("extraEnv"), dict) else None
-        extra_paths = payload.get("extraPaths") if isinstance(payload.get("extraPaths"), list) else ()
-
-        with store.locked():
-            swarm = store.load_swarm(args.swarm, normalize=False)
-            if not swarm:
+    try:
+        while current_run_id:
+            payload = store.read_run_payload(current_run_id)
+            store.remove_run_payload(current_run_id)
+            if not payload:
+                print(f"[runner] {now_iso()} no payload for run={current_run_id}", flush=True)
                 return 1
-            worker = swarm.get("workers", {}).get(args.worker)
-            if not worker or worker.get("state") == "killed":
-                return 0
-            worker["state"] = "working"
-            worker["runnerPid"] = os.getpid()
-            worker["currentRunStartedAt"] = now_iso()
-            worker["lastActivityAt"] = worker["currentRunStartedAt"]
-            worker_cwd = worker.get("workspacePath") or swarm.get("cwd") or os.getcwd()
-            profile = worker.get("profile") or "headless"
-            patch_path = worker.get("patchPath")
-            session_id = worker.get("sessionId")
-            permission_mode = worker.get("permissionMode") or "workspace-write"
-            if extra_env is None and isinstance(worker.get("extraEnv"), dict):
-                extra_env = worker["extraEnv"]
-            if not extra_paths and isinstance(worker.get("extraPaths"), list):
-                extra_paths = worker["extraPaths"]
-            # Identify the worker to its own tool calls so mid-turn `sf swarm post`
-            # attributes the message to this callsign instead of "coordinator".
-            merged_env = dict(extra_env) if isinstance(extra_env, dict) else {}
-            merged_env.setdefault("SWARM_WORKER", args.worker)
-            merged_env.setdefault("SWARM_BOARD_HOME", str(store.home_dir.resolve()))
-            merged_env.setdefault("SWARM_SWARM_ID", args.swarm)
-            # Mid-turn CLI posts must continue the current peer chain instead of
-            # resetting `--hop 0`, or the 12-hop auto-wake guard is bypassed.
-            merged_env.setdefault("SWARM_HOP", str(incoming_hop))
-            # Convenience handles so workers can call the board CLI from any cwd.
-            merged_env.setdefault("SWARM_PACK", str(_TOOLS_DIR.parent))
-            merged_env.setdefault("SWARM_CLI", f"python3 {_TOOLS_DIR / 'sf.py'}")
-            extra_env = merged_env
-            add_dirs: list[str] = []
-            if worker.get("managedWorktree") and worker.get("gitCommonDir"):
-                add_dirs.append(str(worker["gitCommonDir"]))
-            # Workers may post/read the shared task board mid-turn via the `sf swarm`
-            # CLI. The board home lives outside the worker's cwd, so grant it as an
-            # additional writable root (workspace-write otherwise denies `.lock`).
-            add_dirs.append(str(store.home_dir.resolve()))
-            # A worker's mid-turn post can wake a peer; that spawns a new runner from
-            # inside the worker's tool sandbox. The runner's `dsh` boot rewrites
-            # <DSH_HOME>/profiles/<profile>/cordis.yml and appends session files, so
-            # without write access to DSH_HOME the peer's next dsh dies with EACCES
-            # on cordis.yml. Grant DSH_HOME so @peer wakes can launch workers.
-            dsh_home_env = os.environ.get("DSH_HOME")
-            dsh_home = (
-                Path(dsh_home_env).expanduser().resolve()
-                if dsh_home_env
-                else (Path.home() / ".dsh").resolve()
+
+            prompt = str(payload.get("prompt") or "")
+            incoming_hop = int(payload.get("incomingHop") or 0)
+            dsh_bin = payload.get("dshBin")
+            turn_timeout_s = float(payload.get("turnTimeoutS") or DEFAULT_TURN_TIMEOUT_S)
+            idle_timeout_s = float(payload.get("idleTimeoutS") or DEFAULT_IDLE_TIMEOUT_S)
+            post_channel = payload.get("postChannel")
+            extra_env = payload.get("extraEnv") if isinstance(payload.get("extraEnv"), dict) else None
+            extra_paths = payload.get("extraPaths") if isinstance(payload.get("extraPaths"), list) else ()
+            _append_prompt_log(store, args.swarm, args.worker, current_run_id, payload)
+            print(
+                f"[runner] {now_iso()} start worker={args.worker} run={current_run_id} "
+                f"hop={incoming_hop} prompt_chars={len(prompt)}",
+                flush=True,
             )
-            if dsh_home.is_dir():
-                add_dirs.append(str(dsh_home))
-            store.save_swarm(swarm)
 
-        log_path = store.worker_log_path(args.swarm, args.worker)
+            with store.locked():
+                swarm = store.load_swarm(args.swarm, normalize=False)
+                if not swarm:
+                    print(f"[runner] {now_iso()} swarm {args.swarm} missing", flush=True)
+                    return 1
+                worker = swarm.get("workers", {}).get(args.worker)
+                if not worker or worker.get("state") == "killed":
+                    print(f"[runner] {now_iso()} worker {args.worker} killed/missing", flush=True)
+                    return 0
+                worker["state"] = "working"
+                worker["runnerPid"] = os.getpid()
+                worker["currentRunStartedAt"] = now_iso()
+                worker["lastActivityAt"] = worker["currentRunStartedAt"]
+                worker_cwd = worker.get("workspacePath") or swarm.get("cwd") or os.getcwd()
+                profile = worker.get("profile") or "headless"
+                patch_path = worker.get("patchPath")
+                session_id = worker.get("sessionId")
+                permission_mode = worker.get("permissionMode") or "workspace-write"
+                if extra_env is None and isinstance(worker.get("extraEnv"), dict):
+                    extra_env = worker["extraEnv"]
+                if not extra_paths and isinstance(worker.get("extraPaths"), list):
+                    extra_paths = worker["extraPaths"]
+                # Identify the worker to its own tool calls so mid-turn `sf swarm post`
+                # attributes the message to this callsign instead of "coordinator".
+                merged_env = dict(extra_env) if isinstance(extra_env, dict) else {}
+                merged_env.setdefault("SWARM_WORKER", args.worker)
+                merged_env.setdefault("SWARM_BOARD_HOME", str(store.home_dir.resolve()))
+                merged_env.setdefault("SWARM_SWARM_ID", args.swarm)
+                # Mid-turn CLI posts must continue the current peer chain instead of
+                # resetting `--hop 0`, or the 12-hop auto-wake guard is bypassed.
+                merged_env.setdefault("SWARM_HOP", str(incoming_hop))
+                # Convenience handles so workers can call the board CLI from any cwd.
+                merged_env.setdefault("SWARM_PACK", str(_TOOLS_DIR.parent))
+                merged_env.setdefault("SWARM_CLI", f"python3 {_TOOLS_DIR / 'sf.py'}")
+                extra_env = merged_env
+                add_dirs: list[str] = []
+                if worker.get("managedWorktree") and worker.get("gitCommonDir"):
+                    add_dirs.append(str(worker["gitCommonDir"]))
+                # Workers may post/read the shared task board mid-turn via the `sf swarm`
+                # CLI. The board home lives outside the worker's cwd, so grant it as an
+                # additional writable root (workspace-write otherwise denies `.lock`).
+                add_dirs.append(str(store.home_dir.resolve()))
+                # A worker's mid-turn post can wake a peer; that spawns a new runner from
+                # inside the worker's tool sandbox. The runner's `dsh` boot rewrites
+                # <DSH_HOME>/profiles/<profile>/cordis.yml and appends session files, so
+                # without write access to DSH_HOME the peer's next dsh dies with EACCES
+                # on cordis.yml. Grant DSH_HOME so @peer wakes can launch workers.
+                dsh_home_resolved = dsh_home.resolve()
+                if dsh_home_resolved.is_dir():
+                    add_dirs.append(str(dsh_home_resolved))
+                store.save_swarm(swarm)
 
-        def _on_progress(snapshot: dict[str, Any]) -> None:
-            _attach_dsh_stats(snapshot)
-            mgr.record_worker_progress(
+            log_path = store.worker_log_path(args.swarm, args.worker)
+
+            def _on_progress(snapshot: dict[str, Any]) -> None:
+                _attach_dsh_stats(snapshot)
+                mgr.record_worker_progress(
+                    swarm_id=args.swarm,
+                    worker_name=args.worker,
+                    telemetry=snapshot,
+                )
+
+            result = run_dsh_turn(
+                dsh_bin=dsh_bin,
+                cwd=worker_cwd,
+                prompt=prompt,
+                profile=profile,
+                patch_path=patch_path,
+                session_id=session_id,
+                permission_mode=permission_mode,
+                add_dirs=add_dirs,
+                extra_env=extra_env,
+                extra_paths=extra_paths,
+                log_path=log_path,
+                on_progress=_on_progress,
+                turn_timeout_s=turn_timeout_s,
+                idle_timeout_s=idle_timeout_s,
+            )
+
+            _attach_dsh_stats(result.get("telemetry"))
+            outcome = mgr.finish_worker_turn(
                 swarm_id=args.swarm,
                 worker_name=args.worker,
-                telemetry=snapshot,
+                result=result,
+                incoming_hop=incoming_hop,
+                post_channel=post_channel,
             )
-
-        result = run_dsh_turn(
-            dsh_bin=dsh_bin,
-            cwd=worker_cwd,
-            prompt=prompt,
-            profile=profile,
-            patch_path=patch_path,
-            session_id=session_id,
-            permission_mode=permission_mode,
-            add_dirs=add_dirs,
-            extra_env=extra_env,
-            extra_paths=extra_paths,
-            log_path=log_path,
-            on_progress=_on_progress,
-            turn_timeout_s=turn_timeout_s,
-            idle_timeout_s=idle_timeout_s,
-        )
-
-        _attach_dsh_stats(result.get("telemetry"))
-        outcome = mgr.finish_worker_turn(
-            swarm_id=args.swarm,
-            worker_name=args.worker,
-            result=result,
-            incoming_hop=incoming_hop,
-            post_channel=post_channel,
-        )
-        current_run_id = outcome.get("selfNextRunId")
-
-    return 0
+            print(
+                f"[runner] {now_iso()} end worker={args.worker} run={current_run_id} "
+                f"ok={outcome.get('ok')} selfNext={bool(outcome.get('selfNextRunId'))}",
+                flush=True,
+            )
+            current_run_id = outcome.get("selfNextRunId")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - last-resort crash capture
+        traceback.print_exc()
+        try:
+            record_failure(
+                store,
+                args.swarm,
+                worker=args.worker,
+                kind="runner_crash",
+                error=f"{type(exc).__name__}: {exc}",
+                extra={"traceback": traceback.format_exc()[-4000:]},
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
 
 
 if __name__ == "__main__":
