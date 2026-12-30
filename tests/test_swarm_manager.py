@@ -175,6 +175,144 @@ def test_wake_clears_stale_worker_metrics(tmp_path: Path):
     assert internal["workers"]["w1"]["dshStats"] is None
 
 
+def test_steer_interrupts_working_worker_and_delivers_message(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane")
+    # Simulate the worker's in-flight dsh process (separate process group).
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    (store.logs_dir / sid).mkdir(parents=True, exist_ok=True)
+    (store.logs_dir / sid / "knox.dsh.pid").write_text(str(dummy.pid), encoding="utf-8")
+    launched.clear()
+    try:
+        res = mgr.steer(
+            "knox",
+            message="@knox [steer] stop sleeping; read the tutor",
+            channel="main",
+            wait_s=0.5,
+        )
+        assert res["interrupted"] is True
+        assert res["queued"] == ["knox"]
+        dummy.wait(timeout=5)
+        pending = {m["name"]: m for m in mgr.status()["members"]}["knox"]["pendingWake"]
+        assert pending is not None and pending.get("reason")
+
+        # The runner finishes the steered turn: the queued message is injected
+        # immediately, the worker is not marked failed and no failure is logged.
+        launched.clear()
+        out = mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name="knox",
+            result={"ok": False, "error": "dsh exited with code -15", "telemetry": {}},
+            incoming_hop=0,
+        )
+        assert out["ok"] is False
+        assert len(launched) == 1 and launched[0][0] == "knox"
+        assert "stop sleeping; read the tutor" in launched[0][1]
+        internal = store.load_swarm(sid, normalize=False)
+        assert internal is not None
+        w = internal["workers"]["knox"]
+        assert w["lastError"] is None and w["state"] == "working"
+        assert w["steerRequested"] is None if "steerRequested" in w else True
+        assert not (store.logs_dir / sid / "failures.jsonl").exists()
+        assert any(
+            p["from"] == "knox" and "(steered:" in p["text"]
+            for p in mgr.read_board(since=0, channel="*")["posts"]
+        )
+
+        # Steer on an idle worker is just a normal wake (no interruption).
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name="knox",
+            result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "done"}},
+            incoming_hop=0,
+        )
+        launched.clear()
+        idle = mgr.steer("knox", message="@knox hello", channel="main")
+        assert idle["interrupted"] is False and idle["woken"] == ["knox"]
+        assert len(launched) == 1
+    finally:
+        if dummy.poll() is None:
+            dummy.kill()
+
+
+def test_steer_cooldown_skips_second_interrupt(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane")
+    (store.logs_dir / sid).mkdir(parents=True, exist_ok=True)
+    d1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    d2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    pid_file = store.logs_dir / sid / "knox.dsh.pid"
+    try:
+        pid_file.write_text(str(d1.pid), encoding="utf-8")
+        first = mgr.steer("knox", message="@knox first steer", channel="main", wait_s=0.3)
+        assert first["interrupted"] is True and first["skipped"] is False
+        # Second steer within the cooldown must not kill the new turn again.
+        pid_file.write_text(str(d2.pid), encoding="utf-8")
+        second = mgr.steer("knox", message="@knox second steer", channel="main", wait_s=0.3)
+        assert second["interrupted"] is False and second["skipped"] is True
+        assert second["reason"] == "recent-steer"
+        time.sleep(0.2)
+        assert d2.poll() is None  # not killed
+        d1.wait(timeout=5)
+        # First steer finishes as a normal (steered) boundary.
+        launched.clear()
+        out = mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name="knox",
+            result={"ok": False, "error": "dsh exited with code -15", "telemetry": {}},
+            incoming_hop=0,
+        )
+        assert out["ok"] is False and launched and launched[0] == "knox"
+    finally:
+        for d in (d1, d2):
+            if d.poll() is None:
+                d.kill()
+
+
+def test_steered_dsh_shutdown_artifact_is_filtered(tmp_path: Path):
+    fake = tmp_path / "fake_shutdown_dsh.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "sys.stderr.write('dsh: session \"ses-x\": flush on a closed handle\\n')\n"
+        "sys.stderr.flush()\n"
+        "print(json.dumps({'type': 'error', 'message': 'session \"ses-x\": flush on a closed handle'}))\n"
+        "print(json.dumps({'type': 'final', 'sessionId': 'ses-x', 'reason': {'kind': 'completed'}, 'text': 'ok'}))\n",
+        encoding="utf-8",
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    log_path = tmp_path / "ev.jsonl"
+    res = run_dsh_turn(
+        dsh_bin=str(fake),
+        cwd=tmp_path,
+        prompt="hi",
+        log_path=log_path,
+        turn_timeout_s=5.0,
+        idle_timeout_s=2.0,
+    )
+    assert res["ok"] is True
+    assert "closed handle" not in log_path.read_text(encoding="utf-8")
+    assert "closed handle" not in (res["telemetry"].get("stderr") or "")
+
+
 def test_tick_wakes_watcher_and_skips_busy(tmp_path: Path):
     store = SwarmStore(tmp_path / "swarm")
     launched: list[str] = []

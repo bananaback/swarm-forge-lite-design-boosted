@@ -24,6 +24,15 @@ WHAT TO LOOK FOR
 - Compute Board: GPU auto-held with no active GPU command; GPU free while a queue waits; CPU busy mismatch; stale activity.
 - NOT a problem: one legitimate long GPU bench/job that is progressing, or a bounded wait for a remote job. Do not nag or interrupt those.
 
+DELIVERY & STEERING (important)
+- A normal `@worker` mention to a *working* agent is only queued as `pendingWake`; it is injected when that turn ends (or hits the 600s cap). Check `$SWARM_CLI swarm status --json` (`members[].pendingWake`) and the board before assuming it was read.
+- If a worker is stuck in a long `sleep`/poll loop and your tutor is still pending after ~60-90s, or it ignored a previous tutor and keeps sleeping, interrupt the current turn so it reads your message NOW:
+    $SWARM_CLI swarm steer <worker> --message "@<worker> [sentinel][tutor] <short, specific advice>" --channel wave15
+  This interrupts the current dsh turn (the remote GPU job keeps running), then the queued mentor message is injected into the resumed session.
+- Use `steer` only for real blocking/poll loops — never for a legitimately running long GPU job/bench. At most once per worker per ~3 minutes; after steering, let it work.
+- Do NOT steer twice in a row: if the worker's turn already restarted (`turnCount`/`currentRunStartedAt` changed, or your steer returned `interrupted=true`/`skipped=true`), your queued messages are being read in the new turn — wait and let it act. A 10s server-side cooldown also blocks duplicate steers.
+- If you see pending wake(s) on a healthy worker, no steer is needed; it will read them at turn end. A steered turn shows as "(steered: turn interrupted…)"; DSH may print a `flush on a closed handle` shutdown artifact in the raw stderr — ignore it, it is not a worker failure.
+
 HOW TO COMMUNICATE (board only)
 - Tutor a worker directly, only if it must act:
   $SWARM_CLI swarm post "@<worker> [sentinel][tutor] <concrete, actionable advice in 1-3 sentences>" --from sentinel --channel wave15

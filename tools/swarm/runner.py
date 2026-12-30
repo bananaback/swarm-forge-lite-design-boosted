@@ -275,10 +275,12 @@ def run_dsh_turn(
     state_lock = threading.Lock()
 
     log_fh = None
+    pid_file = None
     if log_path is not None:
         lpath = Path(log_path)
         lpath.parent.mkdir(parents=True, exist_ok=True)
         log_fh = open(lpath, "a", encoding="utf-8")
+        pid_file = lpath.with_suffix(".dsh.pid")
 
     def _emit_log(obj: dict[str, Any]) -> None:
         if log_fh is None:
@@ -345,6 +347,12 @@ def run_dsh_turn(
                 "telemetry": telemetry,
             }
 
+        if pid_file is not None:
+            try:
+                pid_file.write_text(str(proc.pid), encoding="utf-8")
+            except OSError:
+                pass
+
         def _watchdog() -> None:
             while not stop_watch.wait(0.05):
                 if proc.poll() is not None:
@@ -369,12 +377,18 @@ def run_dsh_turn(
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    if _is_steer_shutdown_artifact(line):
+                        continue
                     msg = f"[non-json stdout] {line}"
                     with state_lock:
                         telemetry["stderr"] = (telemetry["stderr"] + "\n" + msg)[-MAX_STDERR_BYTES:]
                     _emit_log({"type": "error", "error": msg})
                     continue
                 if isinstance(event, dict):
+                    if event.get("type") == "error" and _is_steer_shutdown_artifact(
+                        str(event.get("message") or event.get("error") or "")
+                    ):
+                        continue
                     with state_lock:
                         apply_json_event(telemetry, event)
                     _emit_log(event)
@@ -382,13 +396,21 @@ def run_dsh_turn(
                     # long command is invisible while it runs.
                     _maybe_progress(force=event.get("type") in {"tool_call", "tool_result"})
 
+        def _is_steer_shutdown_artifact(text: str) -> bool:
+            # Killing a dsh turn on purpose (steer) can race its session-handle
+            # teardown; this DSH shutdown error is not a worker failure.
+            lowered = text.lower()
+            return "on a closed handle" in lowered or "sessionhandleclosederror" in lowered
+
         def _read_stderr() -> None:
             assert proc.stderr is not None
             for raw in proc.stderr:
                 last_activity[0] = time.monotonic()
+                text = raw.strip()
+                if text and _is_steer_shutdown_artifact(text):
+                    continue
                 with state_lock:
                     telemetry["stderr"] = (telemetry["stderr"] + raw)[-MAX_STDERR_BYTES:]
-                text = raw.strip()
                 if text:
                     _emit_log({"type": "error", "error": text})
 
@@ -443,6 +465,11 @@ def run_dsh_turn(
         }
     finally:
         stop_watch.set()
+        if pid_file is not None:
+            try:
+                pid_file.unlink()
+            except OSError:
+                pass
         if log_fh is not None:
             try:
                 log_fh.close()

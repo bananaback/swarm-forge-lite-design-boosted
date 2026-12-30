@@ -175,3 +175,8 @@ def test_cli_swarms_diagnose_export_and_swarm_selector(tmp_path: Path) -> None:
     r_old = run("--swarm", sid, "status", "--json")
     assert r_old.returncode == 0, r_old.stderr
     assert json.loads(r_old.stdout)["swarmId"] == sid
+
+    # Steering an unknown worker fails with actionable guidance.
+    r_steer = run("steer", "nobody", "--json")
+    assert r_steer.returncode == 2
+    assert "ERROR [swarm]:" in r_steer.stderr

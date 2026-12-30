@@ -346,6 +346,25 @@ python3 tools/sf.py swarm ticker --worker sentinel --once --channel wave15
   and its tutor/alert posts appear on the Taskboard; no separate alert ledger or
   panel is needed. If the watcher itself goes quiet or errors, `sf swarm diagnose`
   and the worker logs catch it like any other worker.
+- **Mid-turn delivery & steering:** a normal `@worker` mention to a *working*
+  agent is queued as `pendingWake` and only injected when its turn ends (or hits
+  the 600s cap). `sf swarm status --json` exposes `members[].pendingWake`.
+  When a worker is stuck in a long sleep/poll loop and the tutor is pending too
+  long, `sf swarm steer <worker> --message "@<worker> [sentinel][tutor] ..."
+  --channel wave15` posts the message and terminates the current dsh turn
+  (the remote job keeps running); the runner treats it as a normal boundary, so
+  the queued tutor/steer message is injected into the resumed session at once
+  — it is not a kill and does not mark the worker failed. The sentinel brief
+  allows steering only for real blocking/poll loops (never a legitimate long
+  GPU job), at most once per worker per ~3 minutes, and never twice in a row
+  (a 10s server-side cooldown skips a duplicate steer from a racing
+  sentinel/coordinator). The coordinator can use `steer` the same way; the
+  post author defaults to `$SWARM_WORKER` for workers and `coordinator` for the
+  operator (`--from` overrides). A steered turn is posted as
+  `(steered: turn interrupted to deliver queued message)` and is **not** a
+  failure (no failure-ledger entry). DSH may print a `flush on a closed handle`
+  shutdown artifact during steered teardown; the runner filters that known
+  artifact out of the stream/log so it does not look like a worker error.
 - **Orchestrator loop:** the watcher flags → coordinator runs `sf swarm diagnose`
   → reads the listed logs → fixes tooling/prompt/workflow → adds a regression
   test → pushes.

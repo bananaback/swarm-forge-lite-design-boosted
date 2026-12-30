@@ -49,6 +49,7 @@ SUBCOMMANDS = (
     "diagnose",
     "export",
     "archive",
+    "steer",
     "ticker",
     "watch",
 )
@@ -240,6 +241,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("--out", default="", help="destination root dir (default: <home>/archive/)")
     p_archive.add_argument("--no-session", action="store_true", help="skip copying DSH session .zstd logs")
     p_archive.add_argument("--json", action="store_true")
+
+    p_steer = sub.add_parser(
+        "steer", help="interrupt a working worker's turn so queued tutor/steer messages are read now"
+    )
+    p_steer.add_argument("name", help="worker name")
+    p_steer.add_argument("--message", default="", help="steer/tutor message (auto-mentions the worker)")
+    p_steer.add_argument("--channel", default="main")
+    p_steer.add_argument(
+        "--from",
+        dest="from_name",
+        default=os.environ.get("SWARM_WORKER") or "coordinator",
+        help="post author (defaults to $SWARM_WORKER for workers, else coordinator)",
+    )
+    p_steer.add_argument("--wait", type=float, default=3.0, help="seconds to wait for the turn to yield")
+    p_steer.add_argument("--json", action="store_true")
 
     p_ticker = sub.add_parser(
         "ticker", help="periodically wake a watcher worker (e.g. sentinel) with an @worker [tick] mention"
@@ -540,6 +556,21 @@ def main(argv: list[str] | None = None) -> int:
                 if item.get("archivePath"):
                     lines.append(f"      archive: {item['archivePath']}")
             return _emit(res, as_json=args.json, text="\n".join(lines))
+
+        if args.command == "steer":
+            res = mgr.steer(
+                args.name,
+                message=args.message or None,
+                channel=args.channel,
+                wait_s=args.wait,
+                from_name=args.from_name,
+            )
+            txt = (
+                f"steer: @{args.name} interrupted={res['interrupted']} "
+                f"skipped={res.get('skipped')} (post #{res.get('post', {}).get('seq')} "
+                f"woken={res['woken']} queued={res['queued']})"
+            )
+            return _emit(res, as_json=args.json, text=txt)
 
         if args.command == "ticker":
             def _tick_once() -> dict[str, Any]:

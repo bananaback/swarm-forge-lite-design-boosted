@@ -136,6 +136,30 @@ def _terminate_pid(pid: int | None) -> None:
                 pass
 
 
+def _proc_children(ppid: int) -> list[int]:
+    """Best-effort Linux child-PID lookup for steering a worker's dsh process."""
+    children: list[int] = []
+    if not isinstance(ppid, int) or ppid <= 0:
+        return children
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            close = raw.rfind(")")
+            if close < 0:
+                continue
+            fields = raw[close + 2 :].split()
+            if len(fields) >= 2 and fields[1].isdigit() and int(fields[1]) == ppid:
+                children.append(int(entry.name))
+    except OSError:
+        pass
+    return children
+
+
 class SwarmManager:
     """High-level coordinator over a :class:`SwarmStore`."""
 
@@ -1052,6 +1076,7 @@ class SwarmManager:
             worker = swarm.get("workers", {}).get(worker_name)
             if not worker:
                 return {"ok": False, "selfNextRunId": None}
+            steered = bool(worker.pop("steerRequested", False))
 
             tel = result.get("telemetry") or {}
             if tel.get("sessionId"):
@@ -1077,7 +1102,7 @@ class SwarmManager:
                 worker["recentEvents"] = list(tel["events"])[-50:]
             if tel.get("stderr"):
                 worker["lastStderr"] = tel["stderr"]
-            worker["lastError"] = result.get("error")
+            worker["lastError"] = None if steered else result.get("error")
             worker["lastActivityAt"] = now_iso()
             self._sync_worker_activity(swarm, worker, {}, finalize=True)
             worker["runnerPid"] = None
@@ -1087,7 +1112,7 @@ class SwarmManager:
                 self.store.save_swarm(swarm)
                 return {"ok": False, "killed": True, "selfNextRunId": None}
 
-            if not result.get("ok") and worker.get("state") != "killed":
+            if not result.get("ok") and worker.get("state") != "killed" and not steered:
                 try:
                     record_failure(
                         self.store,
@@ -1100,14 +1125,16 @@ class SwarmManager:
                     )
                 except Exception:  # noqa: BLE001
                     pass
-            worker["state"] = "waiting" if result.get("ok") else "stopped"
+            worker["state"] = "waiting" if (result.get("ok") or steered) else "stopped"
             target_ch = post_channel or worker.get("postChannel") or DEFAULT_CHANNEL
             if target_ch not in swarm["board"]["channels"] or swarm["board"]["channels"][target_ch].get("archived"):
                 target_ch = DEFAULT_CHANNEL
 
             final_text = (tel.get("finalText") or "").strip()
             if not final_text:
-                if result.get("ok"):
+                if steered:
+                    final_text = "(steered: turn interrupted to deliver queued message)"
+                elif result.get("ok"):
                     final_text = (tel.get("lastText") or "").strip() or "(completed with no text output)"
                 else:
                     err = result.get("error") or "turn failed"
@@ -1350,6 +1377,7 @@ class SwarmManager:
                         "lastError": w.get("lastError"),
                         "currentRunStartedAt": w.get("currentRunStartedAt"),
                         "lastActivityAt": w.get("lastActivityAt"),
+                        "pendingWake": w.get("pendingWake"),
                     }
                 )
             return {
@@ -1403,6 +1431,93 @@ class SwarmManager:
             out_dir=out_dir,
             include_session=include_session,
         )
+
+    def _dsh_pid_for(self, swarm_id: str, worker: dict[str, Any]) -> int | None:
+        pid_file = self.store.logs_dir / swarm_id / f"{worker.get('name')}.dsh.pid"
+        try:
+            if pid_file.is_file():
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                if is_pid_alive(pid):
+                    return pid
+        except (OSError, ValueError):
+            pass
+        runner_pid = worker.get("runnerPid")
+        if isinstance(runner_pid, int) and runner_pid > 0:
+            for child in _proc_children(runner_pid):
+                if is_pid_alive(child):
+                    return child
+        return None
+
+    STEER_COOLDOWN_S = 10.0
+
+    def steer(
+        self,
+        name: str,
+        *,
+        message: str | None = None,
+        channel: str = DEFAULT_CHANNEL,
+        wait_s: float = 3.0,
+        from_name: str = "coordinator",
+        cooldown_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Interrupt a working agent's current turn so queued messages are read now.
+
+        The message is posted (queued as pendingWake while the worker is busy),
+        then the current dsh turn is terminated.  ``finish_worker_turn`` treats a
+        steered turn as a normal boundary, so the queued tutor/steer message is
+        injected into the resumed session immediately instead of waiting for the
+        600s cap.
+        """
+        dsh_pid: int | None = None
+        interrupted = False
+        skipped = False
+        cooldown = self.STEER_COOLDOWN_S if cooldown_s is None else float(cooldown_s)
+        with self.store.locked():
+            swarm = self._load_locked()
+            worker = swarm.get("workers", {}).get(name)
+            if not worker or worker.get("state") == "killed":
+                raise ValueError(f'Unknown worker "{name}"')
+            if worker.get("state") == "working":
+                last_steer = float(worker.get("lastSteerAt") or 0.0)
+                if time.time() - last_steer < cooldown:
+                    # A steer just restarted this worker (e.g. sentinel + coordinator
+                    # racing); deliver the message without killing the new turn again.
+                    skipped = True
+                else:
+                    dsh_pid = self._dsh_pid_for(swarm["id"], worker)
+                    if dsh_pid is not None:
+                        worker["steerRequested"] = True
+                        worker["lastSteerAt"] = time.time()
+                        self.store.save_swarm(swarm)
+        text = (
+            message
+            or f"@{name} [steer] Turn interrupted to deliver queued messages; read them and adjust before continuing."
+        ).strip()
+        if f"@{name}" not in text:
+            text = f"@{name} {text}"
+        res = self.post_message(text=text, from_name=from_name, channel=channel, hop=0)
+        if dsh_pid is not None:
+            _terminate_pid(dsh_pid)
+            interrupted = True
+            deadline = time.monotonic() + max(0.0, float(wait_s))
+            while time.monotonic() < deadline:
+                with self.store.locked():
+                    current = self._load_locked()
+                    target = current.get("workers", {}).get(name)
+                    if not target or target.get("state") != "working":
+                        break
+                time.sleep(0.05)
+        return {
+            "swarmId": res["swarmId"],
+            "worker": name,
+            "interrupted": interrupted,
+            "skipped": skipped,
+            "reason": "recent-steer" if skipped else None,
+            "dshPid": dsh_pid,
+            "woken": res["woken"],
+            "queued": res["queued"],
+            "post": res["post"],
+        }
 
     def tick(
         self,
