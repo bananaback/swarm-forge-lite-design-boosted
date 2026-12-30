@@ -197,17 +197,23 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - This is deliberately **not** auto-`@all`: waking every worker for every chat
      line would recreate the ack/context loop. Use `@all` for "I need the room
      now"; ambient is the noticeboard.
-10. **Full-history onboarding once, then deltas only (context engineering):** a
-    new worker's **initial prompt** includes a one-time `<room_history>` with the
-    **complete prior board history** — every non-control post's full text, no
-    sampling and no trimming (ticker/timer/steer control posts are excluded as
-    mechanical wake noise). On a 900+ post board this is ~450k chars / ~110k
-    tokens, which fits the v4.1 Flash 1M context; it is paid once per new agent
-    and then cached in its session history / KV cache. After onboarding, every
-    wake carries **only new unread posts** since the worker's last delivered turn
-    (directed + capped ambient) — never a re-run of the whole board, and agents
-    are told not to re-read the full board every turn. The full board also stays
-    on disk via `swarm read --since`.
+10. **Layered onboarding map once, then deltas only (context engineering):** a
+    new worker's **initial prompt** gets a one-time `<room_history>` map of the
+    whole room, balanced between "don't lose the past" and "don't dump 100k
+    tokens":
+    - **Recent posts full text:** last 12 non-control posts.
+    - **Key milestones full text:** latest 6 older receipts/alerts (`[done]`,
+      `[blocked]`, `[VERIFIED]`, `[sentinel][alert|warn|info]`).
+    - **Complete post index:** every remaining non-control post as a one-line
+      headline (`#seq [ch] author: first ~100 chars`), oldest → newest — so
+      nothing is unknown, and any headline's full text is one command away:
+      `swarm read --since <seq-1> --channel '*' --limit 1`.
+    Ticker/timer/steer control posts are excluded. On the current 900+ post
+    board this is ~108k chars / **~27k tokens** (vs ~105k tokens for a raw dump),
+    paid once per new agent and then cached in its session history / KV cache.
+    After onboarding, every wake carries **only new unread posts** since the
+    worker's last delivered turn (directed + capped ambient) — never a re-run of
+    the whole board. The full board remains on disk via `swarm read --since`.
 11. **New-worker welcome vs operator-only initial prompt:** `sf swarm add` posts a
     short system welcome on the board — `Welcome **name** — role — to the room! 👋`
     — with no mentions, so it wakes nobody. The full initial prompt (protocol +

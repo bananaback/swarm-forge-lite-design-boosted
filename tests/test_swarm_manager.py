@@ -1177,11 +1177,14 @@ def test_new_worker_gets_full_room_history_once_then_only_deltas(tmp_path: Path)
         result={"ok": True, "telemetry": {"sessionId": "s-w1", "finalText": "done start"}},
         incoming_hop=0,
     )
-    # Old milestone + a run of chatter + a long post; NOTHING may be sampled away.
+    # Old milestone + old long detail + chatter + recent long post.
+    # Every post stays represented: recent/milestones full, older ones indexed.
     mgr.post_message(text="HISTORY-MILESTONE: @coordinator [done] old receipt", from_name="w1", channel="main")
+    old_detail = "OLDDETAIL-" + ("y" * 500) + "-OLDEND"
+    mgr.post_message(text=old_detail, from_name="w1", channel="main")
     for i in range(12):
         mgr.post_message(text=f"CHAT-{i:02d}", from_name="w1", channel="main")
-    long_detail = "LONGDETAIL-" + ("x" * 700) + "-ENDMARK"
+    long_detail = "RECENTDETAIL-" + ("x" * 700) + "-RECENTEND"
     mgr.post_message(text=long_detail, from_name="w1", channel="main")
 
     launched.clear()
@@ -1189,11 +1192,12 @@ def test_new_worker_gets_full_room_history_once_then_only_deltas(tmp_path: Path)
     # The welcome post does not wake w1.
     assert [name for name, _ in launched] == ["w2"]
     initial = launched[-1][1]
-    assert "<room_history>" in initial and "Full room history at onboarding" in initial
-    assert "One-time, complete history" in initial
-    assert "HISTORY-MILESTONE" in initial  # old milestone kept
-    assert "CHAT-00" in initial and "CHAT-02" in initial and "CHAT-11" in initial  # all chatter kept
-    assert long_detail in initial  # full post text, no trimming
+    assert "<room_history>" in initial and "One-time onboarding map" in initial
+    assert "[Recent posts" in initial and "[Key milestone" in initial and "[Complete post index" in initial
+    assert "HISTORY-MILESTONE" in initial  # old milestone kept in full
+    assert "CHAT-00" in initial and "CHAT-11" in initial  # older chatter in index, recent chatter full
+    assert long_detail in initial and "RECENTEND" in initial  # recent long post kept in full
+    assert "OLDDETAIL" in initial and "OLDEND" not in initial  # old long post represented by headline only
     assert "swarm read --since" in initial and "do not re-read the whole board" in initial
     assert "ASSIGNMENT:" in initial and "New lane" in initial
 

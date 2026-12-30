@@ -489,17 +489,40 @@ class SwarmManager:
         ambient = ambient[-self._AMBIENT_WAKE_LIMIT :]
         return directed[-50:], ambient, truncated
 
-    def _room_history(self, swarm: dict[str, Any], *, exclude_name: str | None = None) -> str:
-        """Full prior room history for a brand-new worker's one-time onboarding.
+    _ROOM_RECENT_FULL = 12
+    _ROOM_MILESTONE_FULL = 6
+    _ROOM_INDEX_CHARS = 100
+    _ROOM_MILESTONE_TAGS = (
+        "[done]",
+        "[blocked]",
+        "[VERIFIED]",
+        "[sentinel][alert]",
+        "[sentinel][warn]",
+        "[sentinel][info]",
+    )
 
-        No sampling: every non-control post's complete text is included once, so
-        the new agent knows everything that happened in the past. Subsequent wakes
-        are incremental only (new unread posts since its last turn), so the history
-        lives in the agent's chat history / KV cache and is never re-sent.
-        Ticker/timer/steer control posts are excluded as mechanical wake noise.
+    @staticmethod
+    def _history_line(post: dict[str, Any]) -> str:
+        return f"#{post.get('seq')} [{post.get('channel')}] {post.get('from')}: {post.get('text')}"
+
+    def _history_headline(self, post: dict[str, Any]) -> str:
+        text = " ".join(str(post.get("text") or "").split())
+        if len(text) > self._ROOM_INDEX_CHARS:
+            text = text[: self._ROOM_INDEX_CHARS].rstrip() + " …"
+        return f"#{post.get('seq')} [{post.get('channel')}] {post.get('from')}: {text}"
+
+    def _room_history(self, swarm: dict[str, Any], *, exclude_name: str | None = None) -> str:
+        """Balanced one-time onboarding map for a brand-new worker.
+
+        Not a full raw dump and not a tiny sample: every non-control post is
+        represented. Recent posts and the latest key milestones arrive as full
+        text; all remaining posts arrive as a complete one-line headline index
+        (oldest -> newest) with a one-command pointer to their full text. Later
+        wakes carry only new unread posts, so the map is paid once and stays in
+        the agent's chat history / KV cache.
         """
         board = swarm.get("board") or {}
-        lines: list[str] = []
+        eligible: list[dict[str, Any]] = []
         for post in board.get("posts") or []:
             if not isinstance(post, dict):
                 continue
@@ -507,26 +530,52 @@ class SwarmManager:
                 continue
             if self._is_wake_control_post(post):
                 continue
-            text = str(post.get("text") or "")
-            if not text.strip():
+            if not str(post.get("text") or "").strip():
                 continue
-            lines.append(f"#{post.get('seq')} [{post.get('channel')}] {post.get('from')}: {text}")
-        if not lines:
+            eligible.append(post)
+        if not eligible:
             return "No prior board activity yet — you are joining an empty room."
+
+        recent = eligible[-self._ROOM_RECENT_FULL :]
+        recent_seqs = {int(p.get("seq") or 0) for p in recent}
+        milestones = [
+            p
+            for p in eligible
+            if int(p.get("seq") or 0) not in recent_seqs
+            and any(tag in str(p.get("text") or "") for tag in self._ROOM_MILESTONE_TAGS)
+        ][-self._ROOM_MILESTONE_FULL :]
+        full_seqs = recent_seqs | {int(p.get("seq") or 0) for p in milestones}
+        index = [p for p in eligible if int(p.get("seq") or 0) not in full_seqs]
+
         title = swarm.get("title") or swarm.get("id") or "room"
         head = int(board.get("headSeq", 0))
         out = [
-            f'Full room history at onboarding — room "{title}", {len(lines)} posts (latest #{head}). '
-            "One-time, complete history of all non-control posts; everything below is history, not a new request.",
+            f'One-time onboarding map — room "{title}", {len(eligible)} posts so far (latest #{head}). '
+            "You are joining mid-stream; this is history, not a new request.",
+            "How to read this map: recent posts and latest key milestones are full text; every other post is a one-line "
+            "headline in the complete index (oldest → newest). Pull any older full text with "
+            "`$SWARM_CLI swarm read --since <seq-1> --channel '*' --limit 1`; do not re-read the whole board — "
+            "later wakes carry only new posts since your last turn, and this map stays in your chat history/KV cache.",
             "",
+            f"[Recent posts — full text, newest last]",
         ]
-        out.extend(lines)
+        out.extend(self._history_line(p) for p in recent)
+        if milestones:
+            out.extend(["", "[Key milestone receipts/alerts — full text, older, newest last]"])
+            out.extend(self._history_line(p) for p in milestones)
+        if index:
+            out.extend(
+                [
+                    "",
+                    f"[Complete post index — {len(index)} remaining posts, oldest → newest; headline ≤{self._ROOM_INDEX_CHARS} chars]",
+                ]
+            )
+            out.extend(self._history_headline(p) for p in index)
         out.extend(
             [
                 "",
-                "End of history. Later wakes carry ONLY new posts since your last turn (directed + capped ambient) — "
-                "do not re-read the whole board; what you already received stays in your chat history/KV cache. "
-                "The full board remains on disk via `$SWARM_CLI swarm read --since <seq> --channel '*'` if you ever need it.",
+                "End of onboarding map. Later wakes carry only new unread posts (directed + capped ambient); "
+                "full history stays on disk via `swarm read --since <seq>`.",
             ]
         )
         return "\n".join(out)
