@@ -55,6 +55,7 @@ from swarm.resources import (
     request_slot,
     set_worker_activity,
 )
+from swarm.standby import is_info_only_text, is_standby_text, standby_note
 from swarm.runner import (
     DEFAULT_IDLE_TIMEOUT_S,
     DEFAULT_TURN_TIMEOUT_S,
@@ -476,6 +477,7 @@ class SwarmManager:
         worker["lastStderr"] = ""
         worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
         worker["pendingWake"] = None
+        worker["standby"] = None
         worker["state"] = "working"
         worker["currentRunStartedAt"] = now_iso()
         worker["lastActivityAt"] = worker["currentRunStartedAt"]
@@ -954,6 +956,20 @@ class SwarmManager:
             raise ValueError("post text is required")
         with self.store.locked():
             swarm = self._load_locked()
+            sender = swarm.get("workers", {}).get(from_name)
+            # Out-of-band standby: an idle note is worker status, not a board
+            # post. Recording it here means no peer is @mentioned, no wake turn
+            # is launched, and nothing enters any other DSH session.
+            if sender is not None and is_standby_text(clean):
+                sender["standby"] = {"note": standby_note(clean), "since": now_iso()}
+                self.store.save_swarm(swarm)
+                return {
+                    "swarmId": swarm["id"],
+                    "post": None,
+                    "standby": True,
+                    "woken": [],
+                    "queued": [],
+                }
             post = append_post(
                 swarm["board"],
                 from_name=from_name,
@@ -962,6 +978,8 @@ class SwarmManager:
                 worker_names=list(swarm["workers"].keys()),
                 hop=hop,
             )
+            if sender is not None:
+                sender["standby"] = None
             res_changes = self._apply_resource_directives(swarm, from_name=from_name, text=clean)
             targets = [
                 t
@@ -970,6 +988,12 @@ class SwarmManager:
                 )
                 if t != from_name
             ]
+            # Purely informational receipts (ack, "steered @x", "tutored @x",
+            # status) stay on the board but must not wake their mentions: the
+            # target already knows (it was steered/tutored directly) and an
+            # extra wake would only add a no-op turn to its session.
+            if sender is not None and is_info_only_text(clean):
+                targets = []
             result: dict[str, Any] = {
                 "swarmId": swarm["id"],
                 "post": post,
@@ -1162,25 +1186,40 @@ class SwarmManager:
                     err = result.get("error") or "turn failed"
                     final_text = f"@coordinator [error] {err}"
 
-            post = append_post(
-                swarm["board"],
-                from_name=worker_name,
-                channel=target_ch,
-                text=final_text,
-                worker_names=list(swarm["workers"].keys()),
-                hop=incoming_hop,
-            )
-            self._apply_resource_directives(swarm, from_name=worker_name, text=final_text)
-            if not isinstance(worker.get("pendingWake"), dict):
-                worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
-
-            targets = [
-                t
-                for t in resolve_mention_targets(
-                    post["mentions"], swarm["workers"], swarm["board"]["channels"]
+            if is_standby_text(final_text):
+                # Standby is out-of-band: record the idle note on the worker
+                # (dashboard + `sf swarm status`) instead of posting it. No
+                # board post means no @mentions, no peer wakes, and no extra
+                # turns in anyone's DSH session.
+                worker["standby"] = {"note": standby_note(final_text), "since": now_iso()}
+                post = None
+                if not isinstance(worker.get("pendingWake"), dict):
+                    worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
+                targets = []
+            else:
+                worker["standby"] = None
+                post = append_post(
+                    swarm["board"],
+                    from_name=worker_name,
+                    channel=target_ch,
+                    text=final_text,
+                    worker_names=list(swarm["workers"].keys()),
+                    hop=incoming_hop,
                 )
-                if t != worker_name
-            ]
+                self._apply_resource_directives(swarm, from_name=worker_name, text=final_text)
+                if not isinstance(worker.get("pendingWake"), dict):
+                    worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
+
+                targets = [
+                    t
+                    for t in resolve_mention_targets(
+                        post["mentions"], swarm["workers"], swarm["board"]["channels"]
+                    )
+                    if t != worker_name
+                ]
+                # Informational receipts never wake their @mentions.
+                if is_info_only_text(final_text):
+                    targets = []
             woken: list[str] = []
             hop_limit_hit = False
             if targets and int(incoming_hop) >= self.max_hops:
@@ -1400,6 +1439,7 @@ class SwarmManager:
                         "currentRunStartedAt": w.get("currentRunStartedAt"),
                         "lastActivityAt": w.get("lastActivityAt"),
                         "pendingWake": w.get("pendingWake"),
+                        "standby": w.get("standby"),
                     }
                 )
             timers_view = self._timers_view(swarm)
@@ -1658,6 +1698,69 @@ class SwarmManager:
             "post": res["post"],
         }
 
+    _TICK_EVENT_TAGS = ("[tick]", "[timer]", "[steer]")
+
+    def _ticker_signature(self, swarm: dict[str, Any], watcher: str) -> str:
+        """Stable fingerprint of room changes the watcher should react to.
+
+        Excludes the watcher's own posts/state and the wake posts the ticker and
+        timer dispatcher generate, so a healthy check (ending in ``[STANDBY]``)
+        never triggers another check by itself.
+        """
+        board = swarm.get("board") or {}
+        last_seq = 0
+        for post in board.get("posts") or []:
+            if not isinstance(post, dict):
+                continue
+            sender = str(post.get("from") or "")
+            text = str(post.get("text") or "")
+            if sender == watcher:
+                continue
+            if sender == "coordinator" and any(tag in text for tag in self._TICK_EVENT_TAGS):
+                continue
+            last_seq = max(last_seq, int(post.get("seq") or 0))
+        worker_state: dict[str, Any] = {}
+        for name, w in (swarm.get("workers") or {}).items():
+            if name == watcher or not isinstance(w, dict):
+                continue
+            worker_state[name] = {
+                "state": w.get("state"),
+                "pendingWake": bool(w.get("pendingWake")),
+                "lastSeenSeq": int(w.get("lastSeenSeq") or 0),
+                "lastError": w.get("lastError"),
+            }
+        resources: dict[str, Any] = {}
+        raw_res = swarm.get("resources")
+        if isinstance(raw_res, dict):
+            for slot_id, slot in (raw_res.get("slots") or {}).items():
+                if not isinstance(slot, dict):
+                    continue
+                resources[slot_id] = {
+                    "holder": slot.get("holder"),
+                    "task": slot.get("task"),
+                    "autoHeld": bool(slot.get("autoHeld")),
+                    "queue": [
+                        (q.get("worker"), q.get("task"))
+                        for q in (slot.get("queue") or [])
+                        if isinstance(q, dict)
+                    ],
+                }
+        timers = sorted(
+            (str(t.get("id")), str(t.get("worker")), str(t.get("dueAt")))
+            for t in (swarm.get("timers") or [])
+            if isinstance(t, dict)
+        )
+        return json.dumps(
+            {
+                "lastSeq": last_seq,
+                "workers": worker_state,
+                "resources": resources,
+                "timers": timers,
+            },
+            sort_keys=True,
+            default=str,
+        )
+
     def tick(
         self,
         worker: str = "sentinel",
@@ -1665,8 +1768,14 @@ class SwarmManager:
         channel: str = "main",
         message: str | None = None,
         skip_if_working: bool = True,
+        only_on_change: bool = True,
     ) -> dict[str, Any]:
-        """Wake a watcher worker with an ``@worker [tick]`` mention (no-op if busy)."""
+        """Wake a watcher worker when room state changed (no-op if busy/unchanged).
+
+        ``only_on_change`` is the context-hygiene default: if nothing in the
+        room changed since the watcher's last check, no DSH turn is launched at
+        all, so nothing is written to the watcher's session log.
+        """
         with self.store.locked():
             swarm = self._load_locked()
             target = swarm.get("workers", {}).get(worker)
@@ -1681,15 +1790,37 @@ class SwarmManager:
                     "woken": [],
                     "queued": [],
                 }
+            if only_on_change:
+                signature = self._ticker_signature(swarm, worker)
+                watcher_state = swarm.get("watcher") if isinstance(swarm.get("watcher"), dict) else {}
+                if watcher_state.get("signature") == signature:
+                    return {
+                        "swarmId": swarm["id"],
+                        "worker": worker,
+                        "skipped": True,
+                        "reason": "unchanged",
+                        "woken": [],
+                        "queued": [],
+                    }
         text = (
             message
             or (
-                f"@{worker} [tick] Review the room now: worker states, running commands, "
-                "GPU/CPU board, recent board posts, and worker logs for hangs / poll loops / "
-                "wrong direction. Tutor stuck workers and alert @coordinator; end with a one-line status."
+                f"@{worker} [tick] Room state changed since your last check. Review only what "
+                "changed (new posts, worker states, GPU/CPU holds, timers, logs for hangs / "
+                "poll loops). Act only if needed: tutor/alert with @mentions, or end with "
+                "`[STANDBY] <one-line room status>` — that stays on the dashboard and wakes nobody."
             )
         )
         res = self.post_message(text=text, from_name="coordinator", channel=channel, hop=0)
+        if only_on_change:
+            with self.store.locked():
+                swarm = self._load_locked()
+                swarm["watcher"] = {
+                    "signature": self._ticker_signature(swarm, worker),
+                    "at": now_iso(),
+                    "lastSeq": int(swarm["board"].get("headSeq", 0)),
+                }
+                self.store.save_swarm(swarm)
         return {
             "swarmId": res["swarmId"],
             "worker": worker,
@@ -1698,6 +1829,45 @@ class SwarmManager:
             "queued": res["queued"],
             "post": res["post"],
         }
+
+    def rotate_session(self, worker_name: str) -> dict[str, Any]:
+        """Detach a worker from its current DSH session so the next wake starts fresh.
+
+        Only swarm state is changed (session binding + prompt mode); DSH is
+        untouched and the previous session log stays on disk for forensics.
+        The next wake uses the full initial brief prompt, so the worker keeps its
+        role/instructions while its context starts empty.
+        """
+        with self.store.locked():
+            swarm = self._load_locked()
+            worker = swarm.get("workers", {}).get(worker_name)
+            if not worker:
+                raise ValueError(f'Unknown worker "{worker_name}"')
+            if worker.get("state") == "working":
+                raise ValueError(
+                    f'Worker "{worker_name}" is working; wait for its turn to end (or steer/stop it) before rotating its session.'
+                )
+            previous_session = worker.get("sessionId")
+            previous_turns = int(worker.get("turnCount") or 0)
+            worker["sessionId"] = None
+            worker["initialized"] = False
+            worker["baseStepCount"] = 0
+            worker["stepCount"] = 0
+            worker["dshStats"] = None
+            worker["ttftMs"] = None
+            worker["tokPerSec"] = None
+            worker["standby"] = None
+            worker["lastError"] = None
+            worker["lastStderr"] = ""
+            self.store.save_swarm(swarm)
+            return {
+                "swarmId": swarm["id"],
+                "worker": worker_name,
+                "previousSessionId": previous_session,
+                "previousTurns": previous_turns,
+                "nextPrompt": "initial-brief",
+                "note": "old session remains on disk; next wake starts a fresh DSH session",
+            }
 
     def roster(self) -> dict[str, Any]:
         with self.store.locked():

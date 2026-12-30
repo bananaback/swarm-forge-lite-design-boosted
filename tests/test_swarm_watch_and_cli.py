@@ -178,6 +178,8 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             assert "author-role" in html and "authorRole" in html
             assert "channelToggle" in html and "col-toggle" in html
             assert "channels-collapsed" in html and "swarm-channels-collapsed" in html
+            # Out-of-band standby status on worker cards.
+            assert "standby-note" in html and "standbyNote" in html
 
         with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
             assert resp.status == 200

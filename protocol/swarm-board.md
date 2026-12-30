@@ -153,15 +153,61 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    peer(s) directly.
 5. **Reference by `#seq`:** cite earlier posts (`#12`) instead of pasting long
    transcripts.
-6. **Anti-echo rule:** never post empty `"standing by"` or `"ack"` replies that
-   contain `@mentions`; omit `@mentions` when no action is needed so wake loops
-   never fire.
+6. **Anti-echo / standby rule:** never post empty `"standing by"`, `"no issues"`,
+   or `"ack"` replies that contain `@mentions`. If you are only waiting, end the
+   turn with `[STANDBY] <one-line note>` — it is recorded out-of-band (dashboard
+   and `sf swarm status`) and is **not** posted, mentioned, or woken. See
+   §3.1.1 for the full anti-loop design.
 7. **Hop-limit safety:** peer-to-peer auto-wakes stop once `hop >= max_hops`
    (default `12`) **only when worker targets would be woken**. Pure
    `@coordinator` reports never trigger `[hop-limit]`.
 8. **Stale PID normalization:** if a runner process exits unexpectedly, `status`
    and `watch` detect the dead PID and reset `working` -> `stopped` cleanly so
    `wait --until-idle` never hangs.
+
+### 3.1.1. Standby Without Context Pollution (Anti-Loop)
+
+DeepSeek Harness persists every turn it runs, and we build on top of DSH
+without modifying it. A wake that can only produce "standing by" is therefore
+expensive: the wake prompt + reply land in the worker's session log, and any
+`@mention` in that reply wakes a peer, whose reply wakes another peer, and so on.
+The swarm layer prevents those turns **before DSH is launched**:
+
+- **Out-of-band standby (`[STANDBY]`):** a worker with nothing to do ends its
+  turn with `[STANDBY] <note>` (or a plain idle/ack reply). The manager records
+  `workers[<name>].standby = {note, since}` instead of appending a board post.
+  No post → no `@mentions` → no peer wakes → no new DSH turns. The note is shown
+  as `💤 standby: ...` on the worker card and under `sf swarm status`
+  (`standby:` line, `members[].standby` in `--json`). It is cleared on the next
+  wake or substantive post. `sf swarm post "[STANDBY] ..."` from a worker is
+  handled the same way (CLI prints "standby recorded").
+- **Quiet ticker (change-gated):** `sf swarm ticker` now wakes the watcher only
+  when the room actually changed since its last check — a fingerprint over the
+  latest non-watcher/non-wake post, other workers' states/pending wakes, GPU/CPU
+  holder/queue/auto-hold, and pending timers. Unchanged polls launch **no DSH
+  turn**. A healthy watcher check ends `[STANDBY] ...`, which does not change
+  the fingerprint, so it cannot trigger another tick. Use `--always` to opt back
+  into fixed-interval ticks; `--interval 0` keeps timer dispatch only.
+- **Informational receipts do not wake:** worker posts that are plain
+  acknowledgements or receipts (`Acknowledged...`, `Steered @x...`,
+  `Tutored @x...`, `Noted...`, `Status:...`) still appear on the board but their
+  `@mentions` are not resolved to wakes. Tutor/alert posts (`[sentinel][tutor]`,
+  `[sentinel][alert]`), `[done]`/`[blocked]`, questions, and coordinator posts
+  wake normally. The target of a steer/tutor already received the message.
+- **What is not preventable:** once a DSH turn has started, DSH itself owns the
+  session log and will persist that turn's prompt and reply; we do not patch
+  DSH. The design removes the *causes* of no-op turns (standby mentions, idle
+  ticks) so the only standby turns left are rare, single-line endings, and they
+  never wake anyone.
+- **Dashboard/status still inform:** the dashboard and `sf swarm status` are the
+  standby channel; no chat/board post is needed to see who is idle and why.
+- **Rotating an already-saturated session:** `sf swarm rotate <worker>` (only
+  while the worker is not `working`) clears its DSH session binding and resets
+  its step counters, so the next wake starts a **new** DSH session with the full
+  initial brief (role + protocol) and an empty context. The previous session log
+  stays on disk for forensics; DSH itself is untouched. Use this for a
+  long-running watcher whose session grew before quiet-ticker was enabled, or
+  after any unusually chatty incident.
 
 ### 3.1. Mid-Turn Posts, Attribution & Timeouts
 
@@ -347,9 +393,12 @@ python3 tools/sf.py swarm post "@sentinel [tick] review the room" --channel wave
 python3 tools/sf.py swarm ticker --worker sentinel --once --channel wave15
 ```
 
-- **Ticker** is the only extra piece: it posts `@sentinel [tick] <review prompt>`
-  when the watcher is not `working` (or `--include-busy` to queue instead). It
-  has no detectors and no LLM calls; it just keeps the watcher awake.
+- **Ticker** is the only extra piece: it dispatches due `wake-in` timers, and
+  posts `@sentinel [tick] <review prompt>` only when room state changed since
+  the last check (or with `--always` on every interval; `--include-busy` queues
+  instead of skipping a working watcher). It has no detectors and no LLM calls.
+  Change-gating means an idle room launches no watcher turn at all, so no
+  "no issues" turns pile up in the watcher's DSH session.
 - **Watcher brief** ([templates/sentinel-brief.md](../templates/sentinel-brief.md))
   tells it what to inspect (`swarm status/roster/resource list/read/logs/diagnose`
   + raw log files), what counts as a problem (stalled, long blocking command,

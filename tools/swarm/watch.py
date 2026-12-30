@@ -112,6 +112,7 @@ class _WatchState:
                     "tokPerSec": tok_per_sec,
                     "dshStats": w.get("dshStats") if working else None,
                     "currentRunStartedAt": w.get("currentRunStartedAt"),
+                    "standby": w.get("standby") if isinstance(w.get("standby"), dict) else None,
                     "createdAt": w.get("createdAt"),
                 }
             )
@@ -336,6 +337,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .timer-chip { font-size: 9.5px; font-weight: 600; color: #38bdf8; background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.3); border-radius: 999px; padding: 1px 6px; flex-shrink: 0; }
   .worker-model { font-size: 10.5px; color: var(--text-2); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .wb-pill { display: inline-block; font-size: 9.8px; color: var(--text-2); background: rgba(255,255,255,0.05); border: 1px solid var(--border-hi); border-radius: 4px; padding: 0 5px; margin-top: 3px; }
+  .standby-note { font-size: 10px; color: var(--text-3, var(--text-2)); margin-top: 4px; font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.9; }
   .worker-metrics { font-size: 10.3px; color: var(--text-3); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 7px; font-variant-numeric: tabular-nums; }
   .board-head {
     height: 46px; padding: 0 20px; border-bottom: 1px solid var(--border);
@@ -616,10 +618,11 @@ function renderSidebar(force=false) {
     if (isW && w.ttftMs!=null) mp.push('<span title="DSH session-stats TTFT: step start → first token delta chunk">TTFT '+esc(fmtTtft(w.ttftMs))+'</span>');
     if (hit) mp.push('<span title="cacheReadTokens / (inputTokens + cacheReadTokens)">'+esc(hit)+' hit</span>'); mp.push('<span>t'+esc(w.turnCount)+'/s'+esc(w.stepCount)+'</span>');
     const wbTag = [w.wbId, w.role].filter(Boolean).join(' · ');
+    const standbyNote = (w.standby && w.standby.note) ? '<div class="standby-note" title="Out-of-band standby status (not posted to the board; wakes nobody)">💤 standby: '+esc(w.standby.note)+'</div>' : '';
     const wTimers = (s.timers || []).filter((t)=>t.worker===w.name).sort((a,b)=>String(a.dueAt).localeCompare(String(b.dueAt)));
     const nextT = wTimers[0];
     const timerChip = nextT ? '<span class="timer-chip mono" data-countdown-until="'+esc(nextT.dueAt)+'" title="'+esc(nextT.message||'scheduled wake')+'">⏱ '+fmtCountdown(nextT.dueAt)+'</span>' : '';
-    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+dot+';opacity:'+(w.state==='working'?1:0.55)+'"></span>'+esc(w.name)+'</div>'+timerChip+'<span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.join('')+'</div></div>';
+    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+dot+';opacity:'+(w.state==='working'?1:0.55)+'"></span>'+esc(w.name)+'</div>'+timerChip+'<span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div>'+standbyNote+'<div class="worker-metrics mono">'+mp.join('')+'</div></div>';
   }).join('');
   for (const el of $('workerList').querySelectorAll('.worker-card')) el.onclick = () => { if (state.selectedWorker !== el.dataset.w) { state.selectedWorker = el.dataset.w; state.streamAutoScroll = true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
 }

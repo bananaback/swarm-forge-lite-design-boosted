@@ -52,6 +52,7 @@ SUBCOMMANDS = (
     "steer",
     "wake-in",
     "timers",
+    "rotate",
     "ticker",
     "watch",
 )
@@ -259,6 +260,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_steer.add_argument("--wait", type=float, default=3.0, help="seconds to wait for the turn to yield")
     p_steer.add_argument("--json", action="store_true")
 
+    p_rotate = sub.add_parser(
+        "rotate",
+        help="detach a worker from its current DSH session (old log kept); next wake starts a fresh context with the initial brief",
+    )
+    p_rotate.add_argument("worker", help="worker name")
+    p_rotate.add_argument("--json", action="store_true")
+
     p_wake = sub.add_parser(
         "wake-in", help="schedule a real wake for a worker after N seconds (fired by ticker; shown on dashboard)"
     )
@@ -281,6 +289,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ticker.add_argument("--message", default="", help="override the tick message")
     p_ticker.add_argument("--once", action="store_true", help="fire due timers, tick once, and exit")
     p_ticker.add_argument("--include-busy", action="store_true", help="tick even while the watcher is working")
+    p_ticker.add_argument(
+        "--always",
+        action="store_true",
+        help="tick on every interval even when nothing changed (default: only on state change; avoids no-op watcher turns)",
+    )
     p_ticker.add_argument("--json", action="store_true")
 
     p_watch = sub.add_parser("watch", help="start the live SSE Task Board Web UI server")
@@ -364,6 +377,9 @@ def _format_status(st: dict[str, Any]) -> str:
         lines.append(
             f"  - {m['name']} [{m['state']}] {m['model']} ({', '.join(metrics)}){wb_part}{br}"
         )
+        standby = m.get("standby")
+        if isinstance(standby, dict) and standby.get("note"):
+            lines.append(f"      standby: {standby['note']}")
     return "\n".join(lines)
 
 
@@ -472,6 +488,13 @@ def main(argv: list[str] | None = None) -> int:
                 channel=args.channel,
                 hop=args.hop,
             )
+            if not res.get("post"):
+                # Standby note: stored as worker status for dashboard/status only.
+                return _emit(
+                    res,
+                    as_json=args.json,
+                    text="standby recorded (dashboard/status only; not posted, no @mentions, no wakes)",
+                )
             extra = []
             if res.get("woken"):
                 extra.append(f"woken={','.join(res['woken'])}")
@@ -587,6 +610,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             return _emit(res, as_json=args.json, text=txt)
 
+        if args.command == "rotate":
+            try:
+                res = mgr.rotate_session(args.worker)
+            except ValueError as exc:
+                return _err(
+                    str(exc),
+                    expected="rotate <worker> (worker must exist and not be working)",
+                    next_cmd="python3 tools/sf.py swarm status",
+                )
+            txt = (
+                f"rotated @{res['worker']}: previous session {res.get('previousSessionId') or '(none)'} "
+                f"detached after {res.get('previousTurns')} turns; next wake starts a fresh DSH session. "
+                "Old session log stays on disk for forensics."
+            )
+            return _emit(res, as_json=args.json, text=txt)
+
         if args.command == "wake-in":
             res = mgr.schedule_wake(
                 args.worker,
@@ -623,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
                     channel=args.channel,
                     message=args.message or None,
                     skip_if_working=not args.include_busy,
+                    only_on_change=not args.always,
                 )
 
             def _fire_timers(*, verbose: bool = True) -> dict[str, Any]:
@@ -643,10 +683,11 @@ def main(argv: list[str] | None = None) -> int:
                 fired = _fire_timers(verbose=False)
                 res = _tick_once()
                 if res.get("skipped"):
-                    txt = f"ticker: @{args.worker} still working — skipped"
+                    why = "still working" if res.get("reason") == "working" else "no state change (no DSH turn)"
+                    txt = f"ticker: @{args.worker} skipped — {why}"
                 else:
                     txt = (
-                        f"ticker: woke @{args.worker} (post #{res.get('post', {}).get('seq')} "
+                        f"ticker: woke @{args.worker} (post #{(res.get('post') or {}).get('seq')} "
                         f"woken={res.get('woken')} queued={res.get('queued')})"
                     )
                 if fired.get("results"):
@@ -661,10 +702,13 @@ def main(argv: list[str] | None = None) -> int:
                         last_tick = now_m
                         res = _tick_once()
                         if res.get("skipped"):
-                            line = f"[ticker] @{args.worker} still working — skipped"
+                            if res.get("reason") == "working":
+                                line = f"[ticker] @{args.worker} still working — skipped"
+                            else:
+                                line = f"[ticker] @{args.worker} skipped — no state change (no DSH turn)"
                         else:
                             line = (
-                                f"[ticker] woke @{args.worker} post #{res.get('post', {}).get('seq')} "
+                                f"[ticker] woke @{args.worker} post #{(res.get('post') or {}).get('seq')} "
                                 f"woken={res.get('woken')} queued={res.get('queued')}"
                             )
                         print(line, flush=True)

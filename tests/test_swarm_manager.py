@@ -656,3 +656,186 @@ print(json.dumps({"type": "final", "sessionId": "ses-fake-1", "reason": "complet
     finally:
         mgr.kill("all")
         time.sleep(0.05)
+
+
+def _launcher_recording(launched: list[str]):
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    return fake_launcher
+
+
+def test_standby_is_out_of_band_and_wakes_nobody(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=_launcher_recording(launched))
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="Own A")
+    mgr.add(name="sentinel", brief="Watch")
+    # Finish both initial turns with explicit standby notes.
+    launched.clear()
+    out = mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "[STANDBY] waiting for @sentinel receipts"}},
+        incoming_hop=0,
+    )
+    out2 = mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "s2", "finalText": "[STANDBY] all healthy"}},
+        incoming_hop=0,
+    )
+    # No board posts and no peer wakes from standby: sentinel's @mention was not resolved.
+    assert out["post"] is None and out2["post"] is None
+    assert out["woken"] == [] and out2["woken"] == []
+    assert launched == []
+    swarm = store.load_swarm(sid, normalize=False)
+    assert swarm is not None
+    assert swarm["workers"]["knox"]["standby"]["note"] == "waiting for @sentinel receipts"
+    assert swarm["workers"]["sentinel"]["standby"]["note"] == "all healthy"
+    assert swarm["workers"]["sentinel"].get("pendingWake") is None
+    assert not any(p["text"].startswith("[STANDBY]") for p in swarm["board"]["posts"])
+    status = mgr.status()
+    by_name = {m["name"]: m for m in status["members"]}
+    assert by_name["knox"]["standby"]["note"] == "waiting for @sentinel receipts"
+
+    # A worker CLI-style standby post is also out-of-band (no post, no mention wake).
+    head_before = swarm["board"]["headSeq"]
+    res = mgr.post_message(text="Standing by for @knox receipt", from_name="sentinel", channel="main")
+    assert res["post"] is None and res["standby"] is True and res["woken"] == []
+    swarm = store.load_swarm(sid, normalize=False)
+    assert swarm["board"]["headSeq"] == head_before
+    assert swarm["workers"]["knox"].get("pendingWake") is None
+
+    # A real wake clears the standby note and launches the worker.
+    launched.clear()
+    woke = mgr.post_message(text="@knox new work", from_name="coordinator", channel="main")
+    assert woke["woken"] == ["knox"] and launched == ["knox"]
+    assert mgr.status()["members"][0]["name"]  # status still renders
+    swarm = store.load_swarm(sid, normalize=False)
+    assert swarm["workers"]["knox"]["standby"] is None
+
+
+def test_info_only_receipt_does_not_wake_mentions(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=_launcher_recording(launched))
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="Own A")
+    mgr.add(name="sentinel", brief="Watch")
+    for name in ("knox", "sentinel"):
+        mgr.finish_worker_turn(
+            swarm_id=sid,
+            worker_name=name,
+            result={"ok": True, "telemetry": {"sessionId": f"s-{name}", "finalText": "done"}},
+            incoming_hop=0,
+        )
+    launched.clear()
+    # Informational receipt with an @mention: posted, but does NOT wake knox.
+    res = mgr.post_message(
+        text="Steered @knox with a bounded check.",
+        from_name="sentinel",
+        channel="main",
+    )
+    assert res["post"] is not None
+    assert res["woken"] == [] and res["queued"] == []
+    assert launched == []
+    assert store.load_swarm(sid, normalize=False)["workers"]["knox"].get("pendingWake") is None
+
+    # A real tutor post with @mention still wakes the worker.
+    res2 = mgr.post_message(
+        text="@knox [sentinel][tutor] Row 3 is stale, re-run it.",
+        from_name="sentinel",
+        channel="main",
+    )
+    assert res2["woken"] == ["knox"] and launched == ["knox"]
+
+
+def test_ticker_is_change_gated(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=_launcher_recording(launched))
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="Own A")
+    mgr.add(name="sentinel", brief="Watch")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "s2", "finalText": "[STANDBY] healthy"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    first = mgr.tick("sentinel", channel="main")
+    assert first["skipped"] is False and launched == ["sentinel"]
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "s2", "finalText": "[STANDBY] healthy"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    # Nothing changed, and the watcher's own standby/tick posts are excluded: no DSH turn.
+    second = mgr.tick("sentinel", channel="main")
+    assert second["skipped"] is True and second["reason"] == "unchanged"
+    assert launched == []
+
+    # A real room change wakes the watcher again.
+    mgr.post_message(text="knox [progress] row 2 rc=0", from_name="knox", channel="main")
+    launched.clear()
+    third = mgr.tick("sentinel", channel="main")
+    assert third["skipped"] is False and launched == ["sentinel"]
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "s2", "finalText": "[STANDBY] healthy"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    # --always opts out of gating.
+    forced = mgr.tick("sentinel", channel="main", only_on_change=False)
+    assert forced["skipped"] is False and launched == ["sentinel"]
+
+
+def test_rotate_session_detaches_session_and_resets_context(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="sentinel", brief="Watch the room", role="Watcher")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "old-session", "finalText": "[STANDBY] healthy", "step": 5}},
+        incoming_hop=0,
+    )
+    rotated = mgr.rotate_session("sentinel")
+    assert rotated["previousSessionId"] == "old-session"
+    swarm = store.load_swarm(sid, normalize=False)
+    worker = swarm["workers"]["sentinel"]
+    assert worker["sessionId"] is None and worker["initialized"] is False
+    assert worker["stepCount"] == 0 and worker["standby"] is None
+    # Next wake uses the initial brief prompt and launches a fresh session.
+    launched.clear()
+    res = mgr.post_message(text="@sentinel [tick] check", from_name="coordinator", channel="main")
+    assert res["woken"] == ["sentinel"]
+    assert [name for name, _ in launched] == ["sentinel"]
+    # Fresh session => full initial prompt (role/brief), not a bare wake prompt.
+    assert "<swarm_wake>" not in launched[0][1]
+    assert "Watch the room" in launched[0][1]
+    # Rotating a working worker is refused.
+    mgr.add(name="knox", brief="Own A")
+    with pytest.raises(ValueError):
+        mgr.rotate_session("knox")

@@ -6,6 +6,7 @@ HARD BOUNDARIES
 - You may read anything (board, CLI status, worker logs) and run short read-only shell commands (`ps`, `tail`, `grep` with a timeout <=10s).
 
 EACH WAKE (`[tick]` or a peer @mention)
+The ticker is change-gated: a `[tick]` arrives only when posts, worker states, resources, or timers changed since your last check. There is no DSH turn when nothing changed, so you do not need to "just check in".
 Inspect quickly, then judge with your own LLM reasoning (not fixed rules):
   $SWARM_CLI swarm status --json
   $SWARM_CLI swarm roster
@@ -42,5 +43,7 @@ HOW TO COMMUNICATE (board only)
 - Alert the coordinator for decisions/blockers, with evidence:
   $SWARM_CLI swarm post "@coordinator [sentinel][warn|alert] <kind> @<worker>: <summary + evidence>" --from sentinel --channel wave15
 - Mention only peers who must act; no `@all`; no ack/echo posts; do not repeat the same advice within ~5 minutes.
-- If nothing needs action, end the turn with a short one-line status (e.g. "no issues") — no mentions.
+- QUIET TICKER (context hygiene): the ticker only wakes you when room state actually changed since your last check; unchanged polls launch no DSH turn at all. Do not assume a tick means something is wrong.
+- If a check finds nothing actionable, do NOT post to the board. End the turn with exactly `[STANDBY] <one-line room status>` — the system stores it as your standby note on the dashboard / `sf swarm status` and does NOT post it, so nobody is woken and no extra turn is added to anyone's session. Never @mention peers in a "no issues"/status reply.
+- Do NOT post a separate "Acknowledged #N", "Tutored @x", "Steered @x" receipt after an action — the tutor/alert post itself is the receipt. Informational receipts would not wake peers, but they still add board noise and context; skip them.
 - Your final reply also auto-posts, so a concise final message with the right @mention works too.
