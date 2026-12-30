@@ -559,6 +559,33 @@ _HTML_TEMPLATE = """<!doctype html>
   .files-empty { color: var(--text-3); font-size: 12px; padding: 16px 4px; }
   .files-binary { color: var(--text-2); font-size: 12.5px; padding: 20px 6px; }
   @media (max-width: 860px) { .files-body { grid-template-columns: 1fr; grid-template-rows: 220px minmax(0,1fr); } .files-tree { border-right: none; border-bottom: 1px solid var(--border); } }
+
+  /* File browser nested tree + UX polish */
+  .files-row { user-select: none; }
+  .files-row .twisty { width: 12px; flex-shrink: 0; color: var(--text-3); font-size: 10px; text-align: center; }
+  .files-row.dir .nm { color: var(--text); }
+  .files-root-btn.active { color: var(--text); background: var(--surface-hover); border-color: var(--text-3); }
+  .files-tree-msg { display: none; padding: 5px 9px; font-size: 10.5px; color: #fca5a5; border-bottom: 1px solid var(--border); background: rgba(127, 29, 29, 0.25); }
+  .files-tree-msg.show { display: block; }
+  .files-breadcrumb { display: flex; align-items: center; gap: 1px; padding: 4px 12px; border-bottom: 1px solid var(--border); background: var(--side-bg); font-size: 11px; color: var(--text-3); overflow-x: auto; white-space: nowrap; }
+  .files-crumb { background: transparent; border: none; color: var(--text-2); cursor: pointer; padding: 1px 4px; border-radius: 4px; font: inherit; font-size: 11px; }
+  .files-crumb:hover { color: var(--text); background: var(--surface-hover); }
+  .files-crumb.current { color: var(--text); font-weight: 600; }
+  .files-crumb-sep { color: var(--text-3); padding: 0 1px; }
+  .files-md table { display: table; width: 100%; }
+  .files-md thead th { position: sticky; top: 0; z-index: 2; background: var(--surface); }
+  @media (max-width: 860px) {
+    .files-overlay { padding: 8px; }
+    .files-dialog { height: 100dvh; max-height: 100dvh; border-radius: 6px; }
+    .files-head { padding: 7px 8px; gap: 5px; }
+    .files-roots { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
+    .files-path { flex: 1 1 140px; min-width: 120px; }
+    .files-body { grid-template-columns: 1fr; grid-template-rows: minmax(140px, 34vh) minmax(0, 1fr); }
+    .files-tree { border-right: none; border-bottom: 1px solid var(--border); }
+    .files-tool-btn, .files-root-btn { padding: 5px 8px; font-size: 11.5px; }
+    .files-view-body { padding: 10px; }
+    .files-md { font-size: 12px; }
+  }
 </style>
 </head>
 <body>
@@ -653,13 +680,15 @@ _HTML_TEMPLATE = """<!doctype html>
       <input id="filesPath" class="files-path mono" type="text" spellcheck="false" autocomplete="off" aria-label="Current path" />
       <button id="filesClose" class="files-close" type="button" title="Close (Esc)">✕</button>
     </div>
+    <div id="filesBreadcrumb" class="files-breadcrumb" aria-label="Path breadcrumb"></div>
     <div class="files-body">
       <div class="files-tree">
         <div class="files-tree-head">
-          <input id="filesFilter" class="files-filter" type="text" placeholder="Filter this folder…" spellcheck="false" autocomplete="off" />
+          <input id="filesFilter" class="files-filter" type="text" placeholder="Filter loaded tree…" spellcheck="false" autocomplete="off" />
           <button id="filesUp" class="files-tool-btn" type="button" title="Parent directory">↑ Up</button>
         </div>
-        <div id="filesList" class="files-list"><div class="files-empty">Loading…</div></div>
+        <div id="filesTreeMsg" class="files-tree-msg" role="status"></div>
+        <div id="filesList" class="files-list" role="tree" aria-label="File tree"><div class="files-empty">Loading…</div></div>
       </div>
       <div class="files-view">
         <div class="files-view-head">
@@ -1233,19 +1262,74 @@ function wireAutoScroll(scrollId, btnId, key) {
   btn.onclick = () => { state[key]=true; sc.scrollTop = sc.scrollHeight; btn.classList.remove('show'); };
 }
 
-const fstate = { open: false, path: '', parent: null, roots: [], entries: [], selected: null, file: null, rendered: true, auto: false, timer: null, filter: '' };
+const fstate = { open: false, roots: [], tree: {}, expanded: new Set(), activePath: '', parent: null, selected: null, file: null, rendered: true, rawPref: false, auto: false, timer: null, filter: '', treeError: '' };
 const fEsc = (s) => esc(s);
 const fmtBytes = (n) => { if (n == null) return ''; if (n < 1024) return n + ' B'; if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB'; return (n/1024/1024).toFixed(1) + ' MB'; };
 const fBase = (p) => String(p || '').split('/').pop() || p;
+function fNorm(p) { const s = String(p || '').replace(/\\/+$/, ''); return s || '/'; }
+function fJoin(base, name) { const b = String(base || ''); return (b.endsWith('/') ? b : b + '/') + name; }
+function fRootOf(path) {
+  const p = fNorm(path);
+  for (const r of (fstate.roots || [])) {
+    const rp = fNorm(r.path);
+    if (!rp) continue;
+    if (p === rp || p.startsWith(rp === '/' ? '/' : rp + '/')) return r;
+  }
+  return null;
+}
+function fParentOf(path) {
+  const p = fNorm(path);
+  const root = fRootOf(p);
+  if (!root) return null;
+  const rp = fNorm(root.path);
+  if (p === rp) return null;
+  const idx = p.lastIndexOf('/');
+  if (idx <= 0) return null;
+  const par = p.slice(0, idx) || '/';
+  return (par === rp || par.startsWith(rp === '/' ? '/' : rp + '/')) ? par : null;
+}
+function fBreadcrumbSegments(path) {
+  const p = fNorm(path);
+  const root = fRootOf(p);
+  if (!root) return p && p !== '/' ? [{ name: p, path: p }] : [];
+  const rp = fNorm(root.path);
+  const out = [{ name: root.name || rp, path: rp }];
+  if (p !== rp) {
+    const rel = p.slice(rp === '/' ? 1 : rp.length + 1);
+    let cur = rp;
+    for (const seg of rel.split('/').filter(Boolean)) { cur = fJoin(cur, seg); out.push({ name: seg, path: cur }); }
+  }
+  return out;
+}
+function fTreeNode(path) {
+  let n = fstate.tree[path];
+  if (!n) { n = { entries: [], loaded: false, loading: false, error: '', _sig: '' }; fstate.tree[path] = n; }
+  return n;
+}
 function fInlineMd(raw) {
   const codes = [];
   let t = fEsc(String(raw || ''));
+  t = t.replace(/\\\\\\|/g, '|');
   t = t.replace(/`([^`]+)`/g, (_, c) => { const i = codes.push('<code>' + c + '</code>') - 1; return '\\u0000C' + i + '\\u0000'; });
   t = t.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+  t = t.replace(/(^|[^*])\\*([^*\\n]+)\\*/g, '$1<em>$2</em>');
   t = t.replace(/\\[([^\\]]+)\\]\\((https?:[^)\\s]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   return t.replace(/\\u0000C(\\d+)\\u0000/g, (_, i) => codes[Number(i)]);
 }
-function fTableRow(line) { return line.trim().replace(/^\\|/, '').replace(/\\|$/, '').split('|').map((c) => c.trim()); }
+function fSplitTableRow(line) {
+  const s = String(line || '').trim().replace(/^\\|/, '').replace(/\\|$/, '');
+  const cells = []; let cur = ''; let inCode = false; let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (esc) { cur += ch; esc = false; continue; }
+    if (ch === '\\\\') { cur += ch; esc = true; continue; }
+    if (ch === '`') { inCode = !inCode; cur += ch; continue; }
+    if (ch === '|' && !inCode) { cells.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
 function fRenderMd(text) {
   const lines = String(text || '').split('\\n'); const out = []; let i = 0;
   while (i < lines.length) {
@@ -1256,10 +1340,14 @@ function fRenderMd(text) {
       i++; out.push('<pre><code>' + fEsc(buf.join('\\n')) + '</code></pre>'); continue;
     }
     if (line.includes('|') && i + 1 < lines.length && /^\\s*\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)+\\|?\\s*$/.test(lines[i + 1])) {
-      const head = fTableRow(line); i += 2; const rows = [];
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') { rows.push(fTableRow(lines[i])); i++; }
-      let html = '<table><thead><tr>' + head.map((c) => '<th>' + fInlineMd(c) + '</th>').join('') + '</tr></thead><tbody>';
-      for (const row of rows) html += '<tr>' + row.map((c) => '<td>' + fInlineMd(c) + '</td>').join('') + '</tr>';
+      const head = fSplitTableRow(line);
+      const sep = fSplitTableRow(lines[i + 1]);
+      const aligns = sep.map((c) => { const s = String(c || '').trim(); const l = s.startsWith(':'); const r = s.endsWith(':'); return l && r ? 'center' : r ? 'right' : l ? 'left' : ''; });
+      i += 2; const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') { rows.push(fSplitTableRow(lines[i])); i++; }
+      const cell = (tag, c, idx) => { const al = aligns[idx] || ''; return '<' + tag + (al ? ' style="text-align:' + al + '"' : '') + '>' + fInlineMd(c) + '</' + tag + '>'; };
+      let html = '<table><thead><tr>' + head.map((c, idx) => cell('th', c, idx)).join('') + '</tr></thead><tbody>';
+      for (const row of rows) html += '<tr>' + head.map((_, idx) => cell('td', row[idx] === undefined ? '' : row[idx], idx)).join('') + '</tr>';
       out.push(html + '</tbody></table>'); continue;
     }
     const hm = /^(#{1,6})\\s+(.*)$/.exec(line);
@@ -1281,73 +1369,321 @@ function fRenderRaw(content) {
   let html = '<pre class="files-raw">';
   for (let i = 0; i < capped.length; i++) html += '<span class="ln">' + (i + 1) + '</span>' + fEsc(capped[i]) + (i < capped.length - 1 ? '\\n' : '');
   html += '</pre>';
-  if (lines.length > 5000) html += '<div class="files-empty">… ' + (lines.length - 5000) + ' more lines (use Copy or Raw for full content)</div>';
+  if (lines.length > 5000) html += '<div class="files-empty">… ' + (lines.length - 5000) + ' more lines (use Copy for full content)</div>';
   return html;
 }
 function fRenderRoots() {
   const el = $('filesRoots'); if (!el) return;
-  el.innerHTML = fstate.roots.map((r) => '<button class="files-root-btn" type="button" data-root="' + fEsc(r.path) + '" title="' + fEsc(r.path) + '">' + fEsc(r.name) + '</button>').join('');
-  el.querySelectorAll('[data-root]').forEach((b) => { b.onclick = () => void filesLoad(b.dataset.root); });
+  const activeRoot = fstate.activePath ? fRootOf(fstate.activePath) : null;
+  const activeRootPath = activeRoot ? fNorm(activeRoot.path) : '';
+  el.innerHTML = (fstate.roots || []).map((r) => '<button class="files-root-btn' + (fNorm(r.path) === activeRootPath ? ' active' : '') + '" type="button" data-root="' + fEsc(r.path) + '" title="' + fEsc(r.path) + '">' + fEsc(r.name) + '</button>').join('');
+  el.querySelectorAll('[data-root]').forEach((b) => { b.onclick = () => { void filesNavigateDir(b.dataset.root, true); }; });
 }
-function fRenderList() {
+function fNodeMatches(node, filter) {
+  if (!node) return false;
+  if (String(node.name || '').toLowerCase().includes(filter)) return true;
+  if (node.type === 'dir') {
+    const st = fstate.tree[node.path];
+    if (st && st.entries) return st.entries.some((k) => fNodeMatches(k, filter));
+  }
+  return false;
+}
+function fRenderNodeHtml(node, depth, out, filter) {
+  if (!node || !node.path) return false;
+  const name = node.name || fBase(node.path);
+  const isDir = node.type === 'dir';
+  const nameMatch = !filter || String(name).toLowerCase().includes(filter);
+  let childMatches = false; let kids = null;
+  if (isDir) {
+    const st = fstate.tree[node.path];
+    if (st && st.entries) kids = st.entries;
+    if (filter && kids) childMatches = kids.some((k) => fNodeMatches(k, filter));
+  }
+  if (filter && !nameMatch && !childMatches) return false;
+  const expanded = isDir && (fstate.expanded.has(node.path) || (!!filter && childMatches));
+  const active = isDir ? (fstate.activePath === node.path) : (fstate.selected === node.path);
+  const pad = 6 + depth * 14;
+  out.push('<div class="files-row' + (isDir ? ' dir' : '') + (active ? ' active' : '') + '" data-path="' + fEsc(node.path) + '" data-type="' + (isDir ? 'dir' : 'file') + '" role="treeitem"' + (isDir ? ' aria-expanded="' + (expanded ? 'true' : 'false') + '"' : '') + ' title="' + fEsc(node.path) + '" style="padding-left:' + pad + 'px">' + '<span class="twisty">' + (isDir ? (expanded ? '▾' : '▸') : '') + '</span>' + '<span class="ic">' + (isDir ? '📁' : '📄') + '</span>' + '<span class="nm">' + fEsc(name) + '</span>' + (isDir ? '' : '<span class="sz">' + fmtBytes(node.size) + '</span>') + '</div>');
+  if (isDir && expanded) {
+    const st = fstate.tree[node.path];
+    const childPad = 8 + (depth + 1) * 14;
+    if (st && st.loading && !kids) out.push('<div class="files-empty" style="padding-left:' + childPad + 'px">Loading…</div>');
+    else if (st && st.error && !kids) out.push('<div class="files-empty" style="padding-left:' + childPad + 'px">' + fEsc(st.error) + '</div>');
+    else if (kids) {
+      if (kids.length === 0) out.push('<div class="files-empty" style="padding-left:' + childPad + 'px">Empty folder</div>');
+      else for (const k of kids) fRenderNodeHtml(k, depth + 1, out, filter);
+    } else out.push('<div class="files-empty" style="padding-left:' + childPad + 'px">Loading…</div>');
+  }
+  return true;
+}
+function fSyncTreeMsg() {
+  const el = $('filesTreeMsg'); if (!el) return;
+  if (fstate.treeError) { el.textContent = fstate.treeError; el.classList.add('show'); }
+  else { el.textContent = ''; el.classList.remove('show'); }
+}
+function fRenderList(scrollToPath, preserveScroll) {
   const el = $('filesList'); if (!el) return;
-  const q = (fstate.filter || '').toLowerCase();
-  const rows = fstate.entries.filter((e) => !q || e.name.toLowerCase().includes(q));
-  if (!rows.length) { el.innerHTML = '<div class="files-empty">' + (fstate.entries.length ? 'No matches.' : 'Empty folder.') + '</div>'; return; }
-  el.innerHTML = rows.map((e) => '<div class="files-row' + (fstate.selected === e.path ? ' active' : '') + '" data-path="' + fEsc(e.path) + '" data-type="' + e.type + '" title="' + fEsc(e.path) + '"><span class="ic">' + (e.type === 'dir' ? '📁' : '📄') + '</span><span class="nm">' + fEsc(e.name) + '</span><span class="sz">' + (e.type === 'dir' ? '' : fmtBytes(e.size)) + '</span></div>').join('');
+  const prevScroll = el.scrollTop;
+  const filter = (fstate.filter || '').trim().toLowerCase();
+  const out = [];
+  if (!fstate.roots.length) {
+    out.push('<div class="files-empty">' + fEsc(fstate.treeError || 'No roots') + '</div>');
+  } else {
+    for (const r of fstate.roots) fRenderNodeHtml({ name: r.name || fBase(r.path), path: r.path, type: 'dir' }, 0, out, filter);
+    if (!out.length) out.push('<div class="files-empty">' + (filter ? 'No matches in loaded tree.' : 'Empty tree.') + '</div>');
+  }
+  el.innerHTML = out.join('');
   el.querySelectorAll('.files-row').forEach((row) => {
-    row.onclick = () => { const p = row.dataset.path; if (row.dataset.type === 'dir') void filesLoad(p); else void filesOpenFile(p); };
+    const p = row.dataset.path || '';
+    const isDir = row.dataset.type === 'dir';
+    row.onclick = () => { if (isDir) void filesClickDir(p); else void filesClickFile(p); };
+    row.ondblclick = (e) => { e.preventDefault(); };
   });
+  fSyncTreeMsg();
+  if (scrollToPath) {
+    const rows = el.querySelectorAll('.files-row');
+    for (const row of rows) { if (row.dataset.path === scrollToPath) { row.scrollIntoView({ block: 'nearest' }); break; } }
+  } else if (preserveScroll) el.scrollTop = prevScroll;
+}
+function renderBreadcrumb() {
+  const el = $('filesBreadcrumb'); if (!el) return;
+  const segs = fBreadcrumbSegments(fstate.activePath || '');
+  el.textContent = '';
+  if (!segs.length) { el.textContent = 'No path'; return; }
+  segs.forEach((seg, i) => {
+    if (i > 0) { const sep = document.createElement('span'); sep.className = 'files-crumb-sep'; sep.textContent = '›'; el.appendChild(sep); }
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'files-crumb' + (i === segs.length - 1 ? ' current' : '');
+    b.textContent = seg.name; b.title = seg.path;
+    b.onclick = () => { void filesNavigateDir(seg.path, true); };
+    el.appendChild(b);
+  });
+}
+function updatePathInput() {
+  const el = $('filesPath'); if (el) el.value = fstate.activePath || '';
+  const up = $('filesUp'); if (up) up.disabled = !(fstate.parent || fParentOf(fstate.activePath));
 }
 function fRenderView() {
   const nameEl = $('filesViewName'); const metaEl = $('filesMeta'); const body = $('filesBody');
   const f = fstate.file;
-  if (!f) { nameEl.textContent = 'Select a file'; metaEl.textContent = ''; body.innerHTML = '<div class="files-empty">Pick a file from the tree or a root shortcut above.</div>'; return; }
+  if (!f) { nameEl.textContent = 'Select a file'; metaEl.textContent = ''; body.innerHTML = '<div class="files-empty">Pick a file from the tree or a root shortcut above.</div>'; $('filesRendered').disabled = true; $('filesRawBtn').disabled = true; $('filesRendered').classList.remove('active'); $('filesRawBtn').classList.remove('active'); return; }
   nameEl.textContent = f.name || fBase(f.path);
   nameEl.title = f.path;
   metaEl.textContent = fmtBytes(f.size) + ' · ' + (f.mtime ? new Date(f.mtime).toLocaleString() : '') + (f.truncated ? ' · truncated at 2 MB' : '') + (f.binary ? ' · binary' : '');
   $('filesRendered').classList.toggle('active', !!f.markdown && fstate.rendered);
   $('filesRawBtn').classList.toggle('active', !f.markdown || !fstate.rendered);
   $('filesRendered').disabled = !f.markdown;
+  $('filesRawBtn').disabled = false;
   if (f.binary) { body.innerHTML = '<div class="files-binary">Binary file (' + fmtBytes(f.size) + ') — cannot display as text.</div>'; return; }
   if (f.markdown && fstate.rendered) { body.innerHTML = '<div class="files-md">' + fRenderMd(f.content) + '</div>'; }
   else { body.innerHTML = fRenderRaw(f.content); }
   if (f.truncated) body.insertAdjacentHTML('beforeend', '<div class="files-empty">File larger than 2 MB: only the first 2 MB is shown.</div>');
 }
-async function filesLoad(path) {
+async function filesLoadChildren(path, opts = {}) {
+  const node = fTreeNode(path);
+  if (node.loading) return node;
+  if (node.loaded && !opts.force) return node;
+  node.loading = true;
+  if (!opts.silent) fRenderList();
+  try {
+    const res = await fetch('/api/files?path=' + encodeURIComponent(path));
+    const data = await res.json();
+    if (!res.ok) { node.error = data.error || 'Cannot list directory'; node.loading = false; if (!opts.silent) fRenderList(); return node; }
+    fstate.roots = data.roots || fstate.roots;
+    const entries = data.entries || [];
+    const sig = JSON.stringify(entries);
+    node._changed = node._sig !== sig;
+    node._sig = sig;
+    node.entries = entries; node.loaded = true; node.error = ''; node.loading = false;
+    if (fstate.activePath === path) fstate.parent = data.parent || fParentOf(path);
+    return node;
+  } catch (e) {
+    node.error = 'Error: ' + (e && e.message ? e.message : String(e)); node.loading = false;
+    return node;
+  }
+}
+async function filesFetchDir(path, opts = {}) {
   try {
     const res = await fetch('/api/files' + (path ? '?path=' + encodeURIComponent(path) : ''));
     const data = await res.json();
-    if (!res.ok) { $('filesList').innerHTML = '<div class="files-empty">' + fEsc(data.error || 'Cannot list directory') + '</div>'; return; }
-    fstate.path = data.path; fstate.parent = data.parent; fstate.roots = data.roots || []; fstate.entries = data.entries || []; fstate.filter = '';
-    const filter = $('filesFilter'); if (filter) filter.value = '';
-    const pinput = $('filesPath'); if (pinput) pinput.value = fstate.path;
-    fRenderRoots(); fRenderList();
-    if (!fstate.file) fRenderView();
-  } catch (e) { $('filesList').innerHTML = '<div class="files-empty">Error: ' + fEsc(e && e.message ? e.message : e) + '</div>'; }
+    if (!res.ok) return { ok: false, status: res.status, error: data.error || 'Cannot list directory' };
+    const p = data.path || path;
+    fstate.roots = data.roots || fstate.roots;
+    const node = fTreeNode(p);
+    const entries = data.entries || [];
+    node.entries = entries; node.loaded = true; node.loading = false; node.error = ''; node._sig = JSON.stringify(entries);
+    if (opts.expand !== false) fstate.expanded.add(p);
+    if (opts.setActive) { fstate.activePath = p; fstate.parent = data.parent || fParentOf(p); fstate.treeError = ''; }
+    return { ok: true, status: res.status, path: p, data };
+  } catch (e) { return { ok: false, status: 0, error: e && e.message ? e.message : String(e) }; }
 }
-async function filesOpenFile(path, silent) {
+async function filesRevealPath(path, isFile, scroll) {
+  const p = fNorm(path); if (!p) return;
+  const root = fRootOf(p); if (!root) return;
+  const rp = fNorm(root.path);
+  const rel = p === rp ? '' : p.slice(rp === '/' ? 1 : rp.length + 1);
+  const segs = rel ? rel.split('/').filter(Boolean) : [];
+  const dirs = [rp];
+  const upto = isFile ? Math.max(0, segs.length - 1) : segs.length;
+  let cur = rp;
+  for (let i = 0; i < upto; i++) { cur = fJoin(cur, segs[i]); dirs.push(cur); }
+  for (const d of dirs) {
+    fstate.expanded.add(d);
+    if (!fstate.tree[d] || !fstate.tree[d].loaded) await filesLoadChildren(d, { silent: true });
+  }
+  if (scroll) fRenderList(isFile ? p : dirs[dirs.length - 1]);
+}
+function renderFilesAll(scrollTo) {
+  fRenderRoots(); renderBreadcrumb(); updatePathInput(); fRenderList(scrollTo || null, !scrollTo); fRenderView();
+}
+async function filesNavigateDir(path, scroll) {
+  fstate.treeError = '';
+  const r = await filesFetchDir(path, { setActive: true, expand: true });
+  if (!r.ok) { fstate.treeError = r.error || 'Cannot list directory'; renderFilesAll(); return false; }
+  await filesRevealPath(r.path, false, false);
+  fstate.activePath = r.path; fstate.parent = fParentOf(r.path);
+  renderFilesAll(scroll ? r.path : null);
+  return true;
+}
+async function filesNavigateFromInput(raw) {
+  const val = String(raw || '').trim();
+  fstate.treeError = '';
+  if (!val) { const r0 = fstate.roots[0]; if (r0) await filesNavigateDir(r0.path, true); return; }
+  const p = fNorm(val);
+  const dirRes = await filesFetchDir(p, { setActive: true, expand: true });
+  if (dirRes.ok) { await filesRevealPath(dirRes.path, false, false); fstate.activePath = dirRes.path; fstate.parent = fParentOf(dirRes.path); renderFilesAll(dirRes.path); return; }
+  const parent = p.lastIndexOf('/') > 0 ? p.slice(0, p.lastIndexOf('/')) : '/';
+  const parRes = await filesFetchDir(parent, { setActive: true, expand: true });
+  if (parRes.ok) {
+    await filesRevealPath(parRes.path, false, false);
+    fstate.activePath = parRes.path; fstate.parent = fParentOf(parRes.path);
+    updatePathInput(); renderBreadcrumb(); fRenderRoots();
+    await filesOpenFile(p, false, { reveal: false });
+    return;
+  }
+  fstate.treeError = dirRes.error || 'Cannot open path';
+  renderFilesAll();
+}
+async function filesClickDir(path) {
+  const p = fNorm(path);
+  fstate.treeError = '';
+  fstate.activePath = p; fstate.parent = fParentOf(p);
+  updatePathInput(); fRenderRoots(); renderBreadcrumb();
+  if (fstate.expanded.has(p)) { fstate.expanded.delete(p); fRenderList(p); return; }
+  fstate.expanded.add(p);
+  fRenderList(p);
+  if (!fstate.tree[p] || !fstate.tree[p].loaded) { await filesLoadChildren(p, { silent: true }); fRenderList(p); }
+}
+async function filesClickFile(path) { await filesOpenFile(path, false, { reveal: false }); }
+async function filesOpenFile(path, silent, opts = {}) {
+  const p = fNorm(path);
   try {
-    const res = await fetch('/api/file?path=' + encodeURIComponent(path));
+    const res = await fetch('/api/file?path=' + encodeURIComponent(p));
     const data = await res.json();
-    if (!res.ok) { if (!silent) { fstate.file = null; fRenderView(); $('filesBody').innerHTML = '<div class="files-empty">' + fEsc(data.error || 'Cannot read file') + '</div>'; } return; }
+    if (!res.ok) {
+      if (silent) {
+        if (fstate.file && fstate.file.path === p) {
+          fstate.file = null; fstate.selected = p;
+          $('filesViewName').textContent = fBase(p); $('filesViewName').title = p;
+          $('filesMeta').textContent = 'unavailable · ' + (data.error || 'cannot read');
+          $('filesBody').innerHTML = '<div class="files-empty">File unavailable: ' + fEsc(data.error || 'cannot read') + '</div>';
+          $('filesRendered').disabled = true; $('filesRawBtn').disabled = true;
+          fRenderList(null, true);
+        }
+        return;
+      }
+      fstate.file = null; fstate.selected = p; fRenderView();
+      $('filesBody').innerHTML = '<div class="files-empty">' + fEsc(data.error || 'Cannot read file') + '</div>';
+      return;
+    }
     if (silent && fstate.file && fstate.file.path === data.path && fstate.file.mtimeMs === data.mtimeMs) return;
-    fstate.selected = path; fstate.file = data; fstate.rendered = !!data.markdown;
-    fRenderList(); fRenderView();
-    if (silent) $('filesMeta').textContent += ' · updated';
-  } catch (e) { if (!silent) $('filesBody').innerHTML = '<div class="files-empty">Error: ' + fEsc(e && e.message ? e.message : e) + '</div>'; }
+    const bodyEl = $('filesBody'); const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+    fstate.treeError = '';
+    fstate.selected = p;
+    fstate.file = data;
+    if (!silent) {
+      if (!opts.preserveRendered) fstate.rendered = data.markdown ? !fstate.rawPref : false;
+      const par = fParentOf(p);
+      if (par) { fstate.activePath = par; fstate.parent = fParentOf(par); updatePathInput(); renderBreadcrumb(); fRenderRoots(); }
+    }
+    fRenderList(silent ? null : p, silent);
+    fRenderView();
+    if (silent) {
+      if (bodyEl) bodyEl.scrollTop = prevScroll;
+      const meta = $('filesMeta'); if (meta) meta.textContent += ' · updated';
+    } else if (opts.scrollViewer) { if (bodyEl) bodyEl.scrollTop = 0; }
+  } catch (e) {
+    if (!silent) $('filesBody').innerHTML = '<div class="files-empty">Error: ' + fEsc(e && e.message ? e.message : e) + '</div>';
+  }
 }
-async function filesRefreshCurrent() { if (fstate.selected) await filesOpenFile(fstate.selected); }
+async function filesRefreshTree(silent) {
+  const paths = new Set();
+  if (fstate.activePath) paths.add(fstate.activePath);
+  for (const p of fstate.expanded) paths.add(p);
+  let changed = false;
+  for (const p of paths) {
+    const node = fstate.tree[p];
+    if (!node || !node.loaded || node.loading) continue;
+    const before = node._sig;
+    const updated = await filesLoadChildren(p, { silent: true, force: true });
+    if (updated._changed || before !== updated._sig) changed = true;
+  }
+  if (changed) fRenderList(silent ? null : (fstate.selected || fstate.activePath), silent);
+  return changed;
+}
+async function filesRefreshCurrent() {
+  await filesRefreshTree(false);
+  if (fstate.selected) await filesOpenFile(fstate.selected, false, { preserveRendered: true });
+  else fRenderList(fstate.activePath);
+}
+function filesAutoTick() {
+  if (!fstate.open || !fstate.auto) return;
+  void (async () => {
+    if (fstate.selected) await filesOpenFile(fstate.selected, true);
+    await filesRefreshTree(true);
+  })();
+}
 function filesSetAuto(on) {
-  fstate.auto = on;
-  const btn = $('filesAutoBtn'); if (btn) { btn.textContent = 'Auto: ' + (on ? 'on' : 'off'); btn.classList.toggle('active', on); }
+  fstate.auto = !!on;
+  const btn = $('filesAutoBtn'); if (btn) { btn.textContent = 'Auto: ' + (fstate.auto ? 'on' : 'off'); btn.classList.toggle('active', fstate.auto); }
   if (fstate.timer) { clearInterval(fstate.timer); fstate.timer = null; }
-  if (on) fstate.timer = setInterval(() => { if (fstate.open && fstate.selected && fstate.auto) void filesOpenFile(fstate.selected, true); }, 2000);
+  if (fstate.auto) fstate.timer = setInterval(filesAutoTick, 2000);
+}
+async function filesBootstrap() {
+  fstate.treeError = '';
+  try {
+    const res = await fetch('/api/files');
+    const data = await res.json();
+    if (!res.ok) { fstate.treeError = data.error || 'Cannot list files'; renderFilesAll(); return; }
+    fstate.roots = data.roots || [];
+    const p = data.path || (fstate.roots[0] && fstate.roots[0].path) || '';
+    if (p) {
+      const node = fTreeNode(p);
+      const entries = data.entries || [];
+      node.entries = entries; node.loaded = true; node.loading = false; node.error = ''; node._sig = JSON.stringify(entries);
+      fstate.activePath = p; fstate.parent = data.parent || fParentOf(p); fstate.expanded.add(p);
+      const root = fRootOf(p);
+      if (root) { fstate.expanded.add(root.path); if (!fstate.tree[root.path] || !fstate.tree[root.path].loaded) await filesLoadChildren(root.path, { silent: true }); }
+    }
+    renderFilesAll(p);
+  } catch (e) { fstate.treeError = 'Error: ' + (e && e.message ? e.message : e); renderFilesAll(); }
+}
+async function filesEnsureExpandedLoaded() {
+  for (const p of [...fstate.expanded]) {
+    if (!fRootOf(p)) continue;
+    if (!fstate.tree[p] || !fstate.tree[p].loaded) await filesLoadChildren(p, { silent: true });
+  }
+  if (fstate.open) fRenderList(fstate.selected || fstate.activePath, true);
 }
 function filesOpenOverlay() {
   fstate.open = true; $('filesOverlay').classList.add('open');
-  if (!fstate.roots.length) void filesLoad(fstate.selected ? fstate.path : ''); else fRenderRoots();
-  if (!fstate.file && fstate.selected) void filesOpenFile(fstate.selected);
+  if (fstate.auto) filesSetAuto(true);
+  if (!fstate.roots.length) { void filesBootstrap(); }
+  else {
+    fRenderRoots(); renderBreadcrumb(); updatePathInput(); fRenderList(fstate.selected || fstate.activePath, true);
+    if (!fstate.file && fstate.selected) void filesOpenFile(fstate.selected, false);
+    void filesEnsureExpandedLoaded();
+  }
   const pinput = $('filesPath'); if (pinput) pinput.focus();
 }
 function filesCloseOverlay() {
@@ -1358,21 +1694,47 @@ wireAutoScroll('boardScroll', 'boardJumpBtn', 'boardAutoScroll');
 $('filesBtn').onclick = () => filesOpenOverlay();
 $('filesMasterBtn').onclick = async () => {
   fstate.open = true; $('filesOverlay').classList.add('open');
-  await filesLoad('');
+  if (fstate.auto) filesSetAuto(true);
+  if (!fstate.roots.length) await filesBootstrap();
   const root = (fstate.roots || []).find((r) => r.name === 'dsh-lite repo');
-  if (root) { await filesLoad(root.path + '/docs'); await filesOpenFile(root.path + '/docs/DSH_FEATURE_MASTER_LIST.md'); }
+  if (!root) { fstate.treeError = 'dsh-lite repo root not found'; renderFilesAll(); return; }
+  const docs = fJoin(fNorm(root.path), 'docs');
+  await filesRevealPath(docs, false, false);
+  fstate.activePath = docs; fstate.parent = fParentOf(docs); updatePathInput(); renderBreadcrumb(); fRenderRoots();
+  const filePath = fJoin(docs, 'DSH_FEATURE_MASTER_LIST.md');
+  await filesOpenFile(filePath, false, { reveal: false, scrollViewer: true });
+  if (fstate.file && fstate.file.path === filePath) { fstate.activePath = docs; updatePathInput(); renderBreadcrumb(); fRenderList(filePath, true); }
 };
 $('filesClose').onclick = () => filesCloseOverlay();
 $('filesOverlay').addEventListener('click', (e) => { if (e.target === $('filesOverlay')) filesCloseOverlay(); });
-$('filesPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); void filesLoad(e.target.value.trim()); } });
-$('filesFilter').addEventListener('input', (e) => { fstate.filter = e.target.value || ''; fRenderList(); });
-$('filesUp').onclick = () => { if (fstate.parent) void filesLoad(fstate.parent); };
-$('filesRendered').onclick = () => { if (fstate.file && fstate.file.markdown) { fstate.rendered = true; fRenderView(); } };
-$('filesRawBtn').onclick = () => { if (fstate.file) { fstate.rendered = false; fRenderView(); } };
+$('filesPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); void filesNavigateFromInput(e.target.value); } });
+$('filesFilter').addEventListener('input', (e) => { fstate.filter = e.target.value || ''; fRenderList(null, true); });
+$('filesFilter').addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); e.target.value = ''; fstate.filter = ''; fRenderList(); } });
+$('filesUp').onclick = () => { const par = fstate.parent || fParentOf(fstate.activePath); if (par) void filesNavigateDir(par, true); };
+$('filesRendered').onclick = () => { if (fstate.file && fstate.file.markdown) { fstate.rendered = true; fstate.rawPref = false; fRenderView(); } };
+$('filesRawBtn').onclick = () => { if (fstate.file) { fstate.rendered = false; fstate.rawPref = true; fRenderView(); } };
 $('filesRefresh').onclick = () => void filesRefreshCurrent();
 $('filesAutoBtn').onclick = () => filesSetAuto(!fstate.auto);
-$('filesCopy').onclick = async () => { if (!fstate.file) return; const b = $('filesCopy'); const old = b.textContent; try { await navigator.clipboard.writeText(fstate.file.content || ''); b.textContent = 'Copied ✓'; } catch (e) { b.textContent = 'Copy failed'; } setTimeout(() => { b.textContent = old; }, 1200); };
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fstate.open) { e.preventDefault(); e.stopPropagation(); filesCloseOverlay(); } }, true);
+$('filesCopy').onclick = async () => {
+  if (!fstate.file) return;
+  const b = $('filesCopy'); const old = b.textContent; const text = fstate.file.content || '';
+  let ok = false;
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); ok = true; } } catch (e) { ok = false; }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); document.body.removeChild(ta);
+    } catch (e) { ok = false; }
+  }
+  b.textContent = ok ? 'Copied ✓' : 'Copy failed';
+  setTimeout(() => { b.textContent = old; }, 1200);
+};
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !fstate.open) return;
+  if (document.activeElement && document.activeElement.id === 'filesFilter') return;
+  e.preventDefault(); e.stopPropagation(); filesCloseOverlay();
+}, true);
+
 
 wireAutoScroll('streamScroll', 'streamJumpBtn', 'streamAutoScroll');
 $('swarmSelect').onchange = (e) => { state.swarmId = e.target.value; state.selectedWorker = null; state.workerEvents = []; state.boardAutoScroll = true; state.streamAutoScroll = true; state.composeChannel = ''; connectStream(); };
@@ -1396,12 +1758,52 @@ loadSwarms().then(connectStream);
 _FILE_SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", ".ssh", ".gnupg", ".aws", ".kube", ".dsh", ".dsh-lite",
+    ".kaggle", ".docker",
 }
 _FILE_DENY_NAMES = {
     ".git-credentials", ".credentials.yaml", ".credentials.yml", "credentials.json",
-    "id_rsa", "id_ed25519", ".env",
+    ".credentials.json", "credentials.yaml", ".yarnrc", ".yarnrc.yml", ".viminfo",
+    ".lesshst", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".env", ".netrc",
+    ".npmrc", ".pypirc", ".bash_history", ".zsh_history", ".python_history",
+    ".node_repl_history", ".psql_history", ".rediscli_history", ".sqlite_history",
+    ".mysql_history",
+}
+_FILE_DENY_SUFFIXES = ("_history",)
+_FILE_DENY_CONFIG_DIRS = {
+    "swarmforge", "gh", "gcloud", "opencode", "op", "heroku", "hub",
+    "containers", "fish", "code", "tincode", "google-chrome",
+    "google-chrome-beta", "chromium", "brave", "bravesoftware",
 }
 _FILE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _is_file_denied_name(name: str) -> bool:
+    """Case-insensitive deny match for any path component (files or dirs)."""
+    low = (name or "").lower()
+    if low in _FILE_DENY_NAMES:
+        return True
+    if low == ".env" or low.startswith(".env."):
+        return True
+    if low.startswith(".yarnrc"):
+        return True
+    return any(low.endswith(suffix) for suffix in _FILE_DENY_SUFFIXES)
+
+
+def _is_file_skip_dir(name: str) -> bool:
+    return (name or "").lower() in _FILE_SKIP_DIRS
+
+
+def _path_under_prefix(path: Path, prefix: Path) -> bool:
+    """Case-insensitive resolved-prefix containment for deny prefixes."""
+    try:
+        resolved_path = str(path.resolve()).casefold()
+    except (OSError, RuntimeError, ValueError):
+        resolved_path = str(path).casefold()
+    try:
+        resolved_prefix = str(prefix.expanduser().resolve()).casefold()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved_path == resolved_prefix or resolved_path.startswith(resolved_prefix + os.sep)
 
 
 def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, str]]:
@@ -1419,8 +1821,6 @@ def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, s
         [
             ("dsh-lite repo", home / "repos" / "dsh-lite"),
             ("DSH source", Path("/tmp/deepseek-harness")),
-            ("Home", home),
-            ("/tmp", Path("/tmp")),
         ]
     )
     extra = (os.environ.get("SWARM_FILES_ROOTS") or "").strip()
@@ -1433,9 +1833,11 @@ def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, s
     for name, path in candidates:
         try:
             resolved = path.expanduser().resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             continue
         if not resolved.is_dir() or str(resolved) in seen:
+            continue
+        if _file_denied(resolved, store):
             continue
         seen.add(str(resolved))
         out.append({"name": name, "path": str(resolved)})
@@ -1443,22 +1845,45 @@ def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, s
 
 
 def _file_denied(path: Path, store: SwarmStore) -> bool:
-    if any(part in _FILE_SKIP_DIRS for part in path.parts):
+    parts = path.parts
+    if any(_is_file_skip_dir(part) for part in parts):
         return True
-    if path.name in _FILE_DENY_NAMES:
+    # Deny names apply to every component: a directory named credentials.json/
+    # or .netrc/ must not expose children through its basename check.
+    if any(_is_file_denied_name(part) for part in parts):
         return True
+    home = Path.home()
+    config_root = home / ".config"
+    if _path_under_prefix(path, config_root):
+        try:
+            rel_parts = path.resolve().relative_to(config_root.resolve()).parts
+        except (OSError, RuntimeError, ValueError):
+            rel_parts = ()
+        if rel_parts:
+            first = rel_parts[0].lower()
+            if first in _FILE_DENY_CONFIG_DIRS or first.startswith("google-chrome"):
+                return True
     deny_prefixes = [
-        store.home_dir / "prompts",
-        Path.home() / ".config" / "swarmforge",
-        Path.home() / ".dsh",
-        Path.home() / ".dsh-lite",
+        # The whole swarm board home: swarms/*.json, logs/*.prompts.jsonl,
+        # prompts, patches, runs, room_updates/backups, worktrees — board
+        # history/token pastes must never be browsable.
+        store.home_dir,
+        home / ".kaggle",        # jupyter_url / kaggle.json bearer creds
+        home / ".docker",        # registry auth config
+        home / ".dsh",
+        home / ".dsh-lite",
+        home / ".azure",
+        home / ".m2",
+        home / ".nuget",
+        home / ".copilot",
+        home / ".dsh-swarm-mcp",
+        home / ".mozilla",
+        home / ".local" / "share" / "keyrings",
+        home / ".local" / "share" / "pki",
     ]
     for prefix in deny_prefixes:
-        try:
-            path.relative_to(prefix.resolve())
+        if _path_under_prefix(path, prefix):
             return True
-        except (ValueError, OSError):
-            continue
     return False
 
 
@@ -1468,7 +1893,7 @@ def _resolve_file_path(raw: str, roots: list[dict[str, str]], store: SwarmStore)
         return None, "path required"
     try:
         candidate = Path(text).expanduser().resolve()
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         return None, f"invalid path: {exc}"
     allowed = False
     for root in roots:
@@ -1496,6 +1921,8 @@ def _file_browser_list(raw_path: str, roots: list[dict[str, str]], store: SwarmS
     if not target_raw:
         target = Path(roots[0]["path"]) if roots else Path.home()
         target = target.resolve()
+        if _file_denied(target, store):
+            return 403, {"error": "path is restricted"}
     else:
         target, err = _resolve_file_path(target_raw, roots, store)
         if err:
@@ -1509,7 +1936,7 @@ def _file_browser_list(raw_path: str, roots: list[dict[str, str]], store: SwarmS
     except OSError as exc:
         return 403, {"error": f"cannot list directory: {exc}"}
     for child in children:
-        if child.name in _FILE_SKIP_DIRS or child.name in _FILE_DENY_NAMES:
+        if _is_file_skip_dir(child.name) or _is_file_denied_name(child.name):
             continue
         if _file_denied(child.resolve() if child.exists() else child, store):
             continue
@@ -1622,6 +2049,67 @@ def create_watch_server(
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def _server_port(self) -> int:
+            try:
+                return int(self.server.server_address[1])
+            except Exception:
+                return 0
+
+        @staticmethod
+        def _parse_hostname_port(authority: str) -> tuple[str, int | None]:
+            text = (authority or "").strip()
+            if not text:
+                return "", None
+            port: int | None = None
+            if text.startswith("["):
+                close = text.find("]")
+                if close < 0:
+                    return "", None
+                host = text[1:close]
+                rest = text[close + 1 :]
+                if rest.startswith(":"):
+                    raw_port = rest[1:]
+                    if not raw_port.isdigit():
+                        return "", None
+                    port = int(raw_port)
+                elif rest:
+                    return "", None
+            elif text.count(":") == 1:
+                host, raw_port = text.rsplit(":", 1)
+                if not raw_port.isdigit():
+                    return "", None
+                port = int(raw_port)
+            else:
+                host = text
+            return host.lower(), port
+
+        def _guard_request(self, mutation: bool) -> bool:
+            """Loopback Host allowlist (DNS-rebinding guard) + Origin check on mutations."""
+            expected_port = self._server_port()
+            host, host_port = self._parse_hostname_port(self.headers.get("Host") or "")
+            loopback = host in {"127.0.0.1", "localhost", "::1"}
+            if not loopback or (host_port is not None and expected_port and host_port != expected_port):
+                self._send_json(403, {"error": "forbidden host"})
+                return False
+            if mutation:
+                origin = self.headers.get("Origin")
+                if origin is not None:
+                    try:
+                        origin_parsed = urlparse(origin)
+                        origin_host = (origin_parsed.hostname or "").lower()
+                        origin_port = origin_parsed.port
+                    except ValueError:
+                        self._send_json(403, {"error": "forbidden origin"})
+                        return False
+                    if origin_parsed.scheme not in {"http", "https"} or origin_host not in {"127.0.0.1", "localhost", "::1"} or (origin_port is not None and expected_port and origin_port != expected_port):
+                        self._send_json(403, {"error": "forbidden origin"})
+                        return False
+                fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                if fetch_site == "cross-site":
+                    self._send_json(403, {"error": "forbidden origin"})
+                    return False
+            return True
 
         def _send_json(self, status: int, data: Any) -> None:
             body = json.dumps(data).encode("utf-8")
@@ -1768,6 +2256,8 @@ def create_watch_server(
                         return
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._guard_request(mutation=True):
+                return
             parsed = urlparse(self.path or "/")
             if parsed.path not in {"/api/post", "/api/say"}:
                 self._send_json(404, {"error": "Not found"})
@@ -1854,7 +2344,24 @@ def create_watch_server(
                 },
             )
 
+        def do_PUT(self) -> None:  # noqa: N802
+            if not self._guard_request(mutation=True):
+                return
+            self._send_json(405, {"error": "Method not allowed"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            if not self._guard_request(mutation=True):
+                return
+            self._send_json(405, {"error": "Method not allowed"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._guard_request(mutation=True):
+                return
+            self._send_json(405, {"error": "Method not allowed"})
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._guard_request(mutation=False):
+                return
             parsed = urlparse(self.path or "/")
             qs = parse_qs(parsed.query)
             route = parsed.path
@@ -1963,14 +2470,20 @@ def create_watch_server(
                 return
 
             if route == "/api/files":
-                roots = _file_roots(store, watch_state)
-                status, data = _file_browser_list((qs.get("path") or [""])[0], roots, store)
+                try:
+                    roots = _file_roots(store, watch_state)
+                    status, data = _file_browser_list((qs.get("path") or [""])[0], roots, store)
+                except Exception as exc:  # noqa: BLE001 - never drop the connection
+                    status, data = 500, {"error": f"file browser error: {exc}"}
                 self._send_json(status, data)
                 return
 
             if route == "/api/file":
-                roots = _file_roots(store, watch_state)
-                status, data = _file_browser_read((qs.get("path") or [""])[0], roots, store)
+                try:
+                    roots = _file_roots(store, watch_state)
+                    status, data = _file_browser_read((qs.get("path") or [""])[0], roots, store)
+                except Exception as exc:  # noqa: BLE001 - never drop the connection
+                    status, data = 500, {"error": f"file browser error: {exc}"}
                 self._send_json(status, data)
                 return
 

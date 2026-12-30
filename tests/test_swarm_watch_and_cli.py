@@ -622,12 +622,13 @@ def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
     """Read-only file browser: list/read endpoints, root + sensitive-path guards, UI entry."""
     store = SwarmStore(tmp_path / "swarm")
     mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr.reset(title="File Browser Markup", cwd=str(ws))
     server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    ws = tmp_path / "workspace"
-    ws.mkdir()
     md = ws / "notes.md"
     md.write_text("# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", encoding="utf-8")
     (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
@@ -647,13 +648,30 @@ def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
             html = resp.read().decode("utf-8")
         assert 'id="filesBtn"' in html and 'id="filesOverlay"' in html
         assert "filesOpenOverlay" in html and "fRenderMd" in html and "Auto: off" in html
+        # Nested lazy tree markup + JS hooks (lyra): tree roles, breadcrumb, twisty, expand state.
+        assert 'id="filesList"' in html and 'role="tree"' in html and 'aria-label="File tree"' in html
+        assert 'id="filesBreadcrumb"' in html and 'id="filesTreeMsg"' in html
+        assert 'id="filesFilter"' in html and 'id="filesUp"' in html and 'id="filesAutoBtn"' in html
+        for dom_id in ("filesPath", "filesRoots", "filesMasterBtn", "filesRendered", "filesRawBtn",
+                       "filesRefresh", "filesCopy", "filesViewName", "filesMeta", "filesBody"):
+            assert f'id="{dom_id}"' in html, f"missing DOM id {dom_id}"
+        assert "Filter loaded tree…" in html and ".files-root-btn.active" in html
+        assert ".files-row" in html and ".twisty" in html and ".files-root-btn" in html
+        assert "expanded: new Set()" in html and "function fTreeNode(" in html
+        assert "role=\"treeitem\"" in html and "aria-expanded" in html and "twisty" in html
+        assert "filesLoadChildren" in html and "filesRevealPath" in html and "filesClickDir" in html
+        assert "filesClickFile" in html and "filesSetAuto" in html and "filesRefreshTree" in html
+        assert "filesAutoTick" in html and "rawPref" in html and "preserveRendered" in html
+        assert "execCommand" in html  # clipboard fallback for non-secure HTTP
 
         status, data = get(f"/api/files?path={ws}")
         assert status == 200
         names = {e["name"] for e in data["entries"]}
         assert "notes.md" in names
         assert ".env" not in names  # sensitive file hidden/denied
-        assert any(r["path"] == str(Path("/tmp").resolve()) for r in data["roots"])
+        assert any(r["path"] == str(ws.resolve()) for r in data["roots"])
+        # Broad Home and /tmp roots are dropped; explicit roots only.
+        assert not any(r["name"] in {"Home", "/tmp"} for r in data["roots"])
         assert data["path"] == str(ws.resolve())
 
         status, data = get("/api/file?path=" + str(md))
@@ -671,3 +689,476 @@ def test_watch_file_browser_api_and_ui_markup(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+
+def _file_browser_get(port: int, path: str, headers: dict[str, str] | None = None):
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers or {})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def test_watch_file_browser_denies_sensitive_paths_and_allows_roots(tmp_path: Path, monkeypatch):
+    """Read-only file browser: deny names/dirs, store.home_dir wholesale, allowed roots readable."""
+    import urllib.parse
+    from swarm.watch import _file_browser_list
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    # Keep both the board home and fake HOME inside the allowed Swarm-workspace root
+    # so these tests still exercise the deny rules after broad Home//tmp roots are dropped.
+    store = SwarmStore(ws / "swarm")
+    fake_home = ws / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    (ws / "notes.md").write_text("# Allowed\n", encoding="utf-8")
+    (ws / ".kaggle2").write_text("not a kaggle dir\n", encoding="utf-8")
+    (ws / "src").mkdir()
+    (ws / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="File Browser Security", cwd=str(ws))
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    denied_names = [
+        ".git-credentials", ".credentials.yaml", ".credentials.yml", "credentials.json",
+        ".credentials.json", "credentials.yaml", ".yarnrc", ".yarnrc.yml", ".viminfo",
+        ".lesshst", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".env", ".env.local",
+        ".env.production", ".ENV", ".netrc", ".npmrc", ".pypirc", ".bash_history",
+        ".zsh_history", ".python_history", ".node_repl_history", ".psql_history",
+        ".rediscli_history", ".sqlite_history", ".mysql_history", "custom_history",
+    ]
+    skip_dirs = [
+        ".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache",
+        ".ruff_cache", ".ssh", ".gnupg", ".aws", ".kube", ".dsh", ".dsh-lite",
+        ".kaggle", ".docker",
+    ]
+    for name in denied_names:
+        (ws / name).write_text("secret\n", encoding="utf-8")
+    for name in skip_dirs:
+        d = ws / name
+        d.mkdir()
+        (d / "secret.txt").write_text("secret\n", encoding="utf-8")
+    (ws / ".kaggle" / "jupyter_url").write_text("bearer-token\n", encoding="utf-8")
+
+    # Fake home contains credential/config/history paths that must stay hidden/403.
+    home_denied_files = [
+        ".netrc", ".npmrc", ".pypirc", ".bash_history", ".zsh_history",
+        ".python_history", ".node_repl_history", ".env", ".credentials.yaml",
+        ".yarnrc", ".psql_history",
+    ]
+    for name in home_denied_files:
+        (fake_home / name).write_text("home-secret\n", encoding="utf-8")
+    for rel in (
+        ".kaggle/jupyter_url",
+        ".docker/config.json",
+        ".config/gh/hosts.yml",
+        ".config/gcloud/creds.json",
+        ".config/swarmforge/config.json",
+        ".config/opencode/config.json",
+        ".config/fish/fish_history",
+        ".dsh/profile.txt",
+        ".dsh-lite/credentials.json",
+        ".nuget/NuGet/NuGet.Config",
+        ".azure/token",
+        ".local/share/keyrings/a",
+    ):
+        p = fake_home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("denied-home\n", encoding="utf-8")
+    # Allowed files under the workspace / explicit dsh-lite repo root.
+    (fake_home / "allowed-home.txt").write_text("home-ok\n", encoding="utf-8")
+    (fake_home / "repos" / "dsh-lite").mkdir(parents=True)
+    (fake_home / "repos" / "dsh-lite" / "README.md").write_text("# dsh-lite ok\n", encoding="utf-8")
+
+    # Whole board home (swarms/logs/prompts/patches/runs/room_updates/backups/worktrees/state).
+    store_paths = [
+        store.home_dir / "swarms" / "s1.json",
+        store.home_dir / "logs" / "s1" / "w1.jsonl",
+        store.home_dir / "logs" / "s1" / "w1.prompts.jsonl",
+        store.home_dir / "prompts" / "s1" / "w1.initial.txt",
+        store.home_dir / "patches" / "p.patch",
+        store.home_dir / "runs" / "r1.jsonl",
+        store.home_dir / "room_updates" / "backups" / "watch-file-browser" / "watch.py.bak",
+        store.home_dir / "backups" / "b.json",
+        store.home_dir / "worktrees" / "wt" / "file.txt",
+    ]
+    for p in store_paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("board-secret\n", encoding="utf-8")
+    state_path = store.home_dir / "state.json"
+    assert state_path.is_file()
+
+    def get(path: str, headers: dict[str, str] | None = None):
+        return _file_browser_get(port, path, headers)
+
+    def file_url(p: Path | str) -> str:
+        return "/api/file?path=" + urllib.parse.quote(str(p), safe="")
+
+    def files_url(p: Path | str) -> str:
+        return "/api/files?path=" + urllib.parse.quote(str(p), safe="")
+
+    try:
+        # Allowed explicit roots present and allowed reads still work.
+        status, data = get("/api/files")
+        assert status == 200
+        assert data["path"] == str(ws.resolve())
+        roots_by_name = {r["name"]: r["path"] for r in data["roots"]}
+        assert roots_by_name.get("Swarm workspace") == str(ws.resolve())
+        assert roots_by_name.get("dsh-lite repo") == str((fake_home / "repos" / "dsh-lite").resolve())
+        assert "Home" not in roots_by_name and "/tmp" not in roots_by_name
+
+        status, data = get(file_url(ws / "notes.md"))
+        assert status == 200 and data["content"] == "# Allowed\n"
+        status, data = get(file_url(ws / ".kaggle2"))
+        assert status == 200 and "not a kaggle dir" in data["content"]
+        status, data = get(files_url(ws / "src"))
+        assert status == 200 and {e["name"] for e in data["entries"]} == {"app.py"}
+        status, data = get(file_url(fake_home / "allowed-home.txt"))
+        assert status == 200 and data["content"] == "home-ok\n"
+        status, data = get(file_url(fake_home / "repos" / "dsh-lite" / "README.md"))
+        assert status == 200 and "dsh-lite ok" in data["content"]
+        status, data = get(files_url(fake_home / "repos" / "dsh-lite"))
+        assert status == 200 and {e["name"] for e in data["entries"]} == {"README.md"}
+
+        # Workspace listing hides all denied names, skip dirs and the board home.
+        status, data = get(files_url(ws))
+        assert status == 200
+        listed = {e["name"] for e in data["entries"]}
+        assert "notes.md" in listed and "src" in listed and ".kaggle2" in listed
+        assert listed.isdisjoint(set(denied_names) | set(skip_dirs))
+        assert store.home_dir.name not in listed
+
+        # Every denied file name is 403 on read.
+        for name in denied_names:
+            status, data = get(file_url(ws / name))
+            assert status == 403, f"{name}: {status} {data}"
+            assert "restricted" in data.get("error", "") or "outside" in data.get("error", "")
+
+        # Every skip dir and file inside it is 403 on list/read; .kaggle token is 403.
+        for name in skip_dirs:
+            d = ws / name
+            status, data = get(files_url(d))
+            assert status == 403, f"{name}: {status} {data}"
+            status, data = get(file_url(d / "secret.txt"))
+            assert status == 403, f"{name}/secret.txt: {status} {data}"
+        status, data = get(file_url(ws / ".kaggle" / "jupyter_url"))
+        assert status == 403
+
+        # Home-root deny names, sensitive dirs and credential prefixes are 403 and hidden.
+        for name in home_denied_files:
+            status, data = get(file_url(fake_home / name))
+            assert status == 403, f"home/{name}: {status} {data}"
+        for rel in (
+            ".kaggle/jupyter_url",
+            ".docker/config.json",
+            ".config/gh/hosts.yml",
+            ".config/gcloud/creds.json",
+            ".config/swarmforge/config.json",
+            ".config/opencode/config.json",
+            ".config/fish/fish_history",
+            ".dsh/profile.txt",
+            ".dsh-lite/credentials.json",
+            ".nuget/NuGet/NuGet.Config",
+            ".azure/token",
+            ".local/share/keyrings/a",
+        ):
+            p = fake_home / rel
+            status, data = get(file_url(p))
+            assert status == 403, f"home/{rel}: {status} {data}"
+            status, data = get(files_url(p.parent))
+            assert status == 403, f"home/{rel} parent list: {status} {data}"
+
+        status, data = get(files_url(fake_home))
+        assert status == 200
+        home_listed = {e["name"] for e in data["entries"]}
+        assert "allowed-home.txt" in home_listed and "repos" in home_listed
+        for hidden in (".kaggle", ".docker", ".ssh", ".gnupg", ".aws", ".kube", ".dsh", ".dsh-lite", ".azure", ".nuget"):
+            assert hidden not in home_listed, f"{hidden} leaked in Home listing"
+        for hidden_file in home_denied_files:
+            assert hidden_file not in home_listed, f"{hidden_file} leaked in Home listing"
+        # .config itself may be listed, but denied child config dirs are hidden inside it.
+        status, data = get(files_url(fake_home / ".config"))
+        assert status == 200
+        cfg_listed = {e["name"] for e in data["entries"]}
+        assert cfg_listed.isdisjoint({"gh", "gcloud", "swarmforge", "opencode", "fish"})
+
+        # Whole store.home_dir is denied: direct list/read 403, hidden from workspace listing.
+        status, data = get(files_url(store.home_dir))
+        assert status == 403
+        status, data = get(files_url(store.home_dir / "swarms"))
+        assert status == 403
+        status, data = get(files_url(store.home_dir / "logs"))
+        assert status == 403
+        status, data = get(file_url(state_path))
+        assert status == 403, f"state.json: {status} {data}"
+        for p in store_paths:
+            status, data = get(file_url(p))
+            assert status == 403, f"store path {p}: {status} {data}"
+
+        # Default listing target must itself pass deny checks.
+        status, data = _file_browser_list("", [{"name": "denied-root", "path": str(store.home_dir)}], store)
+        assert status == 403 and "restricted" in data.get("error", "")
+
+        # SWARM_FILES_ROOTS pointing at denied dirs is filtered from roots and unreadable.
+        monkeypatch.setenv(
+            "SWARM_FILES_ROOTS",
+            os.pathsep.join([str(fake_home / ".kaggle"), str(store.home_dir)]),
+        )
+        status, data = get("/api/files")
+        assert status == 200
+        root_paths = {Path(r["path"]).resolve() for r in data["roots"]}
+        assert (fake_home / ".kaggle").resolve() not in root_paths
+        assert store.home_dir.resolve() not in root_paths
+        status, data = get(file_url(fake_home / ".kaggle" / "jupyter_url"))
+        assert status == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_file_browser_blocks_traversal_and_symlink_escapes(tmp_path: Path, monkeypatch):
+    """Traversal, URL-encoded escapes, symlinks to outside roots or board home all return 403."""
+    import urllib.parse
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    fake_home = ws / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    (ws / "allowed.txt").write_text("allowed\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / "credentials.yaml").mkdir()
+    (ws / "credentials.yaml" / "child.txt").write_text("denied child\n", encoding="utf-8")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="File Browser Escapes", cwd=str(ws))
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str):
+        return _file_browser_get(port, path)
+
+    def file_url(p: Path | str) -> str:
+        return "/api/file?path=" + urllib.parse.quote(str(p), safe="")
+
+    def files_url(p: Path | str) -> str:
+        return "/api/files?path=" + urllib.parse.quote(str(p), safe="")
+
+    # Symlinks escaping allowed roots, chains, sensitive targets, board home, denied home prefix.
+    (ws / "link_etc").symlink_to("/etc/passwd")
+    (ws / "link_chain").symlink_to(ws / "link_etc")
+    (ws / "link_env").symlink_to(ws / ".env")
+    (ws / "link_chain_env").symlink_to(ws / "link_env")
+    (ws / "link_store").symlink_to(store.home_dir)
+    (store.home_dir / "logs").mkdir(parents=True, exist_ok=True)
+    (store.home_dir / "logs" / "secret.jsonl").write_text("board-secret\n", encoding="utf-8")
+    (ws / "link_home_denied").symlink_to(fake_home / ".kaggle")
+    (fake_home / ".kaggle").mkdir()
+    (fake_home / ".kaggle" / "jupyter_url").write_text("bearer-token\n", encoding="utf-8")
+    (ws / "link_chain_home").symlink_to(ws / "link_home_denied" / "jupyter_url")
+
+    try:
+        # Direct and lexical traversal outside all allowed roots.
+        status, _ = get("/api/file?path=/etc/passwd")
+        assert status == 403
+        traversal = str(ws) + "/../../../../../etc/passwd"
+        status, data = get(file_url(traversal))
+        assert status == 403 and "outside" in data.get("error", "")
+        encoded = urllib.parse.quote(traversal, safe="")
+        status, _ = get("/api/file?path=" + encoded)
+        assert status == 403
+
+        # Crash hardening: NUL bytes and bad ~user return 400 JSON, not a dropped connection.
+        status, data = get(file_url(str(ws / "a\x00b")))
+        assert status == 400 and "invalid path" in data.get("error", "")
+        status, data = get(files_url(str(ws / "a\x00b")))
+        assert status == 400 and "invalid path" in data.get("error", "")
+        status, data = get(file_url("~nosuchuser_xyz/file.txt"))
+        assert status == 400 and "invalid path" in data.get("error", "")
+
+        # Deny-named directory component: children under credentials.yaml/ are restricted too.
+        status, data = get(file_url(ws / "credentials.yaml" / "child.txt"))
+        assert status == 403 and "restricted" in data.get("error", "")
+        status, data = get(files_url(ws / "credentials.yaml"))
+        assert status == 403 and "restricted" in data.get("error", "")
+
+        # Symlink to outside root, chain, sensitive target, board home, denied home prefix.
+        for link in ("link_etc", "link_chain", "link_env", "link_chain_env", "link_store", "link_home_denied", "link_chain_home"):
+            status, data = get(file_url(ws / link))
+            assert status == 403, f"{link}: {status} {data}"
+        status, data = get(file_url(ws / "link_store" / "logs" / "secret.jsonl"))
+        assert status == 403
+        status, data = get(files_url(ws / "link_store"))
+        assert status == 403
+        status, data = get(files_url(ws / "link_home_denied"))
+        assert status == 403
+
+        # Allowed file still readable, and symlink inside the allowed root is fine.
+        status, data = get(file_url(ws / "allowed.txt"))
+        assert status == 200 and data["content"] == "allowed\n"
+        (ws / "link_ok").symlink_to(ws / "allowed.txt")
+        status, data = get(file_url(ws / "link_ok"))
+        assert status == 200 and data["content"] == "allowed\n"
+
+        # SWARM_FILES_ROOTS opt-in root is listed and readable.
+        extra_root = tmp_path / "extra-root"
+        extra_root.mkdir()
+        (extra_root / "extra.txt").write_text("extra-ok\n", encoding="utf-8")
+        monkeypatch.setenv("SWARM_FILES_ROOTS", str(extra_root))
+        status, data = get("/api/files")
+        assert status == 200
+        assert any(Path(r["path"]).resolve() == extra_root.resolve() for r in data["roots"])
+        status, data = get(file_url(extra_root / "extra.txt"))
+        assert status == 200 and data["content"] == "extra-ok\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_file_browser_host_and_origin_guard(tmp_path: Path, monkeypatch):
+    """Loopback Host allowlist (DNS-rebinding fence) + cross-origin mutation rejection."""
+    import urllib.parse
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    (ws / "allowed.txt").write_text("ok\n", encoding="utf-8")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Host Guard", cwd=str(ws))
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str, headers: dict[str, str] | None = None):
+        return _file_browser_get(port, path, headers)
+
+    def post(path: str, body: dict, headers: dict[str, str] | None = None):
+        data = json.dumps(body).encode("utf-8")
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    file_path = "/api/file?path=" + urllib.parse.quote(str(ws / "allowed.txt"), safe="")
+    try:
+        # Loopback Host forms pass.
+        for host_hdr in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+            status, data = get(file_path, {"Host": host_hdr})
+            assert status == 200 and data["content"] == "ok\n", f"Host {host_hdr}: {status} {data}"
+            status, data = get("/api/health", {"Host": host_hdr})
+            assert status == 200 and data["ok"] is True
+
+        # Non-loopback / malformed / wrong-port Host rejected on GET and POST.
+        for host_hdr in ("evil.example", f"evil.example:{port}", f"127.0.0.1:{port + 1}", "0.0.0.0", "127.0.0.1:abc"):
+            status, data = get(file_path, {"Host": host_hdr})
+            assert status == 403 and "host" in data.get("error", ""), f"Host {host_hdr}: {status} {data}"
+            status, data = get("/api/files", {"Host": host_hdr})
+            assert status == 403 and "host" in data.get("error", "")
+            status, data = post("/api/post", {"text": "blocked"}, {"Host": host_hdr})
+            assert status == 403 and "host" in data.get("error", "")
+
+        # Cross-origin mutations rejected; same-origin and no-Origin CLI pass.
+        bad_origin = post("/api/post", {"text": "cross"}, {"Origin": "http://evil.example"})
+        assert bad_origin[0] == 403 and "origin" in bad_origin[1].get("error", "")
+        bad_site = post("/api/post", {"text": "cross"}, {"Sec-Fetch-Site": "cross-site"})
+        assert bad_site[0] == 403 and "origin" in bad_site[1].get("error", "")
+        bad_port = post("/api/post", {"text": "cross"}, {"Origin": f"http://127.0.0.1:{port + 1}"})
+        assert bad_port[0] == 403 and "origin" in bad_port[1].get("error", "")
+
+        good_origin = post(
+            "/api/post", {"text": "same-origin ok"},
+            {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert good_origin[0] == 200 and good_origin[1].get("ok") is True
+        # Safe GET with a cross-site Origin is still served (mutation guard only).
+        status, data = get("/api/health", {"Origin": "http://evil.example"})
+        assert status == 200 and data["ok"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_file_browser_dropped_home_tmp_roots_and_opt_in(tmp_path: Path, monkeypatch):
+    """Home and broad /tmp roots are gone; paths need explicit opt-in, and opt-in still applies denies."""
+    import urllib.parse
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    home = tmp_path / "outside-home"
+    home.mkdir()
+    (home / "plain.txt").write_text("plain\n", encoding="utf-8")
+    (home / ".kaggle").mkdir()
+    (home / ".kaggle" / "jupyter_url").write_text("token\n", encoding="utf-8")
+    (home / "repos" / "dsh-lite").mkdir(parents=True)
+    (home / "repos" / "dsh-lite" / "README.md").write_text("# repo\n", encoding="utf-8")
+    outside_tmp = tmp_path / "outside-tmp.txt"
+    outside_tmp.write_text("tmp\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Root Policy", cwd=str(ws))
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str):
+        return _file_browser_get(port, path)
+
+    def file_url(p: Path | str) -> str:
+        return "/api/file?path=" + urllib.parse.quote(str(p), safe="")
+
+    try:
+        status, data = get("/api/files")
+        assert status == 200
+        names = {r["name"] for r in data["roots"]}
+        assert "Swarm workspace" in names and "dsh-lite repo" in names
+        assert "Home" not in names and "/tmp" not in names
+
+        # Home / broad /tmp paths are outside allowed roots until explicitly opted in.
+        for p in (home / "plain.txt", outside_tmp, home / ".kaggle" / "jupyter_url"):
+            status, data = get(file_url(p))
+            assert status == 403 and "outside" in data.get("error", ""), f"{p}: {status} {data}"
+        status, data = get("/api/files?path=" + urllib.parse.quote(str(home), safe=""))
+        assert status == 403 and "outside" in data.get("error", "")
+
+        # Opt-in root is listed/readable, but deny rules still apply inside it.
+        monkeypatch.setenv("SWARM_FILES_ROOTS", str(home))
+        status, data = get("/api/files")
+        assert status == 200
+        root_paths = {Path(r["path"]).resolve() for r in data["roots"]}
+        assert home.resolve() in root_paths
+        status, data = get(file_url(home / "plain.txt"))
+        assert status == 200 and data["content"] == "plain\n"
+        status, data = get(file_url(home / ".kaggle" / "jupyter_url"))
+        assert status == 403 and "restricted" in data.get("error", "")
+
+        # /tmp path becomes readable only when its directory is explicitly opted in.
+        monkeypatch.setenv("SWARM_FILES_ROOTS", str(tmp_path))
+        status, data = get(file_url(outside_tmp))
+        assert status == 200 and data["content"] == "tmp\n"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
