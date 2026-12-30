@@ -1159,8 +1159,8 @@ def test_add_posts_short_welcome_and_keeps_initial_prompt_operator_only(tmp_path
     assert "<swarm_worker_protocol>" not in peer_prompt
 
 
-def test_new_worker_gets_bounded_onboarding_digest_then_only_deltas(tmp_path: Path):
-    """New agents get a one-time history digest; later wakes are incremental only."""
+def test_new_worker_gets_full_room_history_once_then_only_deltas(tmp_path: Path):
+    """New agents get the full prior history once; later wakes are incremental only."""
     store = SwarmStore(tmp_path / "swarm")
     launched: list[tuple[str, str]] = []
 
@@ -1177,21 +1177,23 @@ def test_new_worker_gets_bounded_onboarding_digest_then_only_deltas(tmp_path: Pa
         result={"ok": True, "telemetry": {"sessionId": "s-w1", "finalText": "done start"}},
         incoming_hop=0,
     )
-    # Older milestone + a run of chatter; only recent posts should make the digest.
+    # Old milestone + a run of chatter + a long post; NOTHING may be sampled away.
     mgr.post_message(text="HISTORY-MILESTONE: @coordinator [done] old receipt", from_name="w1", channel="main")
     for i in range(12):
         mgr.post_message(text=f"CHAT-{i:02d}", from_name="w1", channel="main")
+    long_detail = "LONGDETAIL-" + ("x" * 700) + "-ENDMARK"
+    mgr.post_message(text=long_detail, from_name="w1", channel="main")
 
     launched.clear()
     mgr.add(name="w2", brief="New lane")
     # The welcome post does not wake w1.
     assert [name for name, _ in launched] == ["w2"]
     initial = launched[-1][1]
-    assert "<room_history>" in initial and "One-time onboarding digest" in initial
-    assert "HISTORY-MILESTONE" in initial  # key milestone kept
-    assert "CHAT-11" in initial and "CHAT-02" in initial
-    assert "CHAT-00" not in initial and "CHAT-01" not in initial  # bounded recent window
-    assert "Welcome **w1**" not in initial  # system welcome/control posts excluded
+    assert "<room_history>" in initial and "Full room history at onboarding" in initial
+    assert "One-time, complete history" in initial
+    assert "HISTORY-MILESTONE" in initial  # old milestone kept
+    assert "CHAT-00" in initial and "CHAT-02" in initial and "CHAT-11" in initial  # all chatter kept
+    assert long_detail in initial  # full post text, no trimming
     assert "swarm read --since" in initial and "do not re-read the whole board" in initial
     assert "ASSIGNMENT:" in initial and "New lane" in initial
 

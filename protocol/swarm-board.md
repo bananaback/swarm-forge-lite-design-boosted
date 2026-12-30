@@ -197,17 +197,17 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - This is deliberately **not** auto-`@all`: waking every worker for every chat
      line would recreate the ack/context loop. Use `@all` for "I need the room
      now"; ambient is the noticeboard.
-10. **Onboarding digest, then deltas only (context engineering):** a new
-    worker's **initial prompt** includes a bounded, one-time `<room_history>`
-    snapshot: up to the last 10 substantive posts + up to 6 recent milestone
-    receipts/alerts (`[done]`, `[blocked]`, `[VERIFIED]`, `[sentinel][alert|warn|info]`),
-    each trimmed to ~260 chars, plus a pointer to the full on-disk board
-    (`$SWARM_CLI swarm read --since <seq> --channel '*'`). System/welcome/ticker
-    control posts are excluded. After that, every wake carries **only new unread
-    posts** since the worker's last delivered turn (directed + capped ambient) —
-    never a re-run of the whole board. Already-delivered content lives in the
-    worker's DSH session history / KV cache, so do not re-read the board every
-    turn. Full history is never lost: it stays on disk and via `swarm read`.
+10. **Full-history onboarding once, then deltas only (context engineering):** a
+    new worker's **initial prompt** includes a one-time `<room_history>` with the
+    **complete prior board history** — every non-control post's full text, no
+    sampling and no trimming (ticker/timer/steer control posts are excluded as
+    mechanical wake noise). On a 900+ post board this is ~450k chars / ~110k
+    tokens, which fits the v4.1 Flash 1M context; it is paid once per new agent
+    and then cached in its session history / KV cache. After onboarding, every
+    wake carries **only new unread posts** since the worker's last delivered turn
+    (directed + capped ambient) — never a re-run of the whole board, and agents
+    are told not to re-read the full board every turn. The full board also stays
+    on disk via `swarm read --since`.
 11. **New-worker welcome vs operator-only initial prompt:** `sf swarm add` posts a
     short system welcome on the board — `Welcome **name** — role — to the room! 👋`
     — with no mentions, so it wakes nobody. The full initial prompt (protocol +

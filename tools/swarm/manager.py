@@ -442,17 +442,6 @@ class SwarmManager:
         )["posts"]
 
     _AMBIENT_WAKE_LIMIT = 25
-    _ROOM_DIGEST_RECENT = 10
-    _ROOM_DIGEST_MILESTONES = 6
-    _ROOM_DIGEST_POST_CHARS = 260
-    _ROOM_DIGEST_MILESTONE_TAGS = (
-        "[done]",
-        "[blocked]",
-        "[VERIFIED]",
-        "[sentinel][alert]",
-        "[sentinel][warn]",
-        "[sentinel][info]",
-    )
 
     @staticmethod
     def _is_wake_control_post(post: dict[str, Any]) -> bool:
@@ -500,65 +489,47 @@ class SwarmManager:
         ambient = ambient[-self._AMBIENT_WAKE_LIMIT :]
         return directed[-50:], ambient, truncated
 
-    @staticmethod
-    def _digest_post_line(post: dict[str, Any], limit: int) -> str:
-        text = " ".join(str(post.get("text") or "").split())
-        omitted = max(0, len(text) - limit)
-        if omitted:
-            text = text[:limit].rstrip() + f" … (+{omitted} chars; read #{post.get('seq')})"
-        return f"#{post.get('seq')} [{post.get('channel')}] {post.get('from')}: {text}"
+    def _room_history(self, swarm: dict[str, Any], *, exclude_name: str | None = None) -> str:
+        """Full prior room history for a brand-new worker's one-time onboarding.
 
-    def _room_digest(self, swarm: dict[str, Any], *, exclude_name: str | None = None) -> str:
-        """One-time onboarding digest for a brand-new worker.
-
-        Recent posts + a few key milestone receipts/alerts + a pointer to the
-        full on-disk board. Deliberately bounded; later wakes carry only new
-        unread posts (incremental), never a re-dump of the whole board.
+        No sampling: every non-control post's complete text is included once, so
+        the new agent knows everything that happened in the past. Subsequent wakes
+        are incremental only (new unread posts since its last turn), so the history
+        lives in the agent's chat history / KV cache and is never re-sent.
+        Ticker/timer/steer control posts are excluded as mechanical wake noise.
         """
         board = swarm.get("board") or {}
-        posts = [p for p in board.get("posts") or [] if isinstance(p, dict)]
-        eligible: list[dict[str, Any]] = []
-        for post in posts:
-            if exclude_name and post.get("from") == exclude_name:
+        lines: list[str] = []
+        for post in board.get("posts") or []:
+            if not isinstance(post, dict):
                 continue
-            if post.get("from") == "system" or post.get("kind") in {"welcome", "farewell"}:
+            if exclude_name and post.get("from") == exclude_name:
                 continue
             if self._is_wake_control_post(post):
                 continue
-            if not str(post.get("text") or "").strip():
+            text = str(post.get("text") or "")
+            if not text.strip():
                 continue
-            eligible.append(post)
-        if not eligible:
+            lines.append(f"#{post.get('seq')} [{post.get('channel')}] {post.get('from')}: {text}")
+        if not lines:
             return "No prior board activity yet — you are joining an empty room."
-        recent = eligible[-self._ROOM_DIGEST_RECENT :]
-        recent_seqs = {int(p.get("seq") or 0) for p in recent}
-        milestones = [
-            p
-            for p in eligible
-            if int(p.get("seq") or 0) not in recent_seqs
-            and any(tag in str(p.get("text") or "") for tag in self._ROOM_DIGEST_MILESTONE_TAGS)
-        ][-self._ROOM_DIGEST_MILESTONES :]
         title = swarm.get("title") or swarm.get("id") or "room"
         head = int(board.get("headSeq", 0))
-        lines = [
-            f'One-time onboarding digest — room "{title}", {len(eligible)} substantive posts so far (latest #{head}). '
-            "You are joining mid-stream; this is history, not a new request.",
+        out = [
+            f'Full room history at onboarding — room "{title}", {len(lines)} posts (latest #{head}). '
+            "One-time, complete history of all non-control posts; everything below is history, not a new request.",
             "",
-            f"Recent activity (newest last; each line trimmed to {self._ROOM_DIGEST_POST_CHARS} chars):",
         ]
-        lines.extend(self._digest_post_line(p, self._ROOM_DIGEST_POST_CHARS) for p in recent)
-        if milestones:
-            lines.extend(["", "Key milestone receipts/alerts (older; newest last):"])
-            lines.extend(self._digest_post_line(p, self._ROOM_DIGEST_POST_CHARS) for p in milestones)
-        lines.extend(
+        out.extend(lines)
+        out.extend(
             [
                 "",
-                "Full history stays on disk: run `$SWARM_CLI swarm read --since <seq> --channel '*'` only if you need older detail. "
-                "Your later wakes carry ONLY new posts since your last turn (directed + capped ambient) — do not re-read the whole board every turn; "
-                "what you already received stays in your chat history.",
+                "End of history. Later wakes carry ONLY new posts since your last turn (directed + capped ambient) — "
+                "do not re-read the whole board; what you already received stays in your chat history/KV cache. "
+                "The full board remains on disk via `$SWARM_CLI swarm read --since <seq> --channel '*'` if you ever need it.",
             ]
         )
-        return "\n".join(lines)
+        return "\n".join(out)
 
     def _build_launch_payload(
         self,
@@ -1007,7 +978,7 @@ class SwarmManager:
                     fork_context=fork_context,
                     roster=self._active_roster(swarm, exclude_name=wname),
                     resource_summary=format_resource_board(ensure_resource_state(swarm)),
-                    room_digest=self._room_digest(swarm, exclude_name=wname),
+                    room_history=self._room_history(swarm, exclude_name=wname),
                 )
                 # The full initial prompt is operator-only: store it outside the
                 # board/swarm JSON and post only a short Discord-style welcome.
@@ -1278,7 +1249,7 @@ class SwarmManager:
                         fork_context=worker.get("forkContext"),
                         roster=self._active_roster(swarm, exclude_name=worker["name"]),
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
-                        room_digest=self._room_digest(swarm, exclude_name=worker["name"]),
+                        room_history=self._room_history(swarm, exclude_name=worker["name"]),
                     )
                 else:
                     unread, ambient, ambient_truncated = self._wake_prompt_data(
@@ -1503,7 +1474,7 @@ class SwarmManager:
                             fork_context=peer.get("forkContext"),
                             roster=self._active_roster(swarm, exclude_name=peer["name"]),
                             resource_summary=format_resource_board(ensure_resource_state(swarm)),
-                            room_digest=self._room_digest(swarm, exclude_name=peer["name"]),
+                            room_history=self._room_history(swarm, exclude_name=peer["name"]),
                         )
                     else:
                         unread, ambient, ambient_truncated = self._wake_prompt_data(
@@ -2227,7 +2198,7 @@ class SwarmManager:
                             role_packet=worker.get("rolePacket"),
                             channels=self._worker_channels(swarm, worker["name"]),
                             fork_context=worker.get("forkContext"),
-                            room_digest=self._room_digest(swarm, exclude_name=worker["name"]),
+                            room_history=self._room_history(swarm, exclude_name=worker["name"]),
                         )
                     else:
                         unread, ambient, ambient_truncated = self._wake_prompt_data(swarm, worker)
