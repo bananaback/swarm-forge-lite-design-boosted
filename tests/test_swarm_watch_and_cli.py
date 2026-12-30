@@ -167,6 +167,10 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             assert "Taskboard" in html
             assert "EventSource" in html
             assert "↓ Latest" in html
+            # Four-column layout: dedicated Workers column + narrower taskboard.
+            assert "workers-pane" in html
+            assert "grid-template-columns: 250px 252px" in html
+            assert "max-width: 820px" in html
 
         with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
             assert resp.status == 200

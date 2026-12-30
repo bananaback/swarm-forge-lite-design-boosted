@@ -219,11 +219,15 @@ _HTML_TEMPLATE = """<!doctype html>
   code, pre, .mono {
     font-family: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
-  .app { display: grid; grid-template-columns: 268px minmax(0, 1fr) 440px; height: 100vh; overflow: hidden; }
-  @media (max-width: 1280px) { .app { grid-template-columns: 244px minmax(0, 1fr) 380px; } }
-  @media (max-width: 960px) { .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr 42vh; } }
+  /* Swarm/Compute | Workers | Taskboard | Live Stream */
+  .app { display: grid; grid-template-columns: 250px 252px minmax(0, 1fr) 412px; height: 100vh; overflow: hidden; }
+  @media (max-width: 1440px) { .app { grid-template-columns: 228px 228px minmax(0, 1fr) 360px; } }
+  @media (max-width: 1180px) { .app { grid-template-columns: 208px 208px minmax(0, 1fr) 320px; } }
+  @media (max-width: 960px) { .app { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr 42vh; } }
   .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--side-bg); position: relative; }
   .left-pane { border-right: 1px solid var(--border); }
+  .workers-pane { border-right: 1px solid var(--border); }
+  .workers-pane .pane-scroll { padding: 8px; }
   .right-pane { border-left: 1px solid var(--border); }
   .board-pane { background: var(--board-bg); }
   .pane-head {
@@ -315,7 +319,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .board-stats { font-size: 11.5px; color: var(--text-3); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .board-scroll { padding: 16px 20px 44px; }
   .post {
-    max-width: 920px; margin: 0 auto 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-hi);
+    max-width: 820px; margin: 0 auto 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-hi);
     border-radius: 8px; background: var(--surface); padding: 13px 16px;
   }
   .post.enter { animation: slideIn 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
@@ -387,7 +391,17 @@ _HTML_TEMPLATE = """<!doctype html>
       <div class="sec-label">Compute Board</div>
       <div id="resourceList"></div>
       <div id="activityList"></div>
-      <div class="sec-label"><span>Workers</span><button id="toggleKilled" class="link-btn"></button></div>
+    </div>
+  </aside>
+  <aside class="pane workers-pane">
+    <div class="pane-head">
+      <div class="brand">Workers</div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span id="workerLiveCount" class="muted-num mono"></span>
+        <button id="toggleKilled" class="link-btn"></button>
+      </div>
+    </div>
+    <div class="pane-scroll">
       <div id="workerList"></div>
     </div>
   </aside>
@@ -492,6 +506,7 @@ function renderSidebar(force=false) {
   const s = state.swarm; if (!s) return;
   const wc = s.workers.filter((w) => w.state === 'working').length;
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
+  const wLive = $('workerLiveCount'); if (wLive) wLive.textContent = wc+' live';
   updateInspectorHeader();
   const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.command,a.since]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;

@@ -24,13 +24,19 @@ python3 tools/sf.py swarm watch
 
 Options: `--host 0.0.0.0`, `--port 4180`, `--worker <name>`.
 
-What the Web UI shows:
-- **Left sidebar:** swarm selector, channel switcher (`All`, `#main`, `#<ch>`),
+What the Web UI shows (four columns: **Compute | Workers | Taskboard | Stream**):
+- **Left column:** swarm selector, channel switcher (`All`, `#main`, `#<ch>`),
   **Compute Board** (`GPU`/`CPU`/custom slots with `FREE` pill or live holder
-  timer, task summary, and priority queue — click any holder/queued worker to
-  open its live stream), worker list with exact dispatch model string, dedicated
-  non-green agent color (`done` stays strictly green), `TTFT`, `tok/s`, cache
-  hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
+  timer, task summary, priority queue, and the Running list with each command's
+  task / `$ command` / elapsed — click any holder/queued/running worker to open
+  its live stream).
+- **Workers column (dedicated):** worker cards with exact dispatch model string,
+  a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`,
+  dark `killed`; the name keeps the identity color), `TTFT`, `tok/s` (DSH
+  session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live
+  elapsed time, and a `Killed` toggle.
+- **Taskboard column:** narrower reading measure (`max-width: 820px` posts) so
+  long reports stay readable next to the workers column.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
   `done` green badge, `blocked/err` red badge), all posts expanded by default,
   smart auto-scroll that pauses when scrolled up and resumes at bottom or via
