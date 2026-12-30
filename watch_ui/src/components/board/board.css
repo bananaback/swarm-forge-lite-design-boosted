@@ -532,6 +532,12 @@
   .compose-wrap {
     padding: 6px 8px;
   }
+  .compose-hint {
+    display: none;
+  }
+  .compose-row {
+    gap: 4px;
+  }
 }
 
 .board-older-wrap { display: flex; justify-content: center; padding: 4px 0 10px; }

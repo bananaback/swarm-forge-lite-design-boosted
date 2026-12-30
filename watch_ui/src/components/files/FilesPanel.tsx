@@ -89,6 +89,7 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
   const dirSigsRef = useRef<Map<string, string>>(initial?.dirSigs ?? new Map());
   const mountedRef = useRef(true);
   const tickCountRef = useRef(0);
+  const tickingRef = useRef(false);
   const toggleDirRef = useRef<(p: string) => Promise<void>>(async () => {});
   const openFileRef = useRef<(p: string, silent?: boolean) => Promise<unknown>>(async () => "none");
   const refreshAllRef = useRef<() => Promise<void>>(async () => {});
@@ -413,18 +414,26 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
   async function autoTick(): Promise<void> {
     if (!activeRef.current || !autoRef.current) return;
     if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-    const sel = treeRef.current.selected;
-    // Stat-only polling for the selected file every 2s; content is fetched only
-    // when mtimeMs/size changes (or the file returns after being removed).
-    const status: OpenStatus = sel ? await openFile(sel, true) : "none";
-    tickCountRef.current += 1;
-    // Stat-only policy: unchanged ticks with a selected file issue ZERO
-    // /api/files requests. Expanded/active dirs refresh only when the selected
-    // file changed or was removed (or toggled back); with no selection a
-    // throttled tree sweep runs every 8th tick (~16s).
-    const plan = planAutoTick({ status, hasSelection: !!sel, tick: tickCountRef.current });
-    if (plan.refreshDirs) {
-      await refreshDirs(true);
+    // In-flight guard: a slow stat/fetch must not let the next 2s interval tick
+    // overlap and duplicate requests.
+    if (tickingRef.current) return;
+    tickingRef.current = true;
+    try {
+      const sel = treeRef.current.selected;
+      // Stat-only polling for the selected file every 2s; content is fetched only
+      // when mtimeMs/size changes (or the file returns after being removed).
+      const status: OpenStatus = sel ? await openFile(sel, true) : "none";
+      tickCountRef.current += 1;
+      // Stat-only policy: unchanged ticks with a selected file issue ZERO
+      // /api/files requests. Expanded/active dirs refresh only when the selected
+      // file changed or was removed (or toggled back); with no selection a
+      // throttled tree sweep runs every 8th tick (~16s).
+      const plan = planAutoTick({ status, hasSelection: !!sel, tick: tickCountRef.current });
+      if (plan.refreshDirs) {
+        await refreshDirs(true);
+      }
+    } finally {
+      tickingRef.current = false;
     }
   }
   autoTickRef.current = autoTick;
@@ -523,6 +532,10 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
   const handleRefresh = useCallback((): void => {
     void refreshAllRef.current();
   }, []);
+
+  const handleCopyClick = useCallback((): void => {
+    void handleCopy();
+  }, [handleCopy]);
 
   // Stable handlers so FileTree's memo is effective when FilesPanel re-renders
   // for unrelated reasons (path input typing, viewer updates, auto ticks).
@@ -664,7 +677,7 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
           onToggleRaw={toggleRaw}
           onRefresh={handleRefresh}
           onToggleAuto={toggleAuto}
-          onCopy={() => void handleCopy()}
+          onCopy={handleCopyClick}
         />
       </div>
     </div>

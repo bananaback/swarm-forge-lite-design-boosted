@@ -250,14 +250,20 @@ export function App() {
 
   const handleSendPost = useCallback(async (channel: string, text: string): Promise<PostResponse> => {
     const state = watchStore.getState();
+    const epoch = state.epoch;
     const swarm = state.swarms?.activeSwarmId ?? state.swarmId ?? undefined;
     const res = await sendPost({ swarm, channel, text });
-    if (res && res.ok && res.post) {
+    // Drop a send response that lands after a swarm switch/reset: its seq
+    // belongs to the old swarm and must not be appended into the new board.
+    if (res && res.ok && res.post && watchStore.getEpoch() === epoch) {
       const latest = watchStore.getState();
-      watchStore.applyPosts({
-        headSeq: Math.max(latest.headSeq, res.post.seq),
-        posts: [res.post],
-      });
+      watchStore.applyPosts(
+        {
+          headSeq: Math.max(latest.headSeq, res.post.seq),
+          posts: [res.post],
+        },
+        epoch,
+      );
     }
     return res;
   }, []);

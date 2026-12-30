@@ -40,7 +40,7 @@ function renderInline(text: string, colorFor: (name: string) => string, keyPrefi
       nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith("@")) {
       const name = token.startsWith("@#") ? token.slice(2) : token.slice(1);
-      const color = token.startsWith("@#") ? "#a1a1aa" : colorFor(name.toLowerCase());
+      const color = token.startsWith("@#") ? "#a1a1aa" : colorFor(name);
       nodes.push(
         <span key={key} className="mention" style={{ color }}>
           {token}

@@ -33,7 +33,7 @@ export function mentionCandidates(workers: WorkerInfo[]): MentionItem[] {
 }
 
 export function commandCandidates(): MentionItem[] {
-  return [{ value: "room-update", kind: "command", hint: "start a room-improvement task (pings @atlas)" }];
+  return [{ value: "room-update", kind: "command", hint: "start a room-improvement task (pings @orion)" }];
 }
 
 export function fuzzyScore(query: string, text: string): number {

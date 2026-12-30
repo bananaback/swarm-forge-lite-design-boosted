@@ -688,18 +688,11 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     const existing = draft.workerDrafts.get(worker);
     const capped = all.length > maxEvents ? all.slice(-maxEvents) : all.slice();
     if (existing) {
-      const nextTotal = Math.max(existing.total, all.length);
-      if (jsonEqual(capped, existing.events)) {
-        if (nextTotal === existing.total) return; // identical reconnect: no version bump / no flush
-        existing.total = nextTotal;
-        existing.dirty = true;
-        draft.workerStreamsDirty = true;
-        markDirty();
-        scheduleFlush();
-        return;
-      }
+      // worker_init is authoritative for the stream tail and total; an
+      // identical reconnect is a no-op (no version bump, no flush).
+      if (jsonEqual(capped, existing.events) && existing.total === all.length) return;
       existing.events = capped;
-      existing.total = nextTotal;
+      existing.total = all.length;
       existing.dirty = true;
       draft.workerStreamsDirty = true;
       markDirty();

@@ -63,6 +63,9 @@ describe("App <-> StreamPanel live worker event wiring", () => {
       worker: "vera",
       events: [{ type: "text", text: "STALE-OLD-EPOCH" }],
     });
+    // Direct epoch-bound applyPosts (the path handleSendPost uses) must also
+    // drop a late response from the previous swarm.
+    watchStore.applyPosts({ headSeq: 99, posts: [makePost(99)] }, epochA);
     watchStore.flushNow();
 
     const stale = watchStore.getState();

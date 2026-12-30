@@ -8,7 +8,9 @@ import hmac
 import json
 import os
 import re
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -540,9 +542,11 @@ def _iso_mtime(st: os.stat_result) -> tuple[str, int]:
 
 
 def _file_browser_list(raw_path: str, roots: list[dict[str, str]], store: SwarmStore) -> tuple[int, dict[str, Any]]:
+    if not roots:
+        return 403, {"error": "no allowed roots"}
     target_raw = raw_path.strip()
     if not target_raw:
-        target = Path(roots[0]["path"]) if roots else Path.home()
+        target = Path(roots[0]["path"])
         target = target.resolve()
         if _file_denied(target, store):
             return 403, {"error": "path is restricted"}
@@ -914,6 +918,17 @@ def create_watch_server(
             chunk = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
             return self._sse_emit_bytes(chunk)
 
+        def _sse_client_gone(self) -> bool:
+            """Detect a closed SSE peer promptly instead of waiting for a ping."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                data = self.connection.recv(1, socket.MSG_PEEK)
+                return data == b""
+            except (OSError, ValueError):
+                return True
+
         def _handle_stream(self, qs: dict[str, list[str]]) -> None:
             swarm_id = (qs.get("swarm") or qs.get("id") or [None])[0] or watch_state.get_active_swarm_id() or ""
             worker = (qs.get("worker") or [""])[0]
@@ -950,6 +965,7 @@ def create_watch_server(
             self._sse_comp = (
                 zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if sse_gzip else None
             )
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-transform")
@@ -1009,14 +1025,23 @@ def create_watch_server(
                     if not self._sse_write("snapshot", empty_snap):
                         return
 
+            # Drop the parsed board payload as soon as it has been seeded/sent;
+            # otherwise it stays alive in this generator frame for the whole
+            # lifetime of every SSE connection (multi-MB RSS per idle stream).
+            initial = None
+
             if log_file is not None:
                 init_events, last_log_offset = watch_state.read_jsonl_tail(log_file, limit)
-                if not self._sse_write("worker_init", {"worker": worker, "events": init_events}):
+                sent_init = self._sse_write("worker_init", {"worker": worker, "events": init_events})
+                init_events = []
+                if not sent_init:
                     return
 
             last_ping = time.monotonic()
             while True:
                 time.sleep(0.25)
+                if self._sse_client_gone():
+                    return
                 # Check swarm JSON updates (skipped for events_only worker streams)
                 if events_only:
                     cur_sig = last_sig
@@ -1078,17 +1103,25 @@ def create_watch_server(
                             if not sent_reset_snapshot:
                                 if not self._sse_write("meta", meta_obj):
                                     return
+                        # Release parsed snapshot/delta locals before sleeping so
+                        # idle streams keep only their cursor bytes, not the board.
+                        snap = None
+                        meta_obj = None
+                        new_posts = []
 
                 # Check worker JSONL updates
                 if log_file is not None:
                     reset, events, new_offset = watch_state.read_jsonl_delta(log_file, last_log_offset)
                     last_log_offset = new_offset
                     if reset:
-                        if not self._sse_write("worker_init", {"worker": worker, "events": events}):
-                            return
+                        sent_delta = self._sse_write("worker_init", {"worker": worker, "events": events})
                     elif events:
-                        if not self._sse_write("worker_events", {"worker": worker, "events": events}):
-                            return
+                        sent_delta = self._sse_write("worker_events", {"worker": worker, "events": events})
+                    else:
+                        sent_delta = True
+                    events = []
+                    if not sent_delta:
+                        return
 
                 if time.monotonic() - last_ping >= 15.0:
                     last_ping = time.monotonic()

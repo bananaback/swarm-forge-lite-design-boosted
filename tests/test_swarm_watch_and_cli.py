@@ -1740,3 +1740,185 @@ def test_watch_snapshot_zero_worker_init_tail_limit(tmp_path: Path, monkeypatch)
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_watch_events_only_worker_stream(tmp_path: Path, monkeypatch):
+    """#1597: events_only=1 (alias worker_only=1) streams only worker_init/worker_events."""
+    import http.client
+    import select
+    import zlib
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Events Only Test", cwd=str(ws))
+    mgr.add(name="w1", brief="events only task")
+    sid = mgr.active_swarm_id
+    log_file = store.worker_log_path(sid, "w1")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        "\n".join(
+            json.dumps({"type": "status", "phase": "step_start", "seq": i, "ts": now_iso()})
+            for i in range(1, 71)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def read_event(resp):
+        ev = resp.readline().decode("utf-8").strip()
+        data = resp.readline().decode("utf-8").strip()
+        _ = resp.readline()
+        return ev, data
+
+    try:
+        # events_only=1: no snapshot, default 50-event worker_init, no board frames.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", f"/api/stream?swarm={sid}&worker=w1&events_only=1")
+        resp = conn.getresponse()
+        try:
+            assert resp.status == 200
+            assert "text/event-stream" in (resp.getheader("Content-Type") or "")
+            ev, data = read_event(resp)
+            assert ev == "event: worker_init", f"unexpected first event {ev!r}"
+            payload = json.loads(data[len("data: "):])
+            assert payload["worker"] == "w1"
+            assert len(payload["events"]) == 50
+            assert [e["seq"] for e in payload["events"]] == list(range(21, 71))
+
+            # Board post must NOT produce posts/meta/snapshot frames on events_only.
+            mgr.post_message(text="events-only ignores board post")
+            sock = getattr(getattr(resp.fp, "raw", None), "_sock", None) or conn.sock
+            assert sock is not None
+            unexpected: list[str] = []
+            deadline = time.monotonic() + 0.8
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([sock], [], [], max(0.0, deadline - time.monotonic()))
+                if not ready:
+                    break
+                line = resp.readline().decode("utf-8").strip()
+                if not line:
+                    break
+                if line in ("event: posts", "event: meta", "event: snapshot"):
+                    unexpected.append(line)
+            assert unexpected == [], f"events_only leaked board frames: {unexpected}"
+
+            # Worker log append still arrives as worker_events.
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({"type": "final", "seq": 71, "text": "events only live", "ts": now_iso()}) + "\n"
+                )
+            saw_worker_events = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                line = resp.readline().decode("utf-8").strip()
+                if line == "event: worker_events":
+                    data = resp.readline().decode("utf-8").strip()
+                    _ = resp.readline()
+                    we = json.loads(data[len("data: "):])
+                    assert we["worker"] == "w1"
+                    assert any(e.get("text") == "events only live" for e in we["events"])
+                    saw_worker_events = True
+                    break
+                assert line not in ("event: posts", "event: meta", "event: snapshot")
+            assert saw_worker_events is True
+        finally:
+            conn.close()
+
+        # Alias worker_only=1 + explicit limit=20.
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/stream?swarm={sid}&worker=w1&worker_only=1&limit=20",
+            timeout=5,
+        ) as sse:
+            assert sse.status == 200
+            ev = sse.readline().decode("utf-8").strip()
+            data = sse.readline().decode("utf-8").strip()
+            _ = sse.readline()
+            assert ev == "event: worker_init"
+            payload = json.loads(data[len("data: "):])
+            assert [e["seq"] for e in payload["events"]] == list(range(52, 72))
+
+        # events_only=1 + gzip: compressed stream, first decoded frame is worker_init only.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET",
+            f"/api/stream?swarm={sid}&worker=w1&events_only=1",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        resp = conn.getresponse()
+        try:
+            assert resp.status == 200
+            assert resp.getheader("Content-Encoding") == "gzip"
+            assert "Accept-Encoding" in (resp.getheader("Vary") or "")
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            text = b""
+            deadline = time.monotonic() + 5.0
+            while b"event: worker_init" not in text:
+                assert time.monotonic() < deadline
+                chunk = resp.read1(4096)
+                assert chunk
+                text += dec.decompress(chunk)
+            assert b"event: snapshot" not in text
+            assert b"event: worker_init" in text
+        finally:
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_sse_client_close_releases_handler_thread(tmp_path: Path, monkeypatch):
+    """#1633: closing an SSE client releases the handler thread promptly (no 15s linger)."""
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="SSE Close Test", cwd=str(ws))
+    mgr.add(name="w1", brief="sse close task")
+    sid = mgr.active_swarm_id
+    log_file = store.worker_log_path(sid, "w1")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        json.dumps({"type": "status", "phase": "turn_start", "ts": now_iso()}) + "\n",
+        encoding="utf-8",
+    )
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def wait_for_threads(target: int, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if threading.active_count() <= target:
+                return True
+            time.sleep(0.05)
+        return threading.active_count() <= target
+
+    try:
+        baseline = threading.active_count()
+        for path in (
+            f"/api/stream?swarm={sid}&worker=w1",
+            f"/api/stream?swarm={sid}&worker=w1&snapshot=0",
+            f"/api/stream?swarm={sid}&worker=w1&events_only=1",
+        ):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as sse:
+                assert sse.status == 200
+                first_ev = sse.readline().decode("utf-8").strip()
+                assert first_ev.startswith("event: ")
+                assert threading.active_count() > baseline
+            assert wait_for_threads(baseline), f"SSE handler thread lingered after closing {path}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

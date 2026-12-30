@@ -875,3 +875,125 @@ describe("workerHandlersFor (split-stream worker-only stream)", () => {
     expect(selectWorkerEvents(store.getState(), "knox").map((e) => e.text)).toEqual(["event 7"]);
   });
 });
+describe("vdom audit fixes (#1588)", () => {
+  it("resetSwarm resets activeChannel to * but keeps other UI prefs", () => {
+    const { store, flush } = manualStore();
+    store.applySnapshot(makeSwarm(3));
+    flush();
+    store.setActiveChannel("wave15");
+    store.setRightTab("files");
+    store.setWorkersShowKilled(true);
+    expect(store.getState().ui.activeChannel).toBe("wave15");
+    store.resetSwarm();
+    const ui = store.getState().ui;
+    expect(ui.activeChannel).toBe("*");
+    expect(ui.rightTab).toBe("files");
+    expect(ui.workersShowKilled).toBe(true);
+    expect(ui.rightPaneOpen).toBe(true);
+  });
+
+  it("validates activeChannel against new channels on snapshot (swarm switch)", () => {
+    const { store, flush } = manualStore();
+    const swarmA = makeSwarm(3, { channels: [{ name: "main" }, { name: "wave15" }] });
+    store.applySnapshot(swarmA);
+    flush();
+    store.setActiveChannel("wave15");
+    expect(selectVisiblePosts(store.getState())).toHaveLength(3);
+
+    // Swarm B lacks wave15 -> activeChannel resets to * so board isn't empty.
+    const swarmB = makeSwarm(4, {
+      id: "sw-b",
+      title: "B",
+      channels: [{ name: "main" }],
+      posts: [makePost(1, { channel: "main" }), makePost(2, { channel: "main" })],
+    });
+    store.applySnapshot(swarmB);
+    flush();
+    expect(store.getState().ui.activeChannel).toBe("*");
+    expect(selectVisiblePosts(store.getState())).toHaveLength(2);
+
+    // Swarm C has wave15 again: selecting wave15 then switching to a swarm that
+    // also has wave15 keeps the channel selection.
+    store.setActiveChannel("wave15");
+    store.applySnapshot(makeSwarm(2, { id: "sw-c", title: "C", channels: [{ name: "main" }, { name: "wave15" }] }));
+    flush();
+    expect(store.getState().ui.activeChannel).toBe("wave15");
+
+    // Missing channel in new snapshot resets to *.
+    store.applySnapshot(makeSwarm(1, { id: "sw-d", title: "D", channels: [{ name: "other" }] }));
+    flush();
+    expect(store.getState().ui.activeChannel).toBe("*");
+  });
+
+  it("keeps selector caches independent across store instances", () => {
+    const a = manualStore();
+    const b = manualStore();
+    a.store.applySnapshot(makeSwarm(4, { channels: [{ name: "main" }, { name: "wave15" }] }));
+    a.flush();
+    b.store.applySnapshot(makeSwarm(2, {
+      id: "sw-b",
+      channels: [{ name: "main" }],
+      posts: [makePost(1, { channel: "main" }), makePost(2, { channel: "main" })],
+      workers: [makeWorker("solo", { state: "working" })],
+    }));
+    b.flush();
+    a.store.setActiveChannel("wave15");
+    b.store.setActiveChannel("main");
+
+    const sa = a.store.getState();
+    const sb = b.store.getState();
+    const va1 = selectVisiblePosts(sa);
+    const vb1 = selectVisiblePosts(sb);
+    expect(va1).toHaveLength(4);
+    expect(vb1).toHaveLength(2);
+    // Alternating stores does not evict/mutate each other's memoized results.
+    expect(selectVisiblePosts(sa)).toBe(va1);
+    expect(selectVisiblePosts(sb)).toBe(vb1);
+    expect(selectVisiblePosts(sa)).toBe(va1);
+    expect(selectLiveWorkers(sa)).toBe(selectLiveWorkers(sa));
+    expect(selectLiveWorkers(sb).map((w) => w.name)).toEqual(["solo"]);
+    expect(selectSelectedWorkerInfo(sa)).toBe(selectSelectedWorkerInfo(sa));
+    expect(selectSelectedWorkerInfo(sb)?.name).toBe("solo");
+  });
+
+  it("applyWorkerInit on reconnect: identical init is a no-op; changed init replaces tail/total", () => {
+    const { store, flush, pending } = manualStore();
+    store.applySnapshot(makeSwarm(2));
+    flush();
+    store.applyWorkerInit({ worker: "knox", events: [workerEvent(0, "knox"), workerEvent(1, "knox")] });
+    flush();
+    const v1 = selectWorkerStream(store.getState(), "knox")?.version ?? 0;
+    const e1 = selectWorkerEvents(store.getState(), "knox");
+    expect(v1).toBe(1);
+    expect(selectWorkerStream(store.getState(), "knox")?.total).toBe(2);
+
+    // Reconnect delivers a byte-identical worker_init (new objects): no flush,
+    // no version bump, no new events array.
+    store.applyWorkerInit({
+      worker: "knox",
+      events: [workerEvent(0, "knox"), workerEvent(1, "knox")],
+    });
+    expect(pending()).toBe(0);
+    flush();
+    const s2 = store.getState();
+    expect(selectWorkerStream(s2, "knox")?.version).toBe(v1);
+    expect(selectWorkerStream(s2, "knox")?.total).toBe(2);
+    expect(selectWorkerEvents(s2, "knox")).toBe(e1);
+
+    // Grow the stream, then reconnect with the authoritative backend tail:
+    // events and total update with one version bump.
+    for (let i = 2; i < 6; i += 1) {
+      store.applyWorkerEvents({ worker: "knox", events: [workerEvent(i, "knox")] });
+    }
+    flush();
+    const s2b = store.getState();
+    expect(selectWorkerStream(s2b, "knox")?.total).toBe(6);
+    const v2 = selectWorkerStream(s2b, "knox")?.version ?? 0;
+    store.applyWorkerInit({ worker: "knox", events: [workerEvent(4, "knox"), workerEvent(5, "knox")] });
+    flush();
+    const s3 = store.getState();
+    expect(selectWorkerStream(s3, "knox")?.version).toBe(v2 + 1);
+    expect(selectWorkerStream(s3, "knox")?.total).toBe(2);
+    expect(selectWorkerEvents(s3, "knox").map((e) => e.text)).toEqual(["event 4", "event 5"]);
+  });
+});

@@ -360,12 +360,21 @@ export function streamUrl(opts: {
   worker?: string | null;
   limit?: number;
   snapshot?: boolean;
+  /**
+   * Request only worker_init/worker_events frames (no snapshot, no board
+   * posts/meta, no board polling). Defaults to true for explicit
+   * `snapshot: false` streams that name a worker; set false to keep board
+   * deltas on a snapshot=0 stream (legacy single-stream reconnect).
+   */
+  eventsOnly?: boolean;
 }): string {
+  const eventsOnly = opts.eventsOnly ?? (opts.snapshot === false && Boolean(opts.worker));
   const qs = queryString({
     swarm: opts.swarm ?? undefined,
     worker: opts.worker ?? undefined,
     limit: opts.limit,
     ...(opts.snapshot === false ? { snapshot: 0 } : {}),
+    ...(eventsOnly ? { events_only: 1 } : {}),
   });
   return `/api/stream${qs}`;
 }
@@ -460,7 +469,15 @@ export class WatchStream {
     if (this.closed) return;
     let es: EventSource;
     try {
-      es = this.factory()(streamUrl(this.opts));
+      es = this.factory()(
+        streamUrl({
+          ...this.opts,
+          // Only explicit snapshot-less streams (worker streams) opt into
+          // events_only; a legacy full stream temporarily downgraded to
+          // snapshot=0 for a worker change still needs posts/meta deltas.
+          eventsOnly: this.snapshotless && Boolean(this.opts.worker),
+        }),
+      );
     } catch (err) {
       this.opts.handlers.onStatus?.(false, err instanceof Error ? err.message : String(err));
       this.closed = true;
