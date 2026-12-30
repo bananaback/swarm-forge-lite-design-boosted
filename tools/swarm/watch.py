@@ -388,6 +388,11 @@ _HTML_TEMPLATE = """<!doctype html>
     border-radius: 8px; background: var(--surface); padding: 13px 16px;
   }
   .post.enter { animation: slideIn 0.2s cubic-bezier(0.16, 1, 0.3, 1); }
+  .post.welcome { background: linear-gradient(90deg, rgba(52,211,153,0.09), var(--surface) 58%); border-color: rgba(52,211,153,0.32); }
+  .prompt-toggle { display: inline-block; margin-top: 8px; background: transparent; border: 1px solid var(--border-hi); color: var(--text-2); border-radius: 5px; padding: 3px 7px; font-size: 10px; cursor: pointer; }
+  .prompt-toggle:hover { color: var(--text); background: var(--surface-hover); }
+  .prompt-toggle:disabled { opacity: 0.6; cursor: default; }
+  .prompt-body { margin: 6px 0 0; padding: 8px 10px; max-height: 340px; overflow: auto; background: var(--inset); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
   @keyframes slideIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
   .post-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 11.5px; color: var(--text-3); }
   .seq { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -584,11 +589,17 @@ function isOperatorPost(p) { return Boolean(state.swarm?.operator && p.from === 
 function isDonePost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[done]') || l.includes('[VERIFIED]'); }
 function isErrPost(p) { if (p.from === 'coordinator' || isOperatorPost(p)) return false; const l = (p.text||'').slice(0,140); return l.includes('[error]') || l.includes('[blocked]'); }
 function buildPostEl(p, animate) {
-  const color = agentColor(p.from); const el = document.createElement('article');
-  el.id = 'post-'+p.seq; el.className = 'post'+(animate?' enter':''); el.style.borderLeftColor = color;
+  const isWelcome = p.kind === 'welcome';
+  const color = isWelcome ? '#34d399' : agentColor(p.from);
+  const el = document.createElement('article');
+  el.id = 'post-'+p.seq; el.className = 'post'+(isWelcome?' welcome':'')+(animate?' enter':''); el.style.borderLeftColor = color;
   const role = authorRole(p.from);
   const roleHtml = role ? '<span class="author-role mono">'+esc(role)+'</span>' : '';
-  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span>'+roleHtml+'<span class="ch-tag">#'+esc(p.channel)+'</span>'+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>';
+  let promptUi = '';
+  if (isWelcome && p.welcome && p.welcome.worker) {
+    promptUi = '<button class="prompt-toggle mono" type="button" data-prompt-worker="'+esc(p.welcome.worker)+'" data-prompt-seq="'+p.seq+'">▸ initial prompt (only you can see this)</button><pre class="prompt-body" data-prompt-body="'+p.seq+'" hidden></pre>';
+  }
+  el.innerHTML = '<div class="post-head"><span class="seq mono">#'+p.seq+'</span><span class="author" style="color:'+color+'">'+esc(p.from)+'</span>'+roleHtml+'<span class="ch-tag">#'+esc(p.channel)+'</span>'+(isDonePost(p)?'<span class="done-badge">done</span>':'')+(isErrPost(p)?'<span class="err-badge">blocked/err</span>':'')+'<span style="margin-left:auto" class="mono">'+fmtTime(p.timestamp)+'</span></div><div class="post-body">'+renderMd(p.text)+'</div>'+promptUi;
   return el;
 }
 function updateInspectorHeader() {
@@ -938,6 +949,23 @@ composeInput.addEventListener('keydown', (e) => {
 });
 window.addEventListener('resize', autoGrowCompose);
 autoGrowCompose();
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('.prompt-toggle') : null;
+  if (!btn) return;
+  const seq = btn.dataset.promptSeq; const worker = btn.dataset.promptWorker || '';
+  const body = document.querySelector('[data-prompt-body="'+seq+'"]'); if (!body) return;
+  if (!body.hidden) { body.hidden = true; btn.textContent = '▸ initial prompt (only you can see this)'; return; }
+  if (body.dataset.loaded === '1') { body.hidden = false; btn.textContent = '▾ initial prompt (only you can see this)'; return; }
+  btn.disabled = true; btn.textContent = 'loading prompt…';
+  try {
+    const res = await fetch('/api/prompt?swarm='+encodeURIComponent(state.swarmId || '')+'&worker='+encodeURIComponent(worker));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.prompt) { btn.textContent = '▸ initial prompt unavailable'; return; }
+    body.textContent = data.prompt; body.dataset.loaded = '1'; body.hidden = false; btn.textContent = '▾ initial prompt (only you can see this)';
+  } catch (e) {
+    btn.textContent = '▸ initial prompt unavailable';
+  } finally { btn.disabled = false; }
+});
 function wireAutoScroll(scrollId, btnId, key) {
   const sc = $(scrollId); const btn = $(btnId);
   sc.addEventListener('scroll', () => { if (isNearBottom(sc)) { state[key]=true; btn.classList.remove('show'); } else { state[key]=false; btn.classList.add('show'); } });
@@ -1227,6 +1255,28 @@ def create_watch_server(
                     self._send_json(404, {"error": "Swarm not found"})
                 else:
                     self._send_json(200, data)
+                return
+
+            if route == "/api/prompt":
+                sid = (qs.get("swarm") or qs.get("id") or [None])[0] or watch_state.get_active_swarm_id() or ""
+                worker = (qs.get("worker") or [""])[0]
+                if not is_safe_id(sid) or not is_safe_id(worker):
+                    self._send_json(400, {"error": "Invalid params"})
+                    return
+                prompt_path = store.initial_prompt_path(sid, worker)
+                text = ""
+                try:
+                    if prompt_path.is_file():
+                        text = prompt_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                if not text:
+                    self._send_json(404, {"error": "No stored initial prompt for this worker"})
+                    return
+                # Operator-only surface: never embedded in board posts, wake
+                # packets, or ambient digests; the dashboard fetches it only when
+                # the operator expands a welcome post.
+                self._send_json(200, {"swarm": sid, "worker": worker, "prompt": text, "operatorOnly": True})
                 return
 
             if route == "/api/worker-log":

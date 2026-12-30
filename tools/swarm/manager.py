@@ -923,15 +923,6 @@ class SwarmManager:
                     if ch != DEFAULT_CHANNEL:
                         subscribe_channel(swarm["board"], ch, wname)
 
-                mention_prefix = f"@{wname} "
-                post = append_post(
-                    swarm["board"],
-                    from_name="coordinator",
-                    channel=post_channel,
-                    text=f"{mention_prefix}{wbrief}",
-                    worker_names=list(swarm["workers"].keys()),
-                    hop=0,
-                )
                 prompt = build_worker_initial_prompt(
                     worker_name=wname,
                     role=worker["role"],
@@ -946,6 +937,40 @@ class SwarmManager:
                     roster=self._active_roster(swarm, exclude_name=wname),
                     resource_summary=format_resource_board(ensure_resource_state(swarm)),
                 )
+                # The full initial prompt is operator-only: store it outside the
+                # board/swarm JSON and post only a short Discord-style welcome.
+                # Agents see the welcome; the prompt never enters the board feed,
+                # wake packets, or the ambient digest. The operator expands it
+                # from the welcome post in the dashboard (/api/prompt).
+                prompt_stored = False
+                try:
+                    prompt_file = self.store.initial_prompt_path(swarm["id"], wname)
+                    prompt_file.parent.mkdir(parents=True, exist_ok=True)
+                    prompt_file.write_text(prompt, encoding="utf-8")
+                    try:
+                        os.chmod(prompt_file, 0o600)
+                    except OSError:
+                        pass
+                    prompt_stored = True
+                except OSError:
+                    prompt_stored = False
+                role_part = f" — {worker['role']} —" if worker.get("role") else ""
+                welcome_text = f"Welcome **{wname}**{role_part} to the room! 👋"
+                post = append_post(
+                    swarm["board"],
+                    from_name="system",
+                    channel=post_channel,
+                    text=welcome_text,
+                    worker_names=list(swarm["workers"].keys()),
+                    hop=0,
+                )
+                post["kind"] = "welcome"
+                post["welcome"] = {
+                    "worker": wname,
+                    "role": worker.get("role") or "",
+                    "model": worker.get("model") or "",
+                    "promptStored": prompt_stored,
+                }
                 self._wake_worker_locked(
                     swarm,
                     worker,
@@ -965,6 +990,8 @@ class SwarmManager:
                         **({"project": worker["project"]} if worker.get("project") else {}),
                         **({"branch": ws["branch"]} if ws["branch"] else {}),
                         "briefSeq": post["seq"],
+                        "welcomeSeq": post["seq"],
+                        "initialPromptStored": prompt_stored,
                         "channels": self._worker_channels(swarm, wname),
                     }
                 )

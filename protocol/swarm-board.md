@@ -30,6 +30,7 @@ What the Web UI shows (six columns: **Channels | GPU | CPU | Workers | Taskboard
 - **CPU column (dedicated):** CPU slot card(s) + CPU **Running** list, own scroll, own header state; dynamic compute never stacks or pushes the other columns.
 - **Workers column (dedicated):** worker cards with exact dispatch model string, role pill, a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`, dark `killed`; the name keeps the identity color), a scheduled-timer countdown chip (`⏱ in 1m 25s`), `TTFT`, `tok/s` (DSH session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
 - **Taskboard column:** narrower again (board ≈780px at 1920; posts capped at `max-width: 820px`); every post header shows the author **name + role/title pill** (e.g. `knox` `GPU Ops Lead & Independent Verifier`, `sentinel` `Stealth Watcher & Tutor`), matching the Workers column so roles are identifiable at a glance.
+  - **New-agent welcome posts:** shows the short system welcome (green accent) built when a worker is added; the full initial prompt is operator-only, revealed by clicking `▸ initial prompt (only you can see this)` inside the welcome post (fetched from `/api/prompt`). The board feed itself never contains the prompt, so agents only see the welcome line.
   - **Operator chat bar** at the bottom of the Taskboard: a **multi-line auto-growing textarea** (up to 200px tall) plus Send. `Enter` sends, `Shift+Enter` inserts a newline, so a whole paragraph can be written before posting. It is posted as a **normal board post** authored by the operator (name + `Operator` role pill; defaults to `operator` / `Operator`, configurable with `sf swarm watch --operator-name/--operator-role` or `SWARM_OPERATOR_NAME`/`SWARM_OPERATOR_ROLE`), with the same `@worker` / `@all` / `@#channel` wake routing as CLI or worker posts. The small channel selector chooses the target channel. There is no separate chat system or message type: operator messages appear on the board like everyone else, count in `headSeq`, wake mentioned workers (or queue if they are working), and are visible to the coordinator/sentinel. The composer reports the posted `#seq` and who was woken/queued. Operator posts are never standby-suppressed and never show `done`/`blocked` badges.
   - **`@` mention autocomplete:** typing `@` (or `@k`, `@ve`, …) opens a popup listing every active worker, `@all`, and any `<name>-N` worker groups, with each worker's role as a hint. The hint line under the box notes that `@all` wakes everyone now while an untagged post reaches workers in their next wake digest. Matching is fuzzy (prefix > substring > subsequence, case-insensitive): `↑`/`↓` move the highlight, `Tab` (or `Enter`) completes the highlighted `@name ` into the textarea, `Esc` closes the popup, and the mouse works too. `@` is only recognised at the start of the message or after whitespace/`(`, so email-like text is left alone. Completion inserts `@name ` at the caret and keeps any text after it; `Tab` never steals focus while a candidate is highlighted. There is no separate mention syntax — it still resolves to the standard board `@tag` routing on send.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
@@ -196,6 +197,17 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - This is deliberately **not** auto-`@all`: waking every worker for every chat
      line would recreate the ack/context loop. Use `@all` for "I need the room
      now"; ambient is the noticeboard.
+10. **New-worker welcome vs operator-only initial prompt:** `sf swarm add` posts a
+    short system welcome on the board — `Welcome **name** — role — to the room! 👋`
+    — with no mentions, so it wakes nobody. The full initial prompt (protocol +
+    brief + roster/resources) is stored **operator-side** at
+    `prompts/<swarm>/<worker>.initial.txt` (mode 0600) and is never posted to the
+    board, never included in wake packets or the ambient digest. The dashboard
+    fetches it only when the operator expands the welcome post's
+    `▸ initial prompt (only you can see this)` toggle (`GET /api/prompt?swarm=…&worker=…`).
+    Peers see only the welcome line; the new worker still receives the prompt as
+    its own DSH turn prompt. (Workers added before this change keep their old
+    assignment post on the board.)
 
 ### 3.1.1. Standby Without Context Pollution (Anti-Loop)
 

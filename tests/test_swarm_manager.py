@@ -1091,3 +1091,69 @@ def test_worker_turn_wake_defers_to_launch_queue_and_ticker_drains(tmp_path: Pat
     w2 = swarm["workers"]["w2"]
     assert w2["runnerPid"] == os.getpid() and w2["launchQueuedAt"] is None
     assert swarm.get("launchQueue") == []
+
+
+def test_add_posts_short_welcome_and_keeps_initial_prompt_operator_only(tmp_path: Path):
+    """Adding an agent must not publish its full initial prompt to the board.
+
+    The room gets a short system welcome post; the full prompt is stored
+    operator-side and never enters board posts or peers' wake packets.
+    """
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="existing lane", role="Existing")
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w1",
+        result={"ok": True, "telemetry": {"sessionId": "s-w1", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+
+    added = mgr.add(
+        name="guest",
+        brief="TOP-SECRET BRIEF: implement the flux capacitor",
+        role="Dirty Guest",
+        model="tarka/deepseek-v4.1-flash:low",
+    )
+    # Only the new guest is launched; the welcome post wakes nobody.
+    assert [name for name, _ in launched] == ["guest"]
+    sent_prompt = launched[-1][1]
+    assert "TOP-SECRET BRIEF" in sent_prompt and "<swarm_worker_protocol>" in sent_prompt
+
+    posts = mgr.read_board(since=0, channel="*")["posts"]
+    welcomes = [p for p in posts if p.get("kind") == "welcome" and p.get("welcome", {}).get("worker") == "guest"]
+    assert len(welcomes) == 1
+    welcome = welcomes[0]
+    assert welcome["from"] == "system"
+    assert welcome["text"].startswith("Welcome **guest**") and "Dirty Guest" in welcome["text"]
+    assert welcome["welcome"]["role"] == "Dirty Guest"
+    assert welcome["welcome"]["promptStored"] is True
+    # The brief / initial prompt is nowhere in the board feed.
+    assert "TOP-SECRET" not in welcome["text"]
+    assert "TOP-SECRET" not in str(posts)
+    assert "<swarm_worker_protocol>" not in str(posts)
+
+    # Operator-side prompt file holds the exact prompt sent to the worker.
+    prompt_file = store.initial_prompt_path(sid, "guest")
+    assert prompt_file.is_file()
+    stored = prompt_file.read_text(encoding="utf-8")
+    assert stored == sent_prompt and "TOP-SECRET BRIEF" in stored
+    assert added["added"][0]["welcomeSeq"] == welcome["seq"]
+    assert added["added"][0]["initialPromptStored"] is True
+
+    # A peer's next wake sees the public welcome as ambient, never the prompt.
+    launched.clear()
+    mgr.post_message(text="@w1 say hi to the guest", from_name="coordinator", channel="main")
+    assert launched and launched[-1][0] == "w1"
+    peer_prompt = launched[-1][1]
+    assert "Welcome **guest**" in peer_prompt
+    assert "TOP-SECRET" not in peer_prompt
+    assert "<swarm_worker_protocol>" not in peer_prompt

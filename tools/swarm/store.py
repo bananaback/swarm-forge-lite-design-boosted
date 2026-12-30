@@ -111,6 +111,7 @@ class SwarmStore:
         self.worktrees_dir = self.home_dir / "worktrees"
         self.logs_dir = self.home_dir / "logs"
         self.runs_dir = self.home_dir / "runs"
+        self.prompts_dir = self.home_dir / "prompts"
         self.state_path = self.home_dir / "state.json"
         self.lock_path = self.home_dir / ".lock"
         self._thread_lock = threading.RLock()
@@ -121,6 +122,7 @@ class SwarmStore:
             self.worktrees_dir,
             self.logs_dir,
             self.runs_dir,
+            self.prompts_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -170,6 +172,16 @@ class SwarmStore:
 
     def run_payload_path(self, run_id: str) -> Path:
         return self.runs_dir / f"{run_id}.json"
+
+    def initial_prompt_path(self, swarm_id: str, worker_name: str) -> Path:
+        """Operator-side storage for a worker's full initial prompt.
+
+        Deliberately outside the board/swarm JSON: the prompt is not a board
+        post and never enters wake packets or the ambient digest. The dashboard
+        reads it explicitly via /api/prompt when the operator expands a welcome
+        post.
+        """
+        return self.prompts_dir / str(swarm_id) / f"{worker_name}.initial.txt"
 
     def write_run_payload(self, run_id: str, payload: dict[str, Any]) -> Path:
         path = self.run_payload_path(run_id)

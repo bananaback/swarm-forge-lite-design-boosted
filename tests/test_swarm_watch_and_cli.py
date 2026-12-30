@@ -384,3 +384,50 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path):
+    """The dashboard can fetch the initial prompt; the board feed never carries it."""
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    sid = mgr.active_swarm_id
+    mgr.add(
+        name="guest",
+        brief="TOP-SECRET WELCOME PROMPT BODY",
+        role="The Monster",
+        model="tarka/deepseek-v4.1-flash:low",
+    )
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            assert "prompt-toggle" in html and "prompt-body" in html
+            assert "/api/prompt" in html and "only you can see this" in html
+
+        with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
+            snap = json.loads(resp.read())
+            welcomes = [p for p in snap["posts"] if p.get("kind") == "welcome"]
+            assert len(welcomes) == 1
+            assert welcomes[0]["from"] == "system" and welcomes[0]["welcome"]["worker"] == "guest"
+            # Prompt text is not in the dashboard's board snapshot either.
+            assert "TOP-SECRET WELCOME PROMPT BODY" not in json.dumps(snap)
+
+        with urllib.request.urlopen(f"{base}/api/prompt?swarm={sid}&worker=guest", timeout=5) as resp:
+            data = json.loads(resp.read())
+            assert data["operatorOnly"] is True
+            assert data["worker"] == "guest"
+            assert "TOP-SECRET WELCOME PROMPT BODY" in data["prompt"]
+            assert "<swarm_worker_protocol>" in data["prompt"]
+
+        try:
+            urllib.request.urlopen(f"{base}/api/prompt?swarm={sid}&worker=nobody", timeout=5)
+            raise AssertionError("expected 404 for unknown worker prompt")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
