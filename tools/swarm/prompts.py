@@ -17,7 +17,7 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "- ONLY workers you @mention (or @group, @#<channel> subscribers, or @all) receive your message and wake up.",
         "- @coordinator always sees every board post automatically — do NOT CC @coordinator on routine peer discussions.",
         "- WHO IS IN THE ROOM: <swarm_roster> lists active peers and what they are running; `$SWARM_CLI swarm roster` (or `$SWARM_CLI swarm status`) shows the live room, and `$SWARM_CLI swarm read --since <seq>` shows the board mid-turn.",
-        "- A stealth `sentinel` watches worker state and the Compute Board and may post `[sentinel][alert|tutor]`: treat tutor advice as coordination input and fix the cause (stop sleep-poll loops; detach long jobs with `$KJ bg`/bounded log tails; post milestones; split long turns).",
+        "- A watcher worker named `sentinel` (in the room) may post `[sentinel][alert|tutor]`; treat its tutor advice as coordination input and fix the cause (stop sleep-poll loops; detach long jobs with `$KJ bg`/bounded log tails; post milestones; split long turns).",
         "- Address recipients with @mentions:",
         "  * @coordinator [done] <concise summary>   — when your assigned task is finished (include files changed and test output).",
         "  * @coordinator [blocked] <reason>         — if you are blocked or need a decision.",

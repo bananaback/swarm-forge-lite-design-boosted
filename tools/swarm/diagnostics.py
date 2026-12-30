@@ -117,23 +117,6 @@ def _read_events_tail(path: Path) -> list[dict[str, Any]]:
     return events
 
 
-def alerts_log_path(store: SwarmStore, swarm_id: str) -> Path:
-    return store.logs_dir / swarm_id / "alerts.jsonl"
-
-
-def _read_alerts(store: SwarmStore, swarm_id: str) -> list[dict[str, Any]]:
-    text = _tail_text(alerts_log_path(store, swarm_id), _TAIL_BYTES)
-    out: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec, dict):
-            out.append(rec)
-    return out
-
-
 def _read_failures(store: SwarmStore, swarm_id: str) -> list[dict[str, Any]]:
     path = failure_log_path(store, swarm_id)
     text = _tail_text(path, _TAIL_BYTES)
@@ -336,21 +319,6 @@ def diagnose_swarm(
             }
         )
 
-    # Sentinel findings (historical/contextual, not current alarms by themselves).
-    for rec in _read_alerts(store, sid)[-5:]:
-        if worker is not None and rec.get("worker") not in {worker, "*", ""}:
-            continue
-        issues.append(
-            {
-                "severity": "warn",
-                "kind": "sentinel_alert",
-                "worker": str(rec.get("worker") or ""),
-                "summary": f"{rec.get('kind')}: {str(rec.get('summary') or '')[:300]}",
-                "ts": rec.get("ts"),
-                "paths": [str(alerts_log_path(store, sid))],
-            }
-        )
-
     fatal = any(item.get("severity") == "error" for item in issues)
     return {
         "swarmId": sid,
@@ -364,7 +332,6 @@ def diagnose_swarm(
             "swarmState": str(store.swarm_path(sid)),
             "logsDir": str(store.logs_dir / sid),
             "failureLog": str(failure_log_path(store, sid)),
-            "alertsLog": str(alerts_log_path(store, sid)),
             "archiveDir": str(store.home_dir / "archive" / sid),
         },
     }
@@ -377,7 +344,6 @@ def format_diagnosis_text(report: dict[str, Any]) -> str:
         f"  state: {report['paths']['swarmState']}",
         f"  logs:  {report['paths']['logsDir']}",
         f"  failures: {report['paths']['failureLog']}",
-        f"  alerts:   {report['paths'].get('alertsLog')}",
         f"  archive:  {report['paths']['archiveDir']}",
     ]
     issues = report.get("issues") or []

@@ -7,6 +7,8 @@ import stat
 import subprocess
 import sys
 import time
+
+import pytest
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[1]
@@ -171,6 +173,39 @@ def test_wake_clears_stale_worker_metrics(tmp_path: Path):
     assert internal["workers"]["w1"]["ttftMs"] is None
     assert internal["workers"]["w1"]["tokPerSec"] is None
     assert internal["workers"]["w1"]["dshStats"] is None
+
+
+def test_tick_wakes_watcher_and_skips_busy(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="sentinel", brief="watch the room", role="Watcher")
+    before = len(launched)
+    busy = mgr.tick("sentinel", channel="main")
+    assert busy["skipped"] is True and busy["woken"] == [] and len(launched) == before
+
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="sentinel",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "no issues"}},
+        incoming_hop=0,
+    )
+    launched.clear()
+    woke = mgr.tick("sentinel", channel="main")
+    assert woke["skipped"] is False and woke["woken"] == ["sentinel"] and launched == ["sentinel"]
+    posts = mgr.read_board(since=0, channel="*")["posts"]
+    assert any(
+        p["from"] == "coordinator" and p["text"].startswith("@sentinel [tick]")
+        for p in posts
+    )
+    with pytest.raises(ValueError):
+        mgr.tick("nobody")
 
 
 def test_manager_lifecycle_hop_limit_pending_wake_and_switch_model(tmp_path: Path):

@@ -307,61 +307,50 @@ may contain sensitive tool output.
 prompt/workflow), add a regression test, and push both the fix and the relevant
 archive. Do not silently retry without recording what changed.
 
-## 5. Sentinel Watcher (Stealth Supervisor)
+## 5. Watcher Worker (`sentinel`, LLM Agent in the Room)
 
-A **stealth sentinel** watches the swarm without joining it: it never appears in
-`<swarm_roster>`, never takes a worktree or a board seat. It only observes
-worker state, event logs, the task board and the Compute Board, then posts
-alerts/coaching and records them.
+The watcher is **not a special daemon or rule engine** — it is a normal swarm
+worker named `sentinel` with its own DSH/LLM session, sitting in the room like
+any other agent. It uses its LLM judgment, reads the same board/status/logs, and
+posts on the board. A tiny ticker wakes it periodically.
 
 ```sh
-# one daemon per active swarm (background, not a worker)
-nohup python3 tools/sf.py swarm sentinel --channel wave15 --interval 15 \
-  > tmp/wave15/sentinel.log 2>&1 &
-python3 tools/sf.py swarm sentinel --once [--post] [--json]   # single scan
-python3 tools/sf.py swarm alerts [--tail 20] [--json]         # alert history
+# 1) add the watcher worker (read-only in spirit; isolated worktree so it cannot touch main)
+python3 tools/sf.py swarm add sentinel --role "Stealth Watcher & Tutor" \
+  --model <provider>/<model>:<effort> --workspace share --channel wave15 \
+  --brief "$(cat templates/sentinel-brief.md)"
+
+# 2) wake it every ~90-120s (skips while it is still working; no rule logic)
+nohup python3 tools/sf.py swarm ticker --worker sentinel --interval 90 --channel wave15 \
+  > tmp/wave15/ticker.log 2>&1 &
+
+# manual nudge / one-shot
+python3 tools/sf.py swarm post "@sentinel [tick] review the room" --channel wave15
+python3 tools/sf.py swarm ticker --worker sentinel --once --channel wave15
 ```
 
-### 5.1 What it spots (defaults, all overridable)
+- **Ticker** is the only extra piece: it posts `@sentinel [tick] <review prompt>`
+  when the watcher is not `working` (or `--include-busy` to queue instead). It
+  has no detectors and no LLM calls; it just keeps the watcher awake.
+- **Watcher brief** ([templates/sentinel-brief.md](../templates/sentinel-brief.md))
+  tells it what to inspect (`swarm status/roster/resource list/read/logs/diagnose`
+  + raw log files), what counts as a problem (stalled, long blocking command,
+  `sleep + $KJ` polling loops, silent/off-track/duplicate work, error loops,
+  worker down, stale GPU hold, GPU queue starvation, ack loops) vs benign long
+  GPU jobs, and how to respond.
+- **Communication is just board posts:** `@<worker> [sentinel][tutor] ...` to
+  coach the worker (standard mention wake / queued wake), `@coordinator
+  [sentinel][warn|alert] ...` for decisions, and evidence (command, elapsed,
+  log path). No `@all`, no ack/echo, no repeats within ~5 minutes.
+- **Dashboard:** the watcher appears in the Workers column (amber identity color)
+  and its tutor/alert posts appear on the Taskboard; no separate alert ledger or
+  panel is needed. If the watcher itself goes quiet or errors, `sf swarm diagnose`
+  and the worker logs catch it like any other worker.
+- **Orchestrator loop:** the watcher flags → coordinator runs `sf swarm diagnose`
+  → reads the listed logs → fixes tooling/prompt/workflow → adds a regression
+  test → pushes.
 
-| Kind | Trigger | Action |
-|---|---|---|
-| `polling_loop` | 3 similar `sleep + $KJ ...` poll commands in 600s | tutor: stop sleep-poll loops; `$KJ bg` once + bounded `$KJ logs`, or end turn |
-| `long_command` | an in-flight command runs ≥90s | tutor: detach with `$KJ bg`/`setsid nohup`, bounded tail |
-| `stalled` | worker `working` but event log unchanged ≥150s | tutor: cancel blocking tool, retry bounded, or end turn + status |
-| `silent_worker` | `working` ≥300s with no board post | tutor: post a milestone/blocker (`$SWARM_CLI swarm post`) |
-| `long_turn` | turn ≥420s (of 600s cap) | tutor: post progress, split next turn |
-| `pending_wake` | queued mention pending ≥120s while working | tutor: finish step soon so wake is delivered |
-| `worker_down` | state `stopped/error` + `lastError` | error alert + tutor: read `sf swarm diagnose`, fix before retry |
-| `stale_gpu_hold` | GPU `autoHeld` ≥45s with no GPU activity | **auto-release** that auto-hold + alert/tutor (explicit holds untouched) |
-| `gpu_queue_starvation` | GPU free ≥60s while queue non-empty | alert; optional `--auto-grant` grants+wakes queue head |
-| `chatter_loop` | ≥8 worker posts in 120s, avg <300 chars | warn coordinator: possible ack/echo loop, stop acks |
-
-`--no-wake` posts coordinator alerts without `@worker` tutor wakes;
-`--no-auto-release` disables stale auto-hold release; `--auto-grant` lets the
-sentinel act as orchestrator for GPU starvation. Per-(worker,kind) cooldown
-240s, tutor cooldown 300s, max 4 alerts/worker/scan, 12 total.
-
-### 5.2 How it communicates
-
-- **Board:** `@coordinator [sentinel][alert|warn] <kind> @worker: <summary> —
-  evidence: ...` plus, when allowed, `@worker [sentinel][tutor] <how to unblock>`.
-  Coordinator sees every post; the worker is woken (or gets a queued wake).
-- **Alert ledger:** `logs/<swarm>/alerts.jsonl` (archived by `export`).
-- **CLI:** `sf swarm alerts [--tail N] [--json]`.
-- **Dashboard:** the left column has a **Sentinel** section (latest alerts,
-  severity-colored), and sentinel posts appear on the Taskboard under the amber
-  `sentinel` author; `GET /api/alerts?swarm=<id>&tail=<n>`.
-- **Diagnosis:** `sf swarm diagnose` lists recent sentinel alerts as `warn`
-  `sentinel_alert` issues and prints the alerts log path.
-
-### 5.3 Orchestrator loop
-
-When the sentinel fires: read the alert → `sf swarm diagnose` → open the listed
-files (`events`, `runner`, `prompts`, `alerts`) → fix the root cause in
-tooling/prompt/workflow → add a regression test → push. The sentinel is how the
-coordinator hears about a worker going the wrong way **before** the turn cap.
-
+## 6. Branch Integration & Zero-Leak Hygiene
 ## 6. Branch Integration & Zero-Leak Hygiene
 
 - **Native `--wb` workers:** `sf swarm kill <name>` stops the runner and

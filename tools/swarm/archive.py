@@ -118,9 +118,8 @@ def archive_swarm(
         {"path": "diagnostics.json", "bytes": (dest / "diagnostics.json").stat().st_size}
     )
 
-    # Failure ledger + sentinel alerts.
+    # Failure ledger.
     _copy(failure_log_path(store, sid), dest / "failures.jsonl", files, dest)
-    _copy(store.logs_dir / sid / "alerts.jsonl", dest / "alerts.jsonl", files, dest)
 
     # Per-worker logs.
     dsh_home_path = Path(dsh_home).expanduser() if dsh_home else Path(

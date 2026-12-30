@@ -63,7 +63,7 @@ from swarm.store import SwarmStore, is_pid_alive, normalize_stale_workers, now_i
 from swarm.workspace import cleanup_workspace, prepare_workspace
 
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
-RESERVED_NAMES = frozenset({"all", "coordinator", "sentinel", "system"})
+RESERVED_NAMES = frozenset({"all", "coordinator", "system"})
 DEFAULT_MAX_HOPS = 12
 AGENT_CALLSIGNS = (
     "knox",
@@ -1404,28 +1404,46 @@ class SwarmManager:
             include_session=include_session,
         )
 
-    def alerts(self, *, tail: int = 20) -> dict[str, Any]:
+    def tick(
+        self,
+        worker: str = "sentinel",
+        *,
+        channel: str = "main",
+        message: str | None = None,
+        skip_if_working: bool = True,
+    ) -> dict[str, Any]:
+        """Wake a watcher worker with an ``@worker [tick]`` mention (no-op if busy)."""
         with self.store.locked():
-            sid = self.active_swarm_id
-            if not sid:
-                raise ValueError("No active swarm id")
-            path = self.store.logs_dir / str(sid) / "alerts.jsonl"
-            items: list[dict[str, Any]] = []
-            if path.is_file():
-                try:
-                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                    for line in lines[-max(1, int(tail)) :]:
-                        if not line.strip():
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(record, dict):
-                            items.append(record)
-                except OSError:
-                    pass
-            return {"swarmId": sid, "path": str(path), "alerts": items}
+            swarm = self._load_locked()
+            target = swarm.get("workers", {}).get(worker)
+            if not target:
+                raise ValueError(f'Unknown worker "{worker}"')
+            if skip_if_working and target.get("state") == "working":
+                return {
+                    "swarmId": swarm["id"],
+                    "worker": worker,
+                    "skipped": True,
+                    "reason": "working",
+                    "woken": [],
+                    "queued": [],
+                }
+        text = (
+            message
+            or (
+                f"@{worker} [tick] Review the room now: worker states, running commands, "
+                "GPU/CPU board, recent board posts, and worker logs for hangs / poll loops / "
+                "wrong direction. Tutor stuck workers and alert @coordinator; end with a one-line status."
+            )
+        )
+        res = self.post_message(text=text, from_name="coordinator", channel=channel, hop=0)
+        return {
+            "swarmId": res["swarmId"],
+            "worker": worker,
+            "skipped": False,
+            "woken": res["woken"],
+            "queued": res["queued"],
+            "post": res["post"],
+        }
 
     def roster(self) -> dict[str, Any]:
         with self.store.locked():

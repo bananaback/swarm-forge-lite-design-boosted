@@ -13,6 +13,7 @@ import difflib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,6 @@ import packconfig
 from swarm.board import DEFAULT_CHANNEL, format_post_line
 from swarm.diagnostics import format_diagnosis_text
 from swarm.manager import SwarmManager
-from swarm.sentinel import Sentinel, format_alerts
 from swarm.store import SwarmStore, default_swarm_home
 from swarm.watch import serve_watch
 
@@ -49,8 +49,7 @@ SUBCOMMANDS = (
     "diagnose",
     "export",
     "archive",
-    "sentinel",
-    "alerts",
+    "ticker",
     "watch",
 )
 
@@ -242,29 +241,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("--no-session", action="store_true", help="skip copying DSH session .zstd logs")
     p_archive.add_argument("--json", action="store_true")
 
-    p_sentinel = sub.add_parser(
-        "sentinel", help="stealth watcher: detect stuck/looping/off-track workers and coach them"
+    p_ticker = sub.add_parser(
+        "ticker", help="periodically wake a watcher worker (e.g. sentinel) with an @worker [tick] mention"
     )
-    p_sentinel.add_argument("--interval", type=float, default=15.0, help="scan interval seconds")
-    p_sentinel.add_argument("--once", action="store_true", help="scan once and exit")
-    p_sentinel.add_argument("--post", action="store_true", help="with --once, also post alerts to the board")
-    p_sentinel.add_argument("--channel", default=os.environ.get("SWARM_SENTINEL_CHANNEL") or "main")
-    p_sentinel.add_argument("--stall-seconds", type=float, default=150.0)
-    p_sentinel.add_argument("--long-command-seconds", type=float, default=90.0)
-    p_sentinel.add_argument("--silence-seconds", type=float, default=300.0)
-    p_sentinel.add_argument("--long-turn-seconds", type=float, default=420.0)
-    p_sentinel.add_argument("--poll-repeat", type=int, default=3)
-    p_sentinel.add_argument("--poll-window-seconds", type=float, default=600.0)
-    p_sentinel.add_argument("--cooldown", type=float, default=240.0)
-    p_sentinel.add_argument("--tutor-cooldown", type=float, default=300.0)
-    p_sentinel.add_argument("--no-wake", action="store_true", help="alert coordinator only, no @worker tutor wake")
-    p_sentinel.add_argument("--no-auto-release", action="store_true", help="do not auto-release stale GPU auto-holds")
-    p_sentinel.add_argument("--auto-grant", action="store_true", help="auto-grant queued GPU head when starvation detected")
-    p_sentinel.add_argument("--json", action="store_true")
-
-    p_alerts = sub.add_parser("alerts", help="show sentinel alerts for a swarm")
-    p_alerts.add_argument("--tail", type=int, default=20)
-    p_alerts.add_argument("--json", action="store_true")
+    p_ticker.add_argument("--worker", default="sentinel", help="watcher worker name (default: sentinel)")
+    p_ticker.add_argument("--interval", type=float, default=120.0, help="tick interval seconds")
+    p_ticker.add_argument("--channel", default=os.environ.get("SWARM_TICK_CHANNEL") or "main")
+    p_ticker.add_argument("--message", default="", help="override the tick message")
+    p_ticker.add_argument("--once", action="store_true", help="tick once and exit")
+    p_ticker.add_argument("--include-busy", action="store_true", help="tick even while the watcher is working")
+    p_ticker.add_argument("--json", action="store_true")
 
     p_watch = sub.add_parser("watch", help="start the live SSE Task Board Web UI server")
     p_watch.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
@@ -403,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     dsh_home = Path(args.dsh_home).expanduser() if args.dsh_home else None
-    read_only_swarm_cmds = {"swarms", "diagnose", "export", "archive", "reset", "sentinel", "alerts"}
+    read_only_swarm_cmds = {"swarms", "diagnose", "export", "archive", "reset", "ticker"}
     try:
         mgr = SwarmManager(
             store,
@@ -555,44 +541,39 @@ def main(argv: list[str] | None = None) -> int:
                     lines.append(f"      archive: {item['archivePath']}")
             return _emit(res, as_json=args.json, text="\n".join(lines))
 
-        if args.command == "alerts":
-            res = mgr.alerts(tail=args.tail)
-            lines = [f"alerts for {res['swarmId']} ({len(res['alerts'])}) — {res['path']}"]
-            for a in res["alerts"]:
-                lines.append(
-                    f"  - {a.get('ts','')[-13:]} [{a.get('severity')}] {a.get('kind')} @{a.get('worker')}: {a.get('summary')}"
+        if args.command == "ticker":
+            def _tick_once() -> dict[str, Any]:
+                return mgr.tick(
+                    args.worker,
+                    channel=args.channel,
+                    message=args.message or None,
+                    skip_if_working=not args.include_busy,
                 )
-            return _emit(res, as_json=args.json, text="\n".join(lines))
 
-        if args.command == "sentinel":
-            sentinel = Sentinel(
-                store,
-                swarm_id=args.swarm or None,
-                manager=mgr,
-                channel=args.channel,
-                interval=args.interval,
-                stall_seconds=args.stall_seconds,
-                long_command_seconds=args.long_command_seconds,
-                silence_seconds=args.silence_seconds,
-                long_turn_seconds=args.long_turn_seconds,
-                poll_repeat=args.poll_repeat,
-                poll_window_seconds=args.poll_window_seconds,
-                cooldown_seconds=args.cooldown,
-                tutor_cooldown_seconds=args.tutor_cooldown,
-                wake_workers=not args.no_wake,
-                auto_release_holds=not args.no_auto_release,
-                auto_grant=args.auto_grant,
-                post_alerts=(not args.once) or args.post,
-            )
             if args.once:
-                alerts = sentinel.step()
-                return _emit(
-                    {"swarmId": sentinel.swarm_id, "alerts": alerts},
-                    as_json=args.json,
-                    text=format_alerts(alerts),
-                )
-            sentinel.run_forever()
-            return 0
+                res = _tick_once()
+                if res.get("skipped"):
+                    txt = f"ticker: @{args.worker} still working — skipped"
+                else:
+                    txt = (
+                        f"ticker: woke @{args.worker} (post #{res.get('post', {}).get('seq')} "
+                        f"woken={res.get('woken')} queued={res.get('queued')})"
+                    )
+                return _emit(res, as_json=args.json, text=txt)
+            try:
+                while True:
+                    res = _tick_once()
+                    if res.get("skipped"):
+                        line = f"[ticker] @{args.worker} still working — skipped"
+                    else:
+                        line = (
+                            f"[ticker] woke @{args.worker} post #{res.get('post', {}).get('seq')} "
+                            f"woken={res.get('woken')} queued={res.get('queued')}"
+                        )
+                    print(line, flush=True)
+                    time.sleep(max(1.0, float(args.interval)))
+            except KeyboardInterrupt:
+                return 0
 
         if args.command == "diagnose":
             res = mgr.diagnose(worker=args.worker or None)
