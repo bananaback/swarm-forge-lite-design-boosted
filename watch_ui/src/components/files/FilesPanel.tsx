@@ -10,7 +10,7 @@
 //  - removed/unavailable file banner; silent auto-reload preserves Raw/Rendered
 //    and viewer scroll, refreshes expanded dir listings only when changed.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchFile, fetchFiles, fetchFileStat } from "../../api/client";
 import type { FileEntry, FileReadResponse, FileStat } from "../../types";
 import {
@@ -90,6 +90,8 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
   const preserveScrollRef = useRef(false);
   const mountedRef = useRef(true);
   const tickCountRef = useRef(0);
+  const toggleDirRef = useRef<(p: string) => Promise<void>>(async () => {});
+  const openFileRef = useRef<(p: string, silent?: boolean) => Promise<unknown>>(async () => "none");
   const autoTickRef = useRef<() => Promise<void>>(async () => {});
 
   // Keep refs in sync with the latest rendered state.
@@ -514,6 +516,17 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
     }, 1200);
   }
 
+  // Stable handlers so FileTree's memo is effective when FilesPanel re-renders
+  // for unrelated reasons (path input typing, viewer updates, auto ticks).
+  toggleDirRef.current = toggleDir;
+  openFileRef.current = openFile;
+  const onToggleDirStable = useCallback((p: string): void => {
+    void toggleDirRef.current(p);
+  }, []);
+  const onOpenFileStable = useCallback((p: string): void => {
+    void openFileRef.current(p, false);
+  }, []);
+
   // ---- derived render data ----------------------------------------------
   const rows = useMemo(() => flattenVisibleTree(tree), [tree]);
   const crumbs = useMemo(() => breadcrumbSegments(tree.activePath, tree.roots), [tree.activePath, tree.roots]);
@@ -626,8 +639,9 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
             filter={tree.filter}
             treeError={tree.treeError}
             hasRoots={tree.roots.length > 0}
-            onToggleDir={(p) => void toggleDir(p)}
-            onOpenFile={(p) => void openFile(p)}
+            selectedPath={tree.selected ?? tree.activePath ?? null}
+            onToggleDir={onToggleDirStable}
+            onOpenFile={onOpenFileStable}
           />
         </aside>
         <FileViewer

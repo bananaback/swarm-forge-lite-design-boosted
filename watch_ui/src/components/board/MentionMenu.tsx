@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { WorkerInfo } from "../../types";
 
 export interface MentionItem {
@@ -91,7 +92,7 @@ export interface MentionMenuProps {
   onHover: (index: number) => void;
 }
 
-export function MentionMenu({ items, activeIndex, mode, onPick, onHover }: MentionMenuProps) {
+export const MentionMenu = memo(function MentionMenu({ items, activeIndex, mode, onPick, onHover }: MentionMenuProps) {
   return (
     <div className="mention-menu" role="listbox" aria-label={mode === "command" ? "Commands" : "Mention candidates"}>
       {items.length === 0 ? (
@@ -119,4 +120,4 @@ export function MentionMenu({ items, activeIndex, mode, onPick, onHover }: Menti
       )}
     </div>
   );
-}
+});

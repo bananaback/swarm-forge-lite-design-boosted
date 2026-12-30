@@ -1,4 +1,12 @@
-import { useCallback, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import {
+  memo,
+  useCallback,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+} from "react";
 
 export interface RightPaneProps {
   tab: "stream" | "files";
@@ -6,6 +14,7 @@ export interface RightPaneProps {
   open: boolean;
   width: number;
   onWidthChange: (width: number) => void;
+  clampWidth?: (width: number) => number;
   onClose: () => void;
   onResizeState?: (resizing: boolean) => void;
   stream: ReactNode;
@@ -14,25 +23,38 @@ export interface RightPaneProps {
 
 const KEYBOARD_STEP = 24;
 
-export function RightPane({
+interface DragState {
+  startX: number;
+  startWidth: number;
+  pointerId: number;
+  lastWidth: number;
+  rafId: number;
+  app: HTMLElement | null;
+}
+
+export const RightPane = memo(function RightPane({
   tab,
   onTabChange,
   open,
   width,
   onWidthChange,
+  clampWidth,
   onClose,
   onResizeState,
   stream,
   files,
 }: RightPaneProps) {
   const [dragging, setDragging] = useState(false);
-  const dragRef = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null);
+  const dragRef = useRef<DragState | null>(null);
 
   const finishDrag = useCallback(
     (e: PointerEvent<HTMLDivElement>): void => {
       const drag = dragRef.current;
       if (!drag) return;
       dragRef.current = null;
+      if (drag.rafId) cancelAnimationFrame(drag.rafId);
+      drag.app?.style.setProperty("--right-w", `${drag.lastWidth}px`);
+      if (drag.lastWidth !== drag.startWidth) onWidthChange(drag.lastWidth);
       setDragging(false);
       onResizeState?.(false);
       if (e.currentTarget.hasPointerCapture(drag.pointerId)) {
@@ -43,7 +65,7 @@ export function RightPane({
         }
       }
     },
-    [onResizeState],
+    [onResizeState, onWidthChange],
   );
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>): void => {
@@ -54,7 +76,14 @@ export function RightPane({
     } catch {
       // pointer capture unsupported
     }
-    dragRef.current = { startX: e.clientX, startWidth: width, pointerId: e.pointerId };
+    dragRef.current = {
+      startX: e.clientX,
+      startWidth: width,
+      pointerId: e.pointerId,
+      lastWidth: width,
+      rafId: 0,
+      app: e.currentTarget.closest(".app") as HTMLElement | null,
+    };
     setDragging(true);
     onResizeState?.(true);
   };
@@ -62,8 +91,17 @@ export function RightPane({
   const onPointerMove = (e: PointerEvent<HTMLDivElement>): void => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    const next = drag.startWidth + (drag.startX - e.clientX);
-    onWidthChange(next);
+    const raw = drag.startWidth + (drag.startX - e.clientX);
+    drag.lastWidth = clampWidth ? clampWidth(raw) : Math.round(raw);
+    if (drag.rafId) return;
+    drag.rafId = requestAnimationFrame(() => {
+      const current = dragRef.current;
+      if (!current) return;
+      current.rafId = 0;
+      // Preview through the grid CSS variable only; no React state/localStorage
+      // writes per pointermove. State + persistence commit on pointerup.
+      current.app?.style.setProperty("--right-w", `${current.lastWidth}px`);
+    });
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
@@ -130,4 +168,4 @@ export function RightPane({
       </div>
     </aside>
   );
-}
+});

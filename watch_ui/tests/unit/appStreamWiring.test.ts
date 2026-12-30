@@ -84,4 +84,23 @@ describe("App <-> StreamPanel live worker event wiring", () => {
     expect(fresh.posts.items).toHaveLength(1);
     expect(fresh.workerStreams.vera?.events.map((e) => e.text)).toContain("FRESH-NEW-EPOCH");
   });
+
+  it("windows the initial board to the latest 200 posts with a Load older control", () => {
+    watchStore.resetSwarm();
+    watchStore.setBoot({
+      defaultWorker: "vera",
+      operator: { name: "operator", role: "owner" },
+      version: "2.0",
+    });
+    watchStore.applySnapshot(
+      makeSwarm(450, { id: "sw-window", workers: [makeWorker("vera", { state: "working" })] }),
+    );
+    watchStore.flushNow();
+
+    const html = renderToStaticMarkup(createElement(App));
+    expect((html.match(/<article/g) ?? []).length).toBe(200);
+    expect(html).toContain("post #450");
+    expect(html).not.toContain("post #1 ");
+    expect(html).toContain("Load 200 older (250 hidden)");
+  });
 });

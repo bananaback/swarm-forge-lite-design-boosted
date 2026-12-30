@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChannelInfo, OperatorInfo, PostResponse, WorkerInfo } from "../../types";
 import { EmojiPicker } from "./EmojiPicker";
 import {
@@ -13,6 +13,7 @@ import {
 const COMPOSE_HELP =
   "Enter to send · Shift+Enter newline · @ to mention (↑↓ choose, Tab complete) · @all wakes everyone · /room-update <task> starts a room-improvement task";
 const CHAR_LIMIT = 4000;
+const EMPTY_MENTIONS: MentionItem[] = [];
 
 export interface ComposerProps {
   channels: ChannelInfo[];
@@ -23,7 +24,14 @@ export interface ComposerProps {
   onSend: (channel: string, text: string) => Promise<PostResponse>;
 }
 
-export function Composer({ channels, workers, operator, defaultChannel, activeChannel, onSend }: ComposerProps) {
+export const Composer = memo(function Composer({
+  channels,
+  workers,
+  operator,
+  defaultChannel,
+  activeChannel,
+  onSend,
+}: ComposerProps) {
   const [text, setText] = useState("");
   const [channel, setChannel] = useState(defaultChannel);
   const [hint, setHint] = useState(COMPOSE_HELP);
@@ -62,10 +70,15 @@ export function Composer({ channels, workers, operator, defaultChannel, activeCh
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = "auto";
-    const full = ta.scrollHeight;
-    ta.style.height = `${Math.min(Math.max(full, 36), 200)}px`;
-    ta.style.overflowY = full > 200 ? "auto" : "hidden";
+    // Batch the auto-grow measurement to the next frame so typing never
+    // forces a synchronous layout in the keystroke commit path.
+    const raf = requestAnimationFrame(() => {
+      ta.style.height = "auto";
+      const full = ta.scrollHeight;
+      ta.style.height = `${Math.min(Math.max(full, 36), 200)}px`;
+      ta.style.overflowY = full > 200 ? "auto" : "hidden";
+    });
+    return () => cancelAnimationFrame(raf);
   }, [text]);
 
   useEffect(() => {
@@ -103,14 +116,31 @@ export function Composer({ channels, workers, operator, defaultChannel, activeCh
   }, []);
 
   const closeMention = useCallback((): void => {
+    if (
+      !mentionOpen &&
+      mentionCtxRef.current === null &&
+      mentionQueryRef.current === null &&
+      mentionItemsRef.current.length === 0
+    ) {
+      return;
+    }
     mentionCtxRef.current = null;
     mentionQueryRef.current = null;
-    mentionItemsRef.current = [];
+    mentionItemsRef.current = EMPTY_MENTIONS;
     mentionIndexRef.current = 0;
     setMentionOpen(false);
-    setMentionItems([]);
+    setMentionItems(EMPTY_MENTIONS);
     setMentionIndex(0);
     setMentionMode("mention");
+  }, [mentionOpen]);
+
+  const closeEmoji = useCallback((): void => {
+    setEmojiOpen(false);
+  }, []);
+
+  const hoverMention = useCallback((index: number): void => {
+    mentionIndexRef.current = index;
+    setMentionIndex(index);
   }, []);
 
   const updateMention = useCallback((): void => {
@@ -272,7 +302,7 @@ export function Composer({ channels, workers, operator, defaultChannel, activeCh
 
   const onInput = (value: string): void => {
     setText(value);
-    setEmojiOpen(false);
+    if (emojiOpen) setEmojiOpen(false);
     updateMention();
     if (hintErr) setComposeHint(COMPOSE_HELP, false, 0);
   };
@@ -286,15 +316,12 @@ export function Composer({ channels, workers, operator, defaultChannel, activeCh
           items={mentionItems}
           activeIndex={mentionIndex}
           mode={mentionMode}
-          onPick={(i) => acceptMention(i)}
-          onHover={(i) => {
-            mentionIndexRef.current = i;
-            setMentionIndex(i);
-          }}
+          onPick={acceptMention}
+          onHover={hoverMention}
         />
       ) : null}
       {emojiOpen ? (
-        <EmojiPicker onPick={insertEmoji} onClose={() => setEmojiOpen(false)} anchorRef={emojiBtnRef} />
+        <EmojiPicker onPick={insertEmoji} onClose={closeEmoji} anchorRef={emojiBtnRef} />
       ) : null}
       <form
         className="compose-row"
@@ -359,4 +386,4 @@ export function Composer({ channels, workers, operator, defaultChannel, activeCh
       </form>
     </div>
   );
-}
+});

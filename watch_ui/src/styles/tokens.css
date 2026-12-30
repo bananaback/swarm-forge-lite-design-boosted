@@ -75,10 +75,7 @@
   --space-6: 20px;
   --header-h: 46px;
   --rail-w: 24px;
-  --sidebar-w: 200px;
-  --right-w: 360px;
-  --right-w-min: 260px;
-  --right-w-max: 72vw;
+  /* Layout widths are owned by app.css (responsive :root rules + AppShell inline --right-w). */
 
   /* Elevation */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);

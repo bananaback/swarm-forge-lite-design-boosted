@@ -3,7 +3,6 @@ import type { OperatorInfo, WorkerEvent, WorkerInfo } from "../../types";
 import {
   selectOperator,
   selectSelectedWorker,
-  selectWorkerStreams,
   selectWorkers,
   watchStore,
 } from "../../state/watchStore";
@@ -88,13 +87,31 @@ function fmtCacheHit(usage: WorkerInfo["usage"]): string {
   return denom > 0 ? `${Math.round((read / denom) * 100)}%` : "";
 }
 
-function useNow(intervalMs = 1000): number {
+function useNow(intervalMs: number | null): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (intervalMs === null) return;
+    setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), intervalMs);
     return () => window.clearInterval(id);
   }, [intervalMs]);
   return now;
+}
+
+/**
+ * Isolated 1 s clock for the selected worker's running elapsed chip. Only
+ * this span re-renders on tick, never the event list or its memoized cards.
+ */
+function StreamStateChip({ worker }: { worker: WorkerInfo | undefined }) {
+  const isWorking = Boolean(worker && worker.state === "working" && worker.currentRunStartedAt);
+  const now = useNow(isWorking ? 1000 : null);
+  const stateClass = worker ? worker.state : "waiting";
+  const stateText = worker
+    ? isWorking
+      ? fmtElapsed(worker.currentRunStartedAt, now) || worker.state
+      : worker.state
+    : "idle";
+  return <span className={`state-chip ${stateClass} mono`}>{stateText}</span>;
 }
 
 export interface StreamPanelProps {
@@ -133,7 +150,6 @@ export const StreamPanel = memo(function StreamPanel({
 }: StreamPanelProps) {
   const storeWorkers = useWatchStore(selectWorkers);
   const storeSelected = useWatchStore(selectSelectedWorker);
-  const storeStreams = useWatchStore(selectWorkerStreams);
   const storeOperator = useWatchStore(selectOperator);
 
   const workers = workersProp ?? storeWorkers;
@@ -155,9 +171,14 @@ export const StreamPanel = memo(function StreamPanel({
       ? (fallbackWorker?.name ?? null)
       : selectedRaw;
 
+  // Subscribe only to the selected worker's published stream wrapper (COW
+  // keeps untouched workers' wrapper refs stable), not the whole streams map.
+  const selectedStream = useWatchStore((s) =>
+    effectiveSelected ? s.workerStreams[effectiveSelected] : undefined,
+  );
   const stream =
     eventsProp === undefined && effectiveSelected
-      ? storeStreams[effectiveSelected]
+      ? selectedStream
       : undefined;
   const events = eventsProp ?? stream?.events ?? EMPTY_EVENTS;
   const streamVersion =
@@ -172,7 +193,6 @@ export const StreamPanel = memo(function StreamPanel({
     }
   }, [workers.length, selectedRaw, effectiveSelected, onSelectWorker]);
 
-  const now = useNow(1000);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
 
@@ -216,12 +236,6 @@ export const StreamPanel = memo(function StreamPanel({
   };
 
   const isWorking = Boolean(worker && worker.state === "working" && worker.currentRunStartedAt);
-  const stateClass = worker ? worker.state : "waiting";
-  const stateText = worker
-    ? isWorking
-      ? fmtElapsed(worker.currentRunStartedAt, now) || worker.state
-      : worker.state
-    : "idle";
 
   const metrics: Array<{ key: string; text: string; title?: string }> = [];
   if (worker) {
@@ -267,7 +281,7 @@ export const StreamPanel = memo(function StreamPanel({
           <div className="stream-title" style={{ color: effectiveSelected ? color : undefined }}>
             {effectiveSelected || "Live Stream"}
           </div>
-          <span className={`state-chip ${stateClass} mono`}>{stateText}</span>
+          <StreamStateChip worker={worker} />
           {workerOptions.length > 0 && onSelectWorker ? (
             <select
               className="stream-worker-select"

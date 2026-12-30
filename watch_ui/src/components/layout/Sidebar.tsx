@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { ChannelInfo, SwarmSummary } from "../../types";
 import type { ConnectionStatus } from "../../state/watchStore";
 
@@ -32,7 +33,7 @@ function connectionLabel(connection: ConnectionStatus): string {
   }
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   swarms,
   activeSwarmId,
   onSelectSwarm,
@@ -126,4 +127,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

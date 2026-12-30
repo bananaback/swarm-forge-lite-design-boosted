@@ -13,6 +13,8 @@ export interface FileTreeProps {
   filter: string;
   treeError: string;
   hasRoots: boolean;
+  /** Selected file or active directory path; drives reveal/scroll-into-view. */
+  selectedPath?: string | null;
   onToggleDir: (path: string) => void;
   onOpenFile: (path: string) => void;
 }
@@ -23,26 +25,38 @@ export const FileTree = memo(function FileTree({
   filter,
   treeError,
   hasRoots,
+  selectedPath,
   onToggleDir,
   onOpenFile,
 }: FileTreeProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
-  const activePath = rows.find((r) => r.entry.type === "file" && r.active)?.entry.path ?? null;
-  const selected = rows.find((r) => r.active)?.entry.path ?? activePath;
+  const lastScrolledRef = useRef<string | null>(null);
+  const derivedSelected =
+    selectedPath !== undefined
+      ? selectedPath
+      : rows.find((r) => r.active)?.entry.path ?? null;
 
   // Keep the selected / active row visible when revealed from breadcrumb,
-  // path bar, Master List or a root shortcut.
+  // path bar, Master List or a root shortcut. Only runs when the selection
+  // changes (or rows arrive for a pending selection); filter keystrokes with
+  // an unchanged selection do not touch the DOM.
   useEffect(() => {
+    if (!derivedSelected) {
+      lastScrolledRef.current = null;
+      return;
+    }
+    if (lastScrolledRef.current === derivedSelected) return;
     const el = listRef.current;
-    if (!el || !selected) return;
+    if (!el) return;
     const rowsEls = el.querySelectorAll<HTMLElement>(".files-row");
     for (const row of rowsEls) {
-      if (row.dataset.path === selected) {
+      if (row.dataset.path === derivedSelected) {
         row.scrollIntoView({ block: "nearest" });
+        lastScrolledRef.current = derivedSelected;
         break;
       }
     }
-  }, [selected, rows]);
+  }, [derivedSelected, rows]);
 
   const trimmedFilter = (filter || "").trim().toLowerCase();
   const nodes: ReactNode[] = [];

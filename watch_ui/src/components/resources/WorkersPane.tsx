@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { OperatorInfo, TimerInfo, WorkerInfo } from "../../types";
 import "./resources.css";
 import {
@@ -82,9 +82,11 @@ function fmtCacheHit(usage: WorkerInfo["usage"]): string {
   return denom > 0 ? `${Math.round((read / denom) * 100)}%` : "";
 }
 
-function useNow(intervalMs = 1000): number {
+function useNow(intervalMs: number | null): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (intervalMs === null) return;
+    setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), intervalMs);
     return () => window.clearInterval(id);
   }, [intervalMs]);
@@ -96,7 +98,6 @@ interface WorkerCardProps {
   nextTimer?: TimerInfo;
   selected: boolean;
   operator?: OperatorInfo | null;
-  now: number;
   onSelect?: (name: string) => void;
 }
 
@@ -105,13 +106,15 @@ const WorkerCard = memo(function WorkerCard({
   nextTimer,
   selected,
   operator,
-  now,
   onSelect,
 }: WorkerCardProps) {
   const color = agentColor(w.name, operator);
   const dot = stateDotColor(w.state);
   const hit = fmtCacheHit(w.usage);
   const isWorking = w.state === "working" && Boolean(w.currentRunStartedAt);
+  // Clock lives inside the card and only ticks while a running elapsed or a
+  // timer countdown needs it; idle cards never re-render on a 1 s cadence.
+  const now = useNow(isWorking || Boolean(nextTimer) ? 1000 : null);
   const metrics: Array<{ key: string; text: string; title?: string }> = [];
   if (isWorking && w.tokPerSec !== null && w.tokPerSec !== undefined) {
     metrics.push({
@@ -225,21 +228,23 @@ export function WorkersPane({
   const onSelectWorker =
     onSelectWorkerProp ?? ((name: string) => watchStore.focusWorker(name));
   const toggleKilled = onToggleKilled ?? (() => watchStore.setWorkersShowKilled(!showKilled));
-  const now = useNow(1000);
   const list = workers || [];
   const killed = list.filter((w) => w.state === "killed");
   const liveCount = list.filter((w) => w.state === "working").length;
   const shown = showKilled ? list : list.filter((w) => w.state !== "killed");
-  const timersByWorker = new Map<string, TimerInfo[]>();
-  for (const t of timers || []) {
-    if (!t.worker) continue;
-    const arr = timersByWorker.get(t.worker);
-    if (arr) arr.push(t);
-    else timersByWorker.set(t.worker, [t]);
-  }
-  for (const arr of timersByWorker.values()) {
-    arr.sort((a, b) => String(a.dueAt ?? "").localeCompare(String(b.dueAt ?? "")));
-  }
+  const timersByWorker = useMemo(() => {
+    const map = new Map<string, TimerInfo[]>();
+    for (const t of timers || []) {
+      if (!t.worker) continue;
+      const arr = map.get(t.worker);
+      if (arr) arr.push(t);
+      else map.set(t.worker, [t]);
+    }
+    for (const arr of map.values()) {
+      arr.sort((a, b) => String(a.dueAt ?? "").localeCompare(String(b.dueAt ?? "")));
+    }
+    return map;
+  }, [timers]);
   return (
     <div className="workers-pane">
       <div className="pane-head workers-head">
@@ -269,7 +274,6 @@ export function WorkersPane({
               nextTimer={timersByWorker.get(w.name)?.[0]}
               selected={selectedWorker === w.name}
               operator={operator}
-              now={now}
               onSelect={onSelectWorker}
             />
           ))

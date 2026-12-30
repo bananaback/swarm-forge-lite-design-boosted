@@ -227,6 +227,8 @@
   white-space: nowrap;
   color: var(--text-2, #a1a1aa);
   font-size: var(--fs-sm, 12px);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 22px;
 }
 .files-row:hover {
   background: var(--surface-hover, #181a22);
@@ -444,6 +446,18 @@
   border-collapse: collapse;
   margin: 0.7em 0;
   font-size: var(--fs-sm, 12px);
+  contain: style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 800px;
+}
+.files-md pre,
+.files-md blockquote {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+.files-md tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 26px;
 }
 .files-md thead th {
   position: sticky;

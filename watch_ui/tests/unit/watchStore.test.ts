@@ -753,3 +753,125 @@ describe("auto-rebinding handlers (App watchStreamHandlers wiring)", () => {
     expect(store.getEpoch()).toBe(epoch + 1);
   });
 });
+describe("split-stream worker-only SSE (snapshot=0) ordering", () => {
+  it("accepts worker_init/worker_events from a current-epoch worker stream before the board snapshot and keeps them across it", () => {
+    const { store, flush } = manualStore();
+    expect(store.getState().awaitingSnapshot).toBe(true);
+    const epoch = store.getEpoch();
+    const board = store.handlersFor(epoch);
+    const worker = store.handlersFor(epoch);
+
+    // Worker-only stream (snapshot=0) opens first and delivers init + events.
+    worker.onStatus?.(true);
+    worker.onWorkerInit!({ worker: "knox", events: [workerEvent(0, "knox")] });
+    worker.onWorkerEvents!({ worker: "knox", events: [workerEvent(1, "knox")] });
+    // Unbound handlers are still gated pre-snapshot; explicit-epoch worker stream is not.
+    store.applyWorkerInit({ worker: "vera", events: [workerEvent(0, "vera")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox").map((e) => e.text)).toEqual([
+      "event 0",
+      "event 1",
+    ]);
+    expect(selectWorkerEvents(store.getState(), "vera")).toHaveLength(0);
+    expect(store.getState().posts.items).toHaveLength(0);
+    expect(store.getState().awaitingSnapshot).toBe(true);
+
+    // Board stream snapshot arrives: opens gate and keeps the pre-snapshot worker drafts.
+    board.onSnapshot!(makeSwarm(2));
+    board.onPosts!({ headSeq: 3, posts: [makePost(3)] });
+    flush();
+    const s = store.getState();
+    expect(s.awaitingSnapshot).toBe(false);
+    expect(s.posts.items.map((p) => p.seq)).toEqual([1, 2, 3]);
+    expect(selectWorkerEvents(s, "knox")).toHaveLength(2);
+    expect(selectWorkerStream(s, "knox")?.total).toBe(2);
+
+    // Later live worker events append normally.
+    worker.onWorkerEvents!({ worker: "knox", events: [workerEvent(2, "knox")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox")).toHaveLength(3);
+  });
+
+  it("drops old-epoch worker stream events after resetSwarm and clears drafts on direct swarm switch", () => {
+    const { store, flush } = manualStore();
+    const epoch0 = store.getEpoch();
+    const oldWorker = store.handlersFor(epoch0);
+    oldWorker.onSnapshot!(makeSwarm(2));
+    oldWorker.onWorkerInit!({ worker: "knox", events: [workerEvent(0, "knox")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox")).toHaveLength(1);
+
+    // Direct swarm switch without reset (same epoch) clears old worker drafts.
+    oldWorker.onSnapshot!(makeSwarm(1, { id: "sw-other", workers: [makeWorker("nova")] }));
+    flush();
+    expect(store.getState().swarmId).toBe("sw-other");
+    expect(store.getState().workerStreams).toEqual({});
+
+    // resetSwarm: old-epoch worker events are dropped; new-epoch pre-snapshot events survive.
+    store.resetSwarm();
+    const epoch1 = store.getEpoch();
+    expect(epoch1).toBe(epoch0 + 1);
+    oldWorker.onWorkerInit!({ worker: "knox", events: [workerEvent(9, "knox")] });
+    oldWorker.onWorkerEvents!({ worker: "knox", events: [workerEvent(10, "knox")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox")).toHaveLength(0);
+
+    const newWorker = store.handlersFor(epoch1);
+    newWorker.onWorkerInit!({ worker: "knox", events: [workerEvent(20, "knox")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox")).toHaveLength(1);
+    const newBoard = store.handlersFor(epoch1);
+    newBoard.onSnapshot!(makeSwarm(2, { id: "sw-fresh" }));
+    flush();
+    expect(store.getState().posts.items).toHaveLength(2);
+    expect(selectWorkerEvents(store.getState(), "knox").map((e) => e.text)).toEqual(["event 20"]);
+  });
+});
+describe("workerHandlersFor (split-stream worker-only stream)", () => {
+  it("applies only worker events for its epoch and ignores board frames/status", () => {
+    const { store, flush } = manualStore();
+    const epoch0 = store.getEpoch();
+    const board = store.handlersFor(epoch0);
+    const worker = store.workerHandlersFor(epoch0);
+
+    // Board snapshot opens the gate.
+    board.onSnapshot!(makeSwarm(2));
+    flush();
+    const postsBefore = store.getState().posts;
+    const titleBefore = store.getState().title;
+
+    // Worker-only stream: worker events accepted; board frames/status ignored.
+    worker.onPosts!({ headSeq: 99, posts: [makePost(99)] });
+    worker.onMeta!({ ...makeMeta(makeSwarm(2)), title: "ignored" });
+    worker.onSnapshot!(makeSwarm(5, { title: "ignored snapshot" }));
+    worker.onStatus?.(false, "worker stream hiccup");
+    worker.onWorkerInit!({ worker: "knox", events: [workerEvent(0, "knox")] });
+    worker.onWorkerEvents!({ worker: "knox", events: [workerEvent(1, "knox")] });
+    flush();
+    const s = store.getState();
+    expect(selectWorkerEvents(s, "knox")).toHaveLength(2);
+    expect(s.posts).toBe(postsBefore);
+    expect(s.posts.items).toHaveLength(2);
+    expect(s.title).toBe(titleBefore);
+    expect(s.connection).toBe("idle");
+
+    // Old epoch worker handlers are dropped after reset.
+    store.resetSwarm();
+    worker.onWorkerInit!({ worker: "knox", events: [workerEvent(5, "knox")] });
+    worker.onWorkerEvents!({ worker: "knox", events: [workerEvent(6, "knox")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox")).toHaveLength(0);
+
+    // New epoch worker stream: pre-snapshot events accepted and kept across board snapshot.
+    const epoch1 = store.getEpoch();
+    const w1 = store.workerHandlersFor(epoch1);
+    w1.onWorkerInit!({ worker: "knox", events: [workerEvent(7, "knox")] });
+    flush();
+    expect(selectWorkerEvents(store.getState(), "knox")).toHaveLength(1);
+    const b1 = store.handlersFor(epoch1);
+    b1.onSnapshot!(makeSwarm(3, { id: "sw-other" }));
+    flush();
+    expect(store.getState().posts.items).toHaveLength(3);
+    expect(selectWorkerEvents(store.getState(), "knox").map((e) => e.text)).toEqual(["event 7"]);
+  });
+});

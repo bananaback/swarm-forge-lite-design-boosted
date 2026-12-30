@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { agentColor } from "../../lib/boardMarkdown";
 import type {
   ChannelInfo,
@@ -11,6 +11,9 @@ import type {
 import "./board.css";
 import { Composer } from "./Composer";
 import { PostCard } from "./PostCard";
+
+const INITIAL_WINDOW = 200;
+const WINDOW_STEP = 200;
 
 export interface TaskboardProps {
   swarmTitle: string;
@@ -57,7 +60,7 @@ const BoardList = memo(function BoardList({ posts, version, operator, roles, onF
   );
 });
 
-export function Taskboard({
+export const Taskboard = memo(function Taskboard({
   swarmTitle,
   posts,
   postsVersion,
@@ -76,11 +79,19 @@ export function Taskboard({
   const nearBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
   const lastCountRef = useRef(0);
+  const [windowLimit, setWindowLimit] = useState(INITIAL_WINDOW);
+  const pendingScrollRef = useRef<{ height: number; top: number } | null>(null);
 
   const visiblePosts = useMemo(() => {
     if (activeChannel === "*") return posts;
     return posts.filter((p) => p.channel === activeChannel);
   }, [posts, activeChannel, postsVersion]);
+
+  const hiddenCount = Math.max(0, visiblePosts.length - windowLimit);
+  const shownPosts = useMemo(
+    () => (hiddenCount > 0 ? visiblePosts.slice(hiddenCount) : visiblePosts),
+    [visiblePosts, hiddenCount],
+  );
 
   const roles = useMemo(() => {
     const map = new Map<string, string>();
@@ -112,14 +123,39 @@ export function Taskboard({
     setShowJump((prev) => (prev === !near ? prev : !near));
   }, []);
 
+  const loadOlder = useCallback((): void => {
+    const el = scrollRef.current;
+    if (el) pendingScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    setWindowLimit((limit) => Math.min(visiblePosts.length, limit + WINDOW_STEP));
+  }, [visiblePosts.length]);
+
+  // Reset the tail window whenever the viewed channel changes.
   useEffect(() => {
+    setWindowLimit(INITIAL_WINDOW);
+    lastCountRef.current = 0;
+    nearBottomRef.current = true;
     scrollToBottom();
   }, [activeChannel, scrollToBottom]);
 
+  // Prepending older posts must keep the visual position stable.
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (!pending) return;
+    pendingScrollRef.current = null;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = pending.top + (el.scrollHeight - pending.height);
+  }, [shownPosts]);
+
+  // Initial snapshot: prev === 0 must scroll to the latest post (aria P0-1).
   useEffect(() => {
     const prev = lastCountRef.current;
     lastCountRef.current = visiblePosts.length;
-    if (prev === 0 || visiblePosts.length <= prev) return;
+    if (visiblePosts.length === 0) return;
+    if (prev === 0) {
+      scrollToBottom();
+      return;
+    }
+    if (visiblePosts.length <= prev) return;
     if (nearBottomRef.current) scrollToBottom();
     else setShowJump(true);
   }, [visiblePosts.length, scrollToBottom]);
@@ -158,8 +194,15 @@ export function Taskboard({
         </div>
       </div>
       <div className="board-scroll" ref={scrollRef} onScroll={onScroll}>
+        {hiddenCount > 0 ? (
+          <div className="board-older-wrap">
+            <button className="board-older-btn" type="button" onClick={loadOlder}>
+              ↑ Load {Math.min(WINDOW_STEP, hiddenCount)} older ({hiddenCount} hidden)
+            </button>
+          </div>
+        ) : null}
         <BoardList
-          posts={visiblePosts}
+          posts={shownPosts}
           version={postsVersion}
           operator={operator}
           roles={roles}
@@ -183,4 +226,4 @@ export function Taskboard({
       />
     </main>
   );
-}
+});

@@ -51,9 +51,11 @@ function compactCommand(command: unknown): string {
 }
 
 /** Re-render a pane on a steady 1s cadence so elapsed/countdown labels stay live. */
-function useNow(intervalMs = 1000): number {
+function useNow(intervalMs: number | null): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (intervalMs === null) return;
+    setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), intervalMs);
     return () => window.clearInterval(id);
   }, [intervalMs]);
@@ -64,7 +66,6 @@ interface SlotCardProps {
   resource: ResourceInfo;
   kindActs: ActivityInfo[];
   operator?: OperatorInfo | null;
-  now: number;
   onSelectWorker?: (name: string) => void;
 }
 
@@ -72,7 +73,6 @@ const SlotCard = memo(function SlotCard({
   resource,
   kindActs,
   operator,
-  now,
   onSelectWorker,
 }: SlotCardProps) {
   const r = resource;
@@ -85,6 +85,7 @@ const SlotCard = memo(function SlotCard({
     : null;
   const shownSince = r.autoHeld && gAct ? gAct.since : r.acquiredAt || (gAct ? gAct.since : null);
   const shownTask = gAct ? gAct.task : r.task;
+  const now = useNow(shownSince ? 1000 : null);
   const busy = !held && kindActs.length > 0;
   const cmd = gAct ? compactCommand(gAct.command) : "";
   const pick = (worker: string | undefined) => {
@@ -165,16 +166,15 @@ const SlotCard = memo(function SlotCard({
 interface ActivityRowProps {
   activity: ActivityInfo;
   operator?: OperatorInfo | null;
-  now: number;
   onSelectWorker?: (name: string) => void;
 }
 
 const ActivityRow = memo(function ActivityRow({
   activity: a,
   operator,
-  now,
   onSelectWorker,
 }: ActivityRowProps) {
+  const now = useNow(a.since ? 1000 : null);
   const color = agentColor(a.worker, operator);
   const kind = a.kind || "cpu";
   const cmd = compactCommand(a.command);
@@ -211,7 +211,6 @@ interface ResourceSectionProps {
   slots: ResourceInfo[];
   activities: ActivityInfo[];
   operator?: OperatorInfo | null;
-  now: number;
   onSelectWorker?: (name: string) => void;
 }
 
@@ -220,7 +219,6 @@ function ResourceSection({
   slots,
   activities,
   operator,
-  now,
   onSelectWorker,
 }: ResourceSectionProps) {
   const head = activities.length
@@ -244,7 +242,6 @@ function ResourceSection({
               resource={r}
               kindActs={activities}
               operator={operator}
-              now={now}
               onSelectWorker={onSelectWorker}
             />
           ))
@@ -258,7 +255,6 @@ function ResourceSection({
               key={`${a.worker ?? "w"}-${a.since ?? i}-${i}`}
               activity={a}
               operator={operator}
-              now={now}
               onSelectWorker={onSelectWorker}
             />
           ))}
@@ -293,7 +289,6 @@ export function ResourcePanes({
   const activity = activityProp ?? storeActivity;
   const operator = operatorProp !== undefined ? operatorProp : storeOperator;
   const onSelectWorker = onSelectWorkerProp ?? ((name: string) => watchStore.focusWorker(name));
-  const now = useNow(1000);
   const resList = resources || [];
   const acts = activity || [];
   const gpuActs = acts.filter((a) => (a.kind || "cpu") === "gpu");
@@ -307,7 +302,6 @@ export function ResourcePanes({
         slots={gpuSlots}
         activities={gpuActs}
         operator={operator}
-        now={now}
         onSelectWorker={onSelectWorker}
       />
       <ResourceSection
@@ -315,7 +309,6 @@ export function ResourcePanes({
         slots={cpuSlots}
         activities={cpuActs}
         operator={operator}
-        now={now}
         onSelectWorker={onSelectWorker}
       />
     </div>

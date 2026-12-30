@@ -16,21 +16,17 @@ import { StreamPanel } from "./components/stream/StreamPanel";
 import { useWatchStore } from "./state/useStore";
 import {
   selectActiveChannel,
-  selectActivity,
-  selectBoot,
   selectChannelCounts,
   selectChannels,
   selectConnection,
   selectConnectionReason,
   selectOperator,
   selectPostItems,
-  selectResources,
   selectRightPaneOpen,
   selectRightTab,
   selectSelectedWorker,
   selectSwarms,
   selectSwarmId,
-  selectTimers,
   selectTitle,
   selectWorkers,
   watchStore,
@@ -63,7 +59,7 @@ function readStoredBool(key: string, fallback: boolean): boolean {
   }
 }
 
-function clampRightWidth(width: number): number {
+export function clampRightWidth(width: number): number {
   const viewport = typeof window !== "undefined" ? window.innerWidth : 1440;
   const max = Math.max(300, Math.min(760, viewport - 1020));
   return Math.round(Math.max(280, Math.min(max, width)));
@@ -72,15 +68,11 @@ function clampRightWidth(width: number): number {
 export function App() {
   const swarmsState = useWatchStore(selectSwarms);
   const swarmId = useWatchStore(selectSwarmId);
-  const boot = useWatchStore(selectBoot);
   const title = useWatchStore(selectTitle);
   const operator = useWatchStore(selectOperator);
   const channels = useWatchStore(selectChannels);
   const channelCounts = useWatchStore(selectChannelCounts);
   const workers = useWatchStore(selectWorkers);
-  const resources = useWatchStore(selectResources);
-  const activity = useWatchStore(selectActivity);
-  const timers = useWatchStore(selectTimers);
   const posts = useWatchStore(selectPostItems);
   const postsVersion = useWatchStore((s) => s.posts.version);
   const activeChannel = useWatchStore(selectActiveChannel);
@@ -98,25 +90,36 @@ export function App() {
     clampRightWidth(readStoredNumber(STREAM_WIDTH_KEY, DEFAULT_RIGHT_WIDTH)),
   );
   const [resizingRight, setResizingRight] = useState(false);
-  const streamRef = useRef<StreamHandle | null>(null);
+  const boardStreamRef = useRef<StreamHandle | null>(null);
+  const workerStreamRef = useRef<StreamHandle | null>(null);
   const streamEpochRef = useRef<number>(watchStore.getEpoch());
   const prevTabRef = useRef(rightTab);
 
   /**
-   * Open a fresh SSE connection whose handlers are bound to the current swarm
-   * epoch. `WatchStream` keeps the handler object for the lifetime of the
-   * connection, so epoch changes (swarm switch / reset) must recreate the
-   * subscription rather than reusing old epoch-bound handlers.
+   * Split-stream wiring (perf follow-up #1464/#1500):
+   * - board stream `{swarm, worker: null}`: full snapshot once + posts/meta
+   *   deltas; `handlersFor(epoch)` owns board state + the connection badge.
+   * - worker stream `{swarm, worker, snapshot: false}`: worker_init /
+   *   worker_events only; `workerHandlersFor(epoch)` ignores board frames and
+   *   preserves pre-snapshot worker events across the board snapshot.
+   * Both handlers are bound to the current swarm epoch; epoch changes reopen
+   * both connections with fresh handlers.
    */
-  const openStream = useCallback((swarm: string | null, worker: string | null): void => {
-    streamRef.current?.close();
+  const openStreams = useCallback((swarm: string | null, worker: string | null): void => {
+    boardStreamRef.current?.close();
+    workerStreamRef.current?.close();
     const epoch = watchStore.getEpoch();
-    const handle = subscribeStream({
+    boardStreamRef.current = subscribeStream({
       swarm,
-      worker,
+      worker: null,
       handlers: watchStore.handlersFor(epoch),
     });
-    streamRef.current = handle;
+    workerStreamRef.current = subscribeStream({
+      swarm,
+      worker: worker || null,
+      snapshot: false,
+      handlers: watchStore.workerHandlersFor(epoch),
+    });
     streamEpochRef.current = epoch;
   }, []);
 
@@ -165,29 +168,32 @@ export function App() {
       const activeSwarm =
         state.swarms?.activeSwarmId ?? state.swarms?.swarms[0]?.id ?? null;
       const worker = state.selectedWorker || state.boot?.defaultWorker || null;
-      openStream(activeSwarm, worker);
+      openStreams(activeSwarm, worker);
     };
     void start();
     return () => {
       cancelled = true;
-      streamRef.current?.close();
-      streamRef.current = null;
+      boardStreamRef.current?.close();
+      workerStreamRef.current?.close();
+      boardStreamRef.current = null;
+      workerStreamRef.current = null;
     };
-  }, [openStream]);
+  }, [openStreams]);
 
-  // Retarget the SSE stream when the selected worker or active swarm changes.
+  // Retarget the streams when the selected worker or active swarm changes.
+  // Worker-only changes reconnect just the snapshot-less worker stream
+  // (`snapshot=0`), never the 1.4 MB board snapshot; the board stream stays up.
   useEffect(() => {
-    const handle = streamRef.current;
-    if (!handle) return;
     const state = watchStore.getState();
     const activeSwarm = state.swarms?.activeSwarmId ?? state.swarmId ?? null;
     const worker = selectedWorker || state.boot?.defaultWorker || null;
     if (streamEpochRef.current !== watchStore.getEpoch()) {
-      openStream(activeSwarm, worker);
+      openStreams(activeSwarm, worker);
       return;
     }
-    handle.setTarget({ swarm: activeSwarm, worker });
-  }, [selectedWorker, swarmId, openStream]);
+    boardStreamRef.current?.setTarget({ swarm: activeSwarm });
+    workerStreamRef.current?.setTarget({ swarm: activeSwarm, worker });
+  }, [selectedWorker, swarmId, openStreams]);
 
   // Auto-widen the docked pane when Files becomes active; restore Stream width after.
   useEffect(() => {
@@ -205,10 +211,10 @@ export function App() {
     const swarms = watchStore.getState().swarms;
     if (swarms) watchStore.setSwarms({ ...swarms, activeSwarmId: id });
     watchStore.resetSwarm();
-    if (streamRef.current) {
-      openStream(id, watchStore.getState().boot?.defaultWorker ?? null);
+    if (boardStreamRef.current || workerStreamRef.current) {
+      openStreams(id, watchStore.getState().boot?.defaultWorker ?? null);
     }
-  }, [openStream]);
+  }, [openStreams]);
 
   const handleSelectChannel = useCallback((channel: string) => {
     watchStore.setActiveChannel(channel);
@@ -230,6 +236,10 @@ export function App() {
 
   const handleCloseRight = useCallback(() => {
     watchStore.setRightPaneOpen(false);
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((v) => !v);
   }, []);
 
   const handleWidthChange = useCallback((width: number) => {
@@ -269,29 +279,16 @@ export function App() {
     return names[0] ?? "main";
   }, [activeChannel, channels]);
 
+  // Zero-prop store path: panes subscribe their own slices. Memoized elements
+  // keep their identity across App re-renders so React skips them entirely.
   const resourcesNode = useMemo(
-    () => (
-      <ResourcePanes
-        resources={resources}
-        activity={activity}
-        operator={operator}
-        onSelectWorker={handleSelectWorker}
-      />
-    ),
-    [resources, activity, operator, handleSelectWorker],
+    () => <ResourcePanes onSelectWorker={handleSelectWorker} />,
+    [handleSelectWorker],
   );
 
   const workersNode = useMemo(
-    () => (
-      <WorkersPane
-        workers={workers}
-        timers={timers}
-        selectedWorker={selectedWorker}
-        operator={operator}
-        onSelectWorker={handleSelectWorker}
-      />
-    ),
-    [workers, timers, selectedWorker, operator, handleSelectWorker],
+    () => <WorkersPane onSelectWorker={handleSelectWorker} />,
+    [handleSelectWorker],
   );
 
   const streamNode = useMemo(
@@ -330,7 +327,7 @@ export function App() {
         activeChannel,
         onSelectChannel: handleSelectChannel,
         collapsed: sidebarCollapsed,
-        onToggleCollapsed: () => setSidebarCollapsed((v) => !v),
+        onToggleCollapsed: handleToggleSidebar,
         connection,
         connectionReason,
       }}
@@ -346,6 +343,7 @@ export function App() {
         onWidthChange: handleWidthChange,
         onClose: handleCloseRight,
         onResizeState: setResizingRight,
+        clampWidth: clampRightWidth,
         stream: streamNode,
         files: filesNode,
       }}

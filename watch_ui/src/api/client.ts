@@ -341,6 +341,12 @@ export interface StreamOptions {
   swarm?: string | null;
   worker?: string | null;
   limit?: number;
+  /**
+   * Request the initial snapshot frame (default true). Pass false for a
+   * worker-only stream when the backend honors ?snapshot=0 (skips the full
+   * board snapshot re-download while streaming worker log events).
+   */
+  snapshot?: boolean;
   handlers: StreamHandlers;
   signal?: AbortSignal;
   /** Injectable factory for tests / non-browser environments. */
@@ -349,11 +355,17 @@ export interface StreamOptions {
   maxReconnectDelayMs?: number;
 }
 
-export function streamUrl(opts: { swarm?: string | null; worker?: string | null; limit?: number }): string {
+export function streamUrl(opts: {
+  swarm?: string | null;
+  worker?: string | null;
+  limit?: number;
+  snapshot?: boolean;
+}): string {
   const qs = queryString({
     swarm: opts.swarm ?? undefined,
     worker: opts.worker ?? undefined,
     limit: opts.limit,
+    ...(opts.snapshot === false ? { snapshot: 0 } : {}),
   });
   return `/api/stream${qs}`;
 }
@@ -389,10 +401,13 @@ export class WatchStream {
    * the fresh snapshot carries the full board, so no data is lost.
    */
   private hasSnapshot = false;
+  /** True only when the stream was explicitly created snapshot-less (worker stream). */
+  private readonly snapshotless: boolean;
   private abortListener: (() => void) | null = null;
 
   constructor(opts: StreamOptions) {
     this.opts = { ...opts };
+    this.snapshotless = opts.snapshot === false;
     if (this.opts.signal) {
       if (this.opts.signal.aborted) {
         this.closed = true;
@@ -452,6 +467,9 @@ export class WatchStream {
       return;
     }
     this.es = es;
+    // A worker-only stream (snapshot: false) intentionally has no snapshot
+    // frame; its events (worker_init/worker_events) are accepted immediately.
+    if (this.opts.snapshot === false) this.hasSnapshot = true;
 
     es.addEventListener("open", () => {
       if (this.es !== es) return;
@@ -527,19 +545,47 @@ export class WatchStream {
     this.connectInternal();
   }
 
-  /** Switch swarm/selected worker, re-opening the stream if target changed. */
-  setTarget(target: { swarm?: string | null; worker?: string | null; limit?: number }): void {
-    const changed =
-      (target.swarm !== undefined && target.swarm !== this.opts.swarm) ||
-      (target.worker !== undefined && target.worker !== this.opts.worker) ||
-      (target.limit !== undefined && target.limit !== this.opts.limit);
+  /**
+   * Switch swarm/selected worker, re-opening the stream if target changed.
+   *
+   * Snapshot policy:
+   * - explicit `snapshot` always wins;
+   * - a stream created with `snapshot: false` (worker-only stream) stays
+   *   snapshot-less across both worker and swarm changes, so it never
+   *   duplicates the board stream's full snapshot;
+   * - otherwise a swarm change requests the full snapshot (even if an
+   *   earlier worker-only change temporarily downgraded this connection to
+   *   `snapshot=0`);
+   * - a worker-only change on a full-snapshot stream reconnects with
+   *   `snapshot=0` so the server sends only worker_init/worker_events/meta/
+   *   posts deltas, not the full ~1.4 MB board snapshot;
+   * - limit-only change keeps the existing snapshot preference.
+   */
+  setTarget(target: {
+    swarm?: string | null;
+    worker?: string | null;
+    limit?: number;
+    snapshot?: boolean;
+  }): void {
+    const swarmChanged = target.swarm !== undefined && target.swarm !== this.opts.swarm;
+    const workerChanged = target.worker !== undefined && target.worker !== this.opts.worker;
+    const limitChanged = target.limit !== undefined && target.limit !== this.opts.limit;
+    let nextSnapshot = this.opts.snapshot;
+    if (target.snapshot !== undefined) nextSnapshot = target.snapshot;
+    else if (this.snapshotless) nextSnapshot = false;
+    else if (swarmChanged) nextSnapshot = true;
+    else if (workerChanged) nextSnapshot = false;
+    const snapshotChanged = nextSnapshot !== this.opts.snapshot;
     this.opts = {
       ...this.opts,
       ...(target.swarm !== undefined ? { swarm: target.swarm } : {}),
       ...(target.worker !== undefined ? { worker: target.worker } : {}),
       ...(target.limit !== undefined ? { limit: target.limit } : {}),
+      snapshot: nextSnapshot,
     };
-    if (changed || !this.es) this.reconnect();
+    if (swarmChanged || workerChanged || limitChanged || snapshotChanged || !this.es) {
+      this.reconnect();
+    }
   }
 
   /** Permanently close the stream and release the AbortSignal listener. */
@@ -558,7 +604,12 @@ export interface StreamHandle {
   (): void;
   close(): void;
   reconnect(): void;
-  setTarget(target: { swarm?: string | null; worker?: string | null; limit?: number }): void;
+  setTarget(target: {
+    swarm?: string | null;
+    worker?: string | null;
+    limit?: number;
+    snapshot?: boolean;
+  }): void;
   readonly stream: WatchStream;
 }
 

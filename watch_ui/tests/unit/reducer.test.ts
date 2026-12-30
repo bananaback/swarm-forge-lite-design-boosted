@@ -568,6 +568,86 @@ describe("reducer: meta updates", () => {
     expect(store.getState().title).toBe("Meta Title");
   });
 
+  it("applyMeta reuses unchanged slice refs (structural equality) on activity-only updates", () => {
+    const { store, flush, pending } = manualStore();
+    const swarm = makeSwarm(3);
+    seed(store, flush, swarm);
+    const base = store.getState();
+    const baseWorkers = base.workers;
+    const baseChannels = base.channels;
+    const baseResources = base.resources;
+    const baseTimers = base.timers;
+    const baseActivity = base.activity;
+
+    // New array/object identities with byte-identical content must keep old refs;
+    // only the changed activity slice gets a new ref.
+    const nextActivity = [{ worker: "knox", kind: "gpu", task: "new task" }];
+    store.applyMeta({
+      workers: baseWorkers.map((w) => ({ ...w })),
+      channels: baseChannels.map((c) => ({ ...c })),
+      resources: baseResources.map((r) => ({ ...r })),
+      activity: nextActivity,
+      timers: baseTimers.map((t) => ({ ...t })),
+      title: base.title,
+      headSeq: base.headSeq,
+    });
+    flush();
+    const s1 = store.getState();
+    expect(s1.activity).not.toBe(baseActivity);
+    expect(s1.activity).toEqual(nextActivity);
+    expect(s1.workers).toBe(baseWorkers);
+    expect(s1.channels).toBe(baseChannels);
+    expect(s1.resources).toBe(baseResources);
+    expect(s1.timers).toBe(baseTimers);
+    expect(s1.posts).toBe(base.posts);
+
+    // Changing workers only: workers ref updates, the other four slices keep refs.
+    const changedWorkers = [...s1.workers, makeWorker("nova", { state: "working" })];
+    store.applyMeta({
+      workers: changedWorkers,
+      channels: s1.channels.map((c) => ({ ...c })),
+      resources: s1.resources.map((r) => ({ ...r })),
+      activity: s1.activity.map((a) => ({ ...a })),
+      timers: s1.timers.map((t) => ({ ...t })),
+      title: s1.title,
+      headSeq: s1.headSeq,
+    });
+    flush();
+    const s2 = store.getState();
+    expect(s2.workers).not.toBe(s1.workers);
+    expect(s2.workers.map((w) => w.name)).toContain("nova");
+    expect(s2.channels).toBe(s1.channels);
+    expect(s2.resources).toBe(s1.resources);
+    expect(s2.activity).toBe(s1.activity);
+    expect(s2.timers).toBe(s1.timers);
+
+    // All-identical meta keeps all five slice refs stable and does not commit.
+    let allSameNotifications = 0;
+    const unsub = store.subscribe(() => {
+      allSameNotifications += 1;
+    });
+    store.applyMeta({
+      workers: s2.workers.map((w) => ({ ...w })),
+      channels: s2.channels.map((c) => ({ ...c })),
+      resources: s2.resources.map((r) => ({ ...r })),
+      activity: s2.activity.map((a) => ({ ...a })),
+      timers: s2.timers.map((t) => ({ ...t })),
+      title: s2.title,
+      headSeq: s2.headSeq,
+    });
+    expect(pending()).toBe(0);
+    flush();
+    expect(allSameNotifications).toBe(0);
+    unsub();
+    const s3 = store.getState();
+    expect(s3).toBe(s2);
+    expect(s3.workers).toBe(s2.workers);
+    expect(s3.channels).toBe(s2.channels);
+    expect(s3.resources).toBe(s2.resources);
+    expect(s3.activity).toBe(s2.activity);
+    expect(s3.timers).toBe(s2.timers);
+  });
+
   it("picks a default worker from meta when none is selected yet", () => {
     const { store, flush } = manualStore();
     seed(store, flush, makeSwarm(0, { workers: [] }));

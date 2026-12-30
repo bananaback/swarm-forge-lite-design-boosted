@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { memo, useEffect, useRef, type RefObject } from "react";
 import { EMOJI_GROUPS } from "../../lib/emoji";
 
 export interface EmojiPickerProps {
@@ -7,7 +7,7 @@ export interface EmojiPickerProps {
   anchorRef?: RefObject<HTMLElement | null>;
 }
 
-export function EmojiPicker({ onPick, onClose, anchorRef }: EmojiPickerProps) {
+export const EmojiPicker = memo(function EmojiPicker({ onPick, onClose, anchorRef }: EmojiPickerProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -59,4 +59,4 @@ export function EmojiPicker({ onPick, onClose, anchorRef }: EmojiPickerProps) {
       </div>
     </div>
   );
-}
+});

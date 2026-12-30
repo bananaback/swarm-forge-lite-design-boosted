@@ -10,7 +10,9 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
+import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -115,6 +117,8 @@ class _WatchState:
         self.default_worker = default_worker
         self.operator_name = (operator_name or os.environ.get("SWARM_OPERATOR_NAME") or "operator").strip() or "operator"
         self.operator_role = (operator_role or os.environ.get("SWARM_OPERATOR_ROLE") or "Operator").strip() or "Operator"
+        self._roots_cache_lock = threading.Lock()
+        self._roots_cache: tuple[tuple[Any, ...], list[dict[str, str]]] | None = None
 
     def operator(self) -> dict[str, str]:
         return {"name": self.operator_name, "role": self.operator_role, "color": "#34d399"}
@@ -299,6 +303,7 @@ _ASSET_MIME = {
 _GZIP_ASSET_EXTS = {".js", ".mjs", ".css", ".html", ".json", ".map", ".svg", ".txt"}
 # (resolved path, mtime_ns, size) -> gzip bytes; bounded so hot reloads do not grow memory.
 _ASSET_GZIP_CACHE: dict[tuple[str, int, int], bytes] = {}
+_ASSET_GZIP_LOCK = threading.Lock()
 
 
 def _watch_ui_dist() -> Path:
@@ -309,10 +314,28 @@ def _watch_ui_dist() -> Path:
 
 
 def _accepts_gzip(header: str | None) -> bool:
-    enc = (header or "").lower()
-    if "gzip" not in enc:
+    """True when Accept-Encoding selects gzip (explicit q>0 or wildcard * q>0)."""
+    if not header:
         return False
-    return re.search(r"gzip\s*;\s*q=0(?:\.0+)?(?=$|,|\s)", enc) is None
+    gzip_q: float | None = None
+    star_q: float | None = None
+    for part in header.split(","):
+        bits = [b.strip().lower() for b in part.split(";")]
+        enc = bits[0]
+        q = 1.0
+        for param in bits[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if enc == "gzip":
+            gzip_q = q
+        elif enc == "*":
+            star_q = q
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    return star_q is not None and star_q > 0.0
 
 
 def _asset_mime(path: Path) -> str:
@@ -321,13 +344,15 @@ def _asset_mime(path: Path) -> str:
 
 def _gzip_cached(target: Path, data: bytes, st: os.stat_result) -> bytes:
     key = (str(target), int(st.st_mtime_ns), int(st.st_size))
-    cached = _ASSET_GZIP_CACHE.get(key)
-    if cached is not None:
-        return cached
-    if len(_ASSET_GZIP_CACHE) >= 64:
-        _ASSET_GZIP_CACHE.clear()
+    with _ASSET_GZIP_LOCK:
+        cached = _ASSET_GZIP_CACHE.get(key)
+        if cached is not None:
+            return cached
     compressed = gzip.compress(data, compresslevel=6, mtime=0)
-    _ASSET_GZIP_CACHE[key] = compressed
+    with _ASSET_GZIP_LOCK:
+        if len(_ASSET_GZIP_CACHE) >= 64:
+            _ASSET_GZIP_CACHE.clear()
+        _ASSET_GZIP_CACHE[key] = compressed
     return compressed
 
 
@@ -383,8 +408,29 @@ def _path_under_prefix(path: Path, prefix: Path) -> bool:
 
 
 def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, str]]:
-    """Allowed roots + quick links for the read-only file browser."""
-    home = Path.home().resolve()
+    """Allowed roots + quick links for the read-only file browser.
+
+    Cached per watch server keyed by active swarm id, swarm-file (mtime_ns,
+    size), SWARM_FILES_ROOTS and home, so polling /api/file/stat does not
+    reload/normalize the full swarm JSON on every request.  A swarm switch or
+    any swarm write changes the key and refreshes the cache.
+    """
+    extra = (os.environ.get("SWARM_FILES_ROOTS") or "").strip()
+    active_id = watch_state.get_active_swarm_id()
+    swarm_sig: tuple[int, int] = (0, 0)
+    if active_id:
+        try:
+            st = store.swarm_path(active_id).stat()
+            swarm_sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            pass
+    home_key = str(Path.home())
+    key = (active_id, swarm_sig, extra, home_key)
+    with watch_state._roots_cache_lock:
+        cached = watch_state._roots_cache
+        if cached is not None and cached[0] == key:
+            return [dict(item) for item in cached[1]]
+    home = Path(home_key).resolve()
     candidates: list[tuple[str, Path]] = []
     try:
         swarm = watch_state.get_swarm()
@@ -399,7 +445,6 @@ def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, s
             ("DSH source", Path("/tmp/deepseek-harness")),
         ]
     )
-    extra = (os.environ.get("SWARM_FILES_ROOTS") or "").strip()
     if extra:
         for raw in extra.split(os.pathsep):
             if raw.strip():
@@ -417,7 +462,9 @@ def _file_roots(store: SwarmStore, watch_state: _WatchState) -> list[dict[str, s
             continue
         seen.add(str(resolved))
         out.append({"name": name, "path": str(resolved)})
-    return out
+    with watch_state._roots_cache_lock:
+        watch_state._roots_cache = (key, out)
+    return [dict(item) for item in out]
 
 
 def _file_denied(path: Path, store: SwarmStore) -> bool:
@@ -651,6 +698,7 @@ def create_watch_server(
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -716,79 +764,103 @@ def create_watch_server(
                     return False
             return True
 
-        def _send_json(self, status: int, data: Any) -> None:
-            body = json.dumps(data).encode("utf-8")
+        def _send_json(self, status: int, data: Any, *, head: bool = False) -> None:
+            raw_body = json.dumps(data).encode("utf-8")
+            use_gzip = len(raw_body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding"))
+            body = gzip.compress(raw_body, compresslevel=6, mtime=0) if use_gzip else raw_body
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if head:
+                return
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
-        def _send_html(self, status: int, body: bytes, *, cache_control: str) -> None:
+        def _send_html(self, status: int, body: bytes, *, cache_control: str, head: bool = False) -> None:
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", cache_control)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            if head:
+                return
             try:
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-        def _send_text(self, status: int, body: bytes, *, cache_control: str) -> None:
+        def _send_text(self, status: int, body: bytes, *, cache_control: str, head: bool = False) -> None:
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Cache-Control", cache_control)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            if head:
+                return
             try:
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-        def _serve_index(self) -> None:
+        def _serve_index(self, *, head: bool = False) -> None:
             dist = _watch_ui_dist()
             index = dist / "index.html"
             try:
                 if index.is_file():
                     body = index.read_bytes()
-                    self._send_html(200, body, cache_control="no-store")
+                    self._send_html(200, body, cache_control="no-store", head=head)
                     return
             except OSError:
                 pass
-            self._send_text(503, _BUILD_HINT_TEXT.encode("utf-8"), cache_control="no-store")
+            self._send_text(503, _BUILD_HINT_TEXT.encode("utf-8"), cache_control="no-store", head=head)
 
-        def _serve_asset(self, route: str) -> None:
+        def _serve_asset(self, route: str, *, head: bool = False) -> None:
             dist = _watch_ui_dist()
             assets_dir = (dist / "assets").resolve()
             rel = unquote(route[len("/assets/"):])
             if not rel or rel.endswith("/"):
-                self._send_json(404, {"error": "Not found"})
+                self._send_json(404, {"error": "Not found"}, head=head)
                 return
             try:
                 target = (assets_dir / rel).resolve()
             except (OSError, ValueError, RuntimeError):
-                self._send_json(403, {"error": "forbidden path"})
+                self._send_json(403, {"error": "forbidden path"}, head=head)
                 return
             try:
                 target.relative_to(assets_dir)
             except ValueError:
-                self._send_json(403, {"error": "forbidden path"})
+                self._send_json(403, {"error": "forbidden path"}, head=head)
                 return
             try:
                 if not target.is_file():
-                    self._send_json(404, {"error": "Not found"})
+                    self._send_json(404, {"error": "Not found"}, head=head)
                     return
                 st = target.stat()
-                data = target.read_bytes()
             except OSError:
-                self._send_json(404, {"error": "Not found"})
+                self._send_json(404, {"error": "Not found"}, head=head)
                 return
             mime = _asset_mime(target)
             compressible = target.suffix.lower() in _GZIP_ASSET_EXTS
             use_gzip = compressible and _accepts_gzip(self.headers.get("Accept-Encoding"))
-            body = _gzip_cached(target, data, st) if use_gzip else data
+            body: bytes | None = None
+            if use_gzip:
+                key = (str(target), int(st.st_mtime_ns), int(st.st_size))
+                with _ASSET_GZIP_LOCK:
+                    body = _ASSET_GZIP_CACHE.get(key)
+            if body is None:
+                try:
+                    data = target.read_bytes()
+                except OSError:
+                    self._send_json(404, {"error": "Not found"}, head=head)
+                    return
+                body = _gzip_cached(target, data, st) if use_gzip else data
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
@@ -800,18 +872,47 @@ def create_watch_server(
                     self.send_header("Content-Encoding", "gzip")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                if head:
+                    return
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-        def _sse_write(self, event: str, data: Any) -> bool:
-            chunk = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+        def _serve_favicon(self, *, head: bool = False) -> None:
+            fav = _watch_ui_dist() / "favicon.ico"
+            if fav.is_file():
+                try:
+                    data = fav.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/x-icon")
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    if not head:
+                        self.wfile.write(data)
+                    return
+                except OSError:
+                    pass
+            self.send_response(204)
+            self.end_headers()
+
+        def _sse_emit_bytes(self, chunk: bytes) -> bool:
+            comp = getattr(self, "_sse_comp", None)
+            if comp is not None:
+                try:
+                    chunk = comp.compress(chunk) + comp.flush(zlib.Z_SYNC_FLUSH)
+                except zlib.error:
+                    return False
             try:
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 return True
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return False
+
+        def _sse_write(self, event: str, data: Any) -> bool:
+            chunk = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+            return self._sse_emit_bytes(chunk)
 
         def _handle_stream(self, qs: dict[str, list[str]]) -> None:
             swarm_id = (qs.get("swarm") or qs.get("id") or [None])[0] or watch_state.get_active_swarm_id() or ""
@@ -820,6 +921,7 @@ def create_watch_server(
                 limit = max(20, min(300, int((qs.get("limit") or ["180"])[0])))
             except ValueError:
                 limit = 180
+            skip_snapshot = str((qs.get("snapshot") or [""])[0]).strip().lower() in {"0", "false", "no", "off"}
 
             if not swarm_id:
                 swarm_id = "empty"
@@ -831,11 +933,18 @@ def create_watch_server(
             swarm_file = store.swarm_path(swarm_id)
             log_file = (store.logs_dir / swarm_id / f"{worker}.jsonl") if has_worker else None
 
+            sse_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+            self._sse_comp = (
+                zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS) if sse_gzip else None
+            )
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-transform")
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
+            if sse_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
 
             last_sig: tuple[int, int] = (0, 0)
@@ -843,13 +952,17 @@ def create_watch_server(
             last_meta_json = ""
             last_log_offset = 0
 
+            # Stat before loading: if a write lands between load and the old
+            # post-load stat, last_sig would point at the newer file while the
+            # loaded snapshot/headSeq is older, permanently hiding that post.
+            # Keeping the pre-load sig guarantees the next poll re-checks.
+            try:
+                st = swarm_file.stat()
+                last_sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
             initial = watch_state.get_swarm(swarm_id)
             if initial:
-                try:
-                    st = swarm_file.stat()
-                    last_sig = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    pass
                 last_head_seq = int(initial["headSeq"])
                 last_meta_json = json.dumps(
                     {
@@ -859,12 +972,12 @@ def create_watch_server(
                         "activity": initial.get("activity") or [],
                         "timers": initial.get("timers") or [],
                         "title": initial["title"],
-                        "headSeq": initial["headSeq"],
                     },
                     sort_keys=True,
                 )
-                if not self._sse_write("snapshot", initial):
-                    return
+                if not skip_snapshot:
+                    if not self._sse_write("snapshot", initial):
+                        return
             else:
                 empty_snap = {
                     "id": swarm_id,
@@ -877,8 +990,9 @@ def create_watch_server(
                     "posts": [],
                     "workers": [],
                 }
-                if not self._sse_write("snapshot", empty_snap):
-                    return
+                if not skip_snapshot:
+                    if not self._sse_write("snapshot", empty_snap):
+                        return
 
             if log_file is not None:
                 init_events, last_log_offset = watch_state.read_jsonl_tail(log_file, limit)
@@ -898,13 +1012,7 @@ def create_watch_server(
                     last_sig = cur_sig
                     snap = watch_state.get_swarm(swarm_id)
                     if snap:
-                        new_posts = [p for p in snap["posts"] if int(p.get("seq", 0)) > last_head_seq]
-                        if new_posts:
-                            last_head_seq = int(snap["headSeq"])
-                            if not self._sse_write(
-                                "posts", {"headSeq": snap["headSeq"], "posts": new_posts}
-                            ):
-                                return
+                        cur_head = int(snap["headSeq"])
                         meta_obj = {
                             "workers": snap["workers"],
                             "channels": snap["channels"],
@@ -912,13 +1020,46 @@ def create_watch_server(
                             "activity": snap.get("activity") or [],
                             "timers": snap.get("timers") or [],
                             "title": snap["title"],
-                            "headSeq": snap["headSeq"],
+                            "headSeq": cur_head,
                         }
-                        meta_json = json.dumps(meta_obj, sort_keys=True)
+                        meta_json = json.dumps(
+                            {k: v for k, v in meta_obj.items() if k != "headSeq"},
+                            sort_keys=True,
+                        )
+                        sent_reset_snapshot = False
+                        if cur_head < last_head_seq:
+                            # Board reset/rewind (headSeq regressed): reset the
+                            # cursor and re-send full state so posts are never
+                            # silently swallowed by a high watermark.
+                            last_head_seq = 0
+                            last_meta_json = ""
+                            if skip_snapshot:
+                                if not self._sse_write(
+                                    "posts", {"headSeq": cur_head, "posts": snap["posts"]}
+                                ):
+                                    return
+                            else:
+                                if not self._sse_write("snapshot", snap):
+                                    return
+                                sent_reset_snapshot = True
+                            last_head_seq = cur_head
+                        else:
+                            new_posts = [
+                                p for p in snap["posts"] if int(p.get("seq", 0)) > last_head_seq
+                            ]
+                            if new_posts:
+                                last_head_seq = cur_head
+                                if not self._sse_write(
+                                    "posts", {"headSeq": cur_head, "posts": new_posts}
+                                ):
+                                    return
                         if meta_json != last_meta_json:
                             last_meta_json = meta_json
-                            if not self._sse_write("meta", meta_obj):
-                                return
+                            # A reset snapshot already carries full meta state;
+                            # only send a separate meta frame on delta paths.
+                            if not sent_reset_snapshot:
+                                if not self._sse_write("meta", meta_obj):
+                                    return
 
                 # Check worker JSONL updates
                 if log_file is not None:
@@ -933,10 +1074,7 @@ def create_watch_server(
 
                 if time.monotonic() - last_ping >= 15.0:
                     last_ping = time.monotonic()
-                    try:
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
+                    if not self._sse_emit_bytes(b": ping\n\n"):
                         return
 
         def do_POST(self) -> None:  # noqa: N802
@@ -1043,6 +1181,32 @@ def create_watch_server(
                 return
             self._send_json(405, {"error": "Method not allowed"})
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            if not self._guard_request(mutation=False):
+                return
+            parsed = urlparse(self.path or "/")
+            route = parsed.path
+            if route in {"/", "/index.html"}:
+                self._serve_index(head=True)
+                return
+            if route == "/assets/" or route.startswith("/assets/"):
+                self._serve_asset(route, head=True)
+                return
+            if route == "/favicon.ico":
+                self._serve_favicon(head=True)
+                return
+            if route == "/api/health":
+                self._send_json(200, {"ok": True, "home": str(store.home_dir), "version": WATCH_UI_VERSION}, head=True)
+                return
+            if route == "/api/boot":
+                self._send_json(200, {
+                    "defaultWorker": watch_state.default_worker,
+                    "operator": watch_state.operator(),
+                    "version": WATCH_UI_VERSION,
+                }, head=True)
+                return
+            self._send_json(404, {"error": "Not found"}, head=True)
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._guard_request(mutation=False):
                 return
@@ -1059,21 +1223,7 @@ def create_watch_server(
                 return
 
             if route == "/favicon.ico":
-                fav = _watch_ui_dist() / "favicon.ico"
-                if fav.is_file():
-                    try:
-                        data = fav.read_bytes()
-                        self.send_response(200)
-                        self.send_header("Content-Type", "image/x-icon")
-                        self.send_header("Cache-Control", "public, max-age=86400")
-                        self.send_header("Content-Length", str(len(data)))
-                        self.end_headers()
-                        self.wfile.write(data)
-                        return
-                    except OSError:
-                        pass
-                self.send_response(204)
-                self.end_headers()
+                self._serve_favicon()
                 return
 
             if route == "/api/health":

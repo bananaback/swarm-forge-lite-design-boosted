@@ -129,6 +129,12 @@ export interface WatchStore extends ReadableStore<WatchState> {
   handlersFor: (epoch?: number) => StreamHandlers;
   /** Strict handlers bound to the current epoch at call time. */
   bindHandlers: (epoch?: number) => StreamHandlers;
+  /**
+   * Handlers for the split-stream worker-only SSE (`snapshot:false`): applies
+   * only `worker_init`/`worker_events` bound to `epoch` (default: current);
+   * ignores board frames and connection status so the board stream owns those.
+   */
+  workerHandlersFor: (epoch?: number) => StreamHandlers;
   getEpoch: () => number;
   /** Advance the target epoch and ignore non-snapshot events until the next snapshot. */
   beginSwarmEpoch: () => void;
@@ -156,6 +162,16 @@ export interface WatchStore extends ReadableStore<WatchState> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Structural JSON equality used to keep unchanged meta slice references. */
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 function emptyUi(): WatchUiState {
@@ -209,6 +225,12 @@ interface WorkerDraft {
 interface Draft {
   epoch: number;
   awaitingSnapshot: boolean;
+  /**
+   * Epoch in which an explicit-epoch worker stream delivered events before the
+   * board snapshot (split-stream design: worker-only SSE has snapshot=0). Such
+   * drafts belong to the new target and survive that snapshot's swarm change.
+   */
+  preSnapshotWorkerEpoch: number | null;
   connection: ConnectionStatus;
   connectionReason: string | null;
   boot: BootInfo | null;
@@ -284,6 +306,7 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
   const draft: Draft = {
     epoch: initial.epoch,
     awaitingSnapshot: initial.awaitingSnapshot,
+    preSnapshotWorkerEpoch: null,
     connection: initial.connection,
     connectionReason: initial.connectionReason,
     boot: initial.boot,
@@ -480,8 +503,12 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     draft.awaitingSnapshot = false;
     const nextId = typeof swarm.id === "string" ? swarm.id : draft.swarmId;
     const swarmChanged = nextId !== draft.swarmId;
+    const keepPreSnapshotDrafts =
+      draft.preSnapshotWorkerEpoch !== null &&
+      draft.preSnapshotWorkerEpoch === draft.epoch;
+    draft.preSnapshotWorkerEpoch = null;
     if (swarmChanged) {
-      draft.workerDrafts.clear();
+      if (!keepPreSnapshotDrafts) draft.workerDrafts.clear();
       draft.workerStreamsDirty = true;
       draft.workerStreamsRebuild = true;
       draft.selectedWorker = "";
@@ -584,29 +611,68 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
   const applyMeta = (meta: StreamMeta, epoch?: number): void => {
     if (!acceptEpoch(epoch) || draft.awaitingSnapshot) return;
     if (!isRecord(meta)) return;
-    if (typeof meta.title === "string" && meta.title) draft.title = meta.title;
+    let changed = false;
+    if (typeof meta.title === "string" && meta.title && meta.title !== draft.title) {
+      draft.title = meta.title;
+      changed = true;
+    }
     if (
       typeof meta.headSeq === "number" &&
       Number.isFinite(meta.headSeq) &&
       meta.headSeq > draft.headSeq
     ) {
       draft.headSeq = meta.headSeq;
+      changed = true;
     }
-    if (Array.isArray(meta.workers)) draft.workers = meta.workers;
-    if (Array.isArray(meta.channels)) draft.channels = meta.channels;
-    if (Array.isArray(meta.resources)) draft.resources = meta.resources;
-    if (Array.isArray(meta.activity)) draft.activity = meta.activity;
-    if (Array.isArray(meta.timers)) draft.timers = meta.timers;
-    draft.selectedWorker = pickDefaultWorker(draft);
+    // Per-field structural reuse: meta frames repeat unchanged slices (e.g. an
+    // activity-only tick carries identical workers/channels/resources/timers).
+    // Keeping the old references prevents cascading App -> Taskboard re-renders.
+    if (Array.isArray(meta.workers) && !jsonEqual(meta.workers, draft.workers)) {
+      draft.workers = meta.workers;
+      changed = true;
+    }
+    if (Array.isArray(meta.channels) && !jsonEqual(meta.channels, draft.channels)) {
+      draft.channels = meta.channels;
+      changed = true;
+    }
+    if (Array.isArray(meta.resources) && !jsonEqual(meta.resources, draft.resources)) {
+      draft.resources = meta.resources;
+      changed = true;
+    }
+    if (Array.isArray(meta.activity) && !jsonEqual(meta.activity, draft.activity)) {
+      draft.activity = meta.activity;
+      changed = true;
+    }
+    if (Array.isArray(meta.timers) && !jsonEqual(meta.timers, draft.timers)) {
+      draft.timers = meta.timers;
+      changed = true;
+    }
+    const nextSelected = pickDefaultWorker(draft);
+    if (nextSelected !== draft.selectedWorker) {
+      draft.selectedWorker = nextSelected;
+      changed = true;
+    }
+    if (!changed) return;
     markDirty();
     scheduleFlush();
+  };
+
+  const allowWorkerEvent = (epoch?: number): boolean => {
+    if (!acceptEpoch(epoch)) return false;
+    // Unbound handlers stay gated until the first snapshot; an explicit-epoch
+    // handler belongs to the current target, so a worker-only stream
+    // (snapshot=0) may deliver worker_init/worker_events before the board
+    // snapshot arrives.
+    if (draft.awaitingSnapshot && epoch === undefined) return false;
+    if (draft.awaitingSnapshot) draft.preSnapshotWorkerEpoch = draft.epoch;
+    return true;
   };
 
   const applyWorkerInit = (
     payload: { worker: string; events: WorkerEvent[] },
     epoch?: number,
   ): void => {
-    if (!acceptEpoch(epoch) || draft.awaitingSnapshot) return;
+    if (!allowWorkerEvent(epoch)) return;
     if (!isRecord(payload)) return;
     const worker = typeof payload.worker === "string" ? payload.worker : "";
     if (!worker) return;
@@ -629,7 +695,7 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     payload: { worker: string; events: WorkerEvent[] },
     epoch?: number,
   ): void => {
-    if (!acceptEpoch(epoch) || draft.awaitingSnapshot) return;
+    if (!allowWorkerEvent(epoch)) return;
     if (!isRecord(payload)) return;
     const worker = typeof payload.worker === "string" ? payload.worker : "";
     if (!worker) return;
@@ -747,6 +813,7 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
   const beginSwarmEpoch = (): void => {
     draft.epoch += 1;
     draft.awaitingSnapshot = true;
+    draft.preSnapshotWorkerEpoch = null;
     markDirty();
     flushNow();
   };
@@ -754,6 +821,7 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
   const resetSwarm = (): void => {
     draft.epoch += 1;
     draft.awaitingSnapshot = true;
+    draft.preSnapshotWorkerEpoch = null;
     draft.swarmId = "";
     draft.title = "";
     draft.cwd = null;
@@ -880,6 +948,29 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
   const bindHandlers = (epoch?: number): StreamHandlers =>
     handlersFor(epoch ?? draft.epoch);
 
+  const workerHandlersFor = (epoch?: number): StreamHandlers => {
+    const bound = epoch ?? draft.epoch;
+    const strict = (): boolean => bound === draft.epoch;
+    const onWorkerInit: StreamHandlers["onWorkerInit"] = (payload) => {
+      if (!strict()) return;
+      applyWorkerInit(payload, bound);
+    };
+    const onWorkerEvents: StreamHandlers["onWorkerEvents"] = (payload) => {
+      if (!strict()) return;
+      applyWorkerEvents(payload, bound);
+    };
+    return {
+      // Board frames/status belong to the board stream; ignore them here so
+      // the worker-only stream cannot duplicate or mask board state.
+      onSnapshot: () => {},
+      onPosts: () => {},
+      onMeta: () => {},
+      onWorkerInit,
+      onWorkerEvents,
+      onStatus: () => {},
+    };
+  };
+
   const handlers: StreamHandlers = autoHandlers;
 
   const dispose = (): void => {
@@ -895,6 +986,7 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     handlers,
     handlersFor,
     bindHandlers,
+    workerHandlersFor,
     getEpoch: (): number => draft.epoch,
     beginSwarmEpoch,
     applyEvent,
@@ -1050,6 +1142,8 @@ export const watchActions = {
   beginSwarmEpoch: (): void => watchStore.beginSwarmEpoch(),
   handlersFor: (epoch?: number): StreamHandlers => watchStore.handlersFor(epoch),
   bindHandlers: (epoch?: number): StreamHandlers => watchStore.bindHandlers(epoch),
+  workerHandlersFor: (epoch?: number): StreamHandlers =>
+    watchStore.workerHandlersFor(epoch),
   setStatus: (connected: boolean, reason?: string): void =>
     watchStore.setStatus(connected, reason),
   setConnection: (status: ConnectionStatus, reason?: string | null): void =>

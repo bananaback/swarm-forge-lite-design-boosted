@@ -1415,3 +1415,258 @@ def test_watch_static_serving_assets_gzip_traversal_and_guards(tmp_path: Path, m
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_watch_gzip_json_sse_snapshot_zero_and_head(tmp_path: Path, monkeypatch):
+    """Perf follow-up: gzip JSON/SSE, snapshot=0 stream, HEAD static, q=0 negotiation."""
+    import gzip
+    import http.client
+    import urllib.parse
+    import zlib
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Gzip SSE Head Test", cwd=str(ws))
+    mgr.add(name="w1", brief="perf task")
+    sid = mgr.active_swarm_id
+    log_file = store.worker_log_path(sid, "w1")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        json.dumps({"type": "status", "phase": "turn_start", "ts": now_iso()}) + "\n",
+        encoding="utf-8",
+    )
+    big = ws / "big.txt"
+    big.write_text(("line of text for gzip response testing\n" * 120), encoding="utf-8")
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def raw(method: str, path: str, headers: dict[str, str] | None = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        body = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        status = resp.status
+        conn.close()
+        return status, hdrs, body
+
+    try:
+        # --- gzip JSON: large responses compressed + Vary; identity without header ---
+        status, hdrs, gz = raw("GET", f"/api/swarm?id={sid}", {"Accept-Encoding": "gzip"})
+        assert status == 200
+        assert hdrs.get("content-encoding") == "gzip"
+        assert "Accept-Encoding" in hdrs.get("vary", "")
+        assert gz[:2] == b"\x1f\x8b"
+        assert int(hdrs.get("content-length", "0")) == len(gz)
+        gz_snap = json.loads(gzip.decompress(gz))
+
+        status, hdrs_plain, plain = raw("GET", f"/api/swarm?id={sid}")
+        assert status == 200 and "content-encoding" not in hdrs_plain
+        assert gz_snap == json.loads(plain)
+        assert len(gz) < len(plain)
+
+        status, hdrs, gz = raw(
+            "GET",
+            "/api/file?path=" + urllib.parse.quote(str(big), safe=""),
+            {"Accept-Encoding": "gzip"},
+        )
+        assert status == 200 and hdrs.get("content-encoding") == "gzip"
+        assert "Accept-Encoding" in hdrs.get("vary", "")
+        gz_file = json.loads(gzip.decompress(gz))
+        assert gz_file["exists"] is True
+        assert "line of text for gzip response testing" in gz_file["content"]
+        status, _, plain = raw("GET", "/api/file?path=" + urllib.parse.quote(str(big), safe=""))
+        assert gz_file == json.loads(plain)
+        assert len(gz) < len(plain)
+
+        # Small JSON stays identity (threshold ~1KB); q=0 disables gzip.
+        status, hdrs, body = raw("GET", "/api/boot", {"Accept-Encoding": "gzip"})
+        assert status == 200 and "content-encoding" not in hdrs
+        assert json.loads(body)["version"] == "2.0"
+        for enc in ("gzip;q=0", "gzip;q=0.0, *;q=0", "*;q=0"):
+            status, hdrs, body = raw("GET", f"/api/swarm?id={sid}", {"Accept-Encoding": enc})
+            assert status == 200 and "content-encoding" not in hdrs, f"q=0 failed for {enc}"
+            assert json.loads(body)["id"] == sid
+
+        # --- HEAD static: 200 headers, Content-Length, no body ---
+        status, hdrs, idx_body = raw("GET", "/")
+        assert status == 200
+        idx_len = int(hdrs.get("content-length", "0"))
+        assert idx_len == len(idx_body)
+        for path in ("/", "/index.html"):
+            status, hdrs, body = raw("HEAD", path)
+            assert status == 200, f"HEAD {path}: {status}"
+            assert body == b""
+            assert hdrs.get("content-type", "").startswith("text/html")
+            assert hdrs.get("cache-control") == "no-store"
+            assert int(hdrs.get("content-length", "0")) == idx_len
+
+        refs = re.findall(r'(?:src|href)="(/assets/[^"]+)"', idx_body.decode("utf-8"))
+        js_ref = next(ref for ref in refs if ref.endswith(".js"))
+        status, hdrs, js_plain = raw("GET", js_ref)
+        assert status == 200
+        status, hdrs, js_gz = raw("GET", js_ref, {"Accept-Encoding": "gzip"})
+        assert status == 200 and hdrs.get("content-encoding") == "gzip"
+
+        status, hdrs, body = raw("HEAD", js_ref)
+        assert status == 200 and body == b""
+        assert hdrs.get("content-type") == "application/javascript; charset=utf-8"
+        assert hdrs.get("cache-control") == "public, max-age=31536000, immutable"
+        assert "Accept-Encoding" in hdrs.get("vary", "")
+        assert int(hdrs.get("content-length", "0")) == len(js_plain)
+
+        status, hdrs, body = raw("HEAD", js_ref, {"Accept-Encoding": "gzip"})
+        assert status == 200 and body == b""
+        assert hdrs.get("content-encoding") == "gzip"
+        assert int(hdrs.get("content-length", "0")) == len(js_gz)
+
+        status, hdrs, body = raw("HEAD", "/assets/does-not-exist.js")
+        assert status == 404 and body == b""
+        for bad in ("/assets/../index.html", "/assets/%2e%2e/index.html"):
+            status, hdrs, body = raw("HEAD", bad)
+            assert status in (403, 404) and body == b""
+        status, _, _ = raw("HEAD", "/", {"Host": "evil.example"})
+        assert status == 403
+
+        # --- gzip SSE: gzip Content-Encoding + incremental frames with Z_SYNC_FLUSH ---
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request(
+            "GET",
+            f"/api/stream?swarm={sid}&worker=w1",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        resp = conn.getresponse()
+        try:
+            assert resp.status == 200
+            assert "text/event-stream" in resp.getheader("Content-Type", "")
+            assert resp.getheader("Content-Encoding") == "gzip"
+            assert "Accept-Encoding" in resp.getheader("Vary", "")
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            raw_seen = b""
+            text = b""
+            deadline = time.monotonic() + 8.0
+
+            def pump_until(marker: bytes) -> None:
+                nonlocal raw_seen, text
+                while marker not in text:
+                    assert time.monotonic() < deadline, f"timed out waiting for {marker!r}"
+                    chunk = resp.read1(4096)
+                    assert chunk, f"SSE gzip stream closed waiting for {marker!r}"
+                    raw_seen += chunk
+                    text += dec.decompress(chunk)
+
+            pump_until(b"event: snapshot")
+            pump_until(b"event: worker_init")
+            assert raw_seen[:2] == b"\x1f\x8b"
+            body_text = text.decode("utf-8", errors="replace")
+            m = re.search(r"event: snapshot\ndata: (.*)\n", body_text)
+            assert m, "decompressed SSE missing snapshot frame"
+            snap = json.loads(m.group(1))
+            assert snap["title"] == "Gzip SSE Head Test"
+            assert "event: worker_init" in body_text
+
+            mgr.post_message(text="SSE gzip live push")
+            pump_until(b"SSE gzip live push")
+            body_text = text.decode("utf-8", errors="replace")
+            assert "event: posts" in body_text
+            assert "SSE gzip live push" in body_text
+        finally:
+            conn.close()
+
+        # --- snapshot=0: skip initial full snapshot; worker_init + posts deltas still flow ---
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/stream?swarm={sid}&worker=w1&snapshot=0",
+            timeout=5,
+        ) as sse:
+            assert sse.status == 200
+            assert "text/event-stream" in sse.headers.get("Content-Type", "")
+            assert sse.headers.get("Content-Encoding") is None
+            first_ev = sse.readline().decode("utf-8").strip()
+            first_data = sse.readline().decode("utf-8").strip()
+            _ = sse.readline()
+            assert first_ev == "event: worker_init", f"snapshot=0 first event was {first_ev!r}"
+            assert first_data.startswith("data: ")
+            wi = json.loads(first_data[len("data: "):])
+            assert wi["worker"] == "w1" and isinstance(wi["events"], list)
+
+            mgr.post_message(text="snapshot=0 live push")
+            saw_posts = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                line = sse.readline().decode("utf-8").strip()
+                assert line != "event: snapshot", "snapshot=0 must not send initial snapshot"
+                if line == "event: posts":
+                    payload = sse.readline().decode("utf-8").strip()
+                    assert "snapshot=0 live push" in payload
+                    saw_posts = True
+                    break
+            assert saw_posts is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_watch_file_roots_cache_refreshes_on_swarm_and_cwd_change(tmp_path: Path, monkeypatch):
+    """Perf #1484: cached file roots must refresh on cwd change + swarm switch; Nagle off."""
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    ws3 = tmp_path / "ws3"
+    for d in (ws1, ws2, ws3):
+        d.mkdir()
+    (ws1 / "one.txt").write_text("one", encoding="utf-8")
+    (ws2 / "two.txt").write_text("two", encoding="utf-8")
+    (ws3 / "three.txt").write_text("three", encoding="utf-8")
+
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Roots Cache One", cwd=str(ws1))
+    sid1 = mgr.active_swarm_id
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str):
+        return _file_browser_get(port, path)
+
+    def roots() -> dict[str, str]:
+        status, data = get("/api/files")
+        assert status == 200, data
+        return {r["name"]: r["path"] for r in data["roots"]}
+
+    try:
+        assert server.RequestHandlerClass.disable_nagle_algorithm is True
+        assert roots().get("Swarm workspace") == str(ws1.resolve())
+        status, _ = get("/api/file?path=" + str(ws2 / "two.txt"))
+        assert status == 403
+
+        # Same active swarm, cwd changed -> swarm file signature changes cache key.
+        swarm = store.load_swarm(sid1)
+        assert swarm is not None
+        swarm["cwd"] = str(ws2)
+        swarm["title"] = "Roots Cache Cwd Changed"
+        store.save_swarm(swarm)
+        assert roots().get("Swarm workspace") == str(ws2.resolve())
+        status, _ = get("/api/file?path=" + str(ws1 / "one.txt"))
+        assert status == 403
+
+        # Swarm switch -> active id changes cache key; old root must no longer be allowed.
+        mgr.reset(title="Roots Cache Three", cwd=str(ws3))
+        assert mgr.active_swarm_id != sid1
+        assert roots().get("Swarm workspace") == str(ws3.resolve())
+        status, _ = get("/api/file?path=" + str(ws2 / "two.txt"))
+        assert status == 403
+        status, data = get("/api/file/stat?path=" + str(ws3 / "three.txt"))
+        assert status == 200 and data["exists"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
