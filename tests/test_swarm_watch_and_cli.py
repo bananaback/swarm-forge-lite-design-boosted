@@ -506,6 +506,8 @@ def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Pa
             html = resp.read().decode("utf-8")
             assert "/room-update <task>" in html
             assert "roomupd-badge" in html and "isRoomUpdatePost" in html
+            # Slash-command autocomplete in the same composer popup (Tab/Enter).
+            assert "commandCandidates" in html and "commandContext" in html and "filteredCommands" in html
 
         status, data = post("/room-update add a research lane")
         assert status == 200 and data["ok"] is True

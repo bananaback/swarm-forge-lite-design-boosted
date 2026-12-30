@@ -828,6 +828,7 @@ let composeHintTimer = null;
 let composeMentionQuery = null;
 let composeMentionIndex = 0;
 let composeMentionItems = [];
+let composeMenuMode = 'mention';
 
 function syncCompose() {
   const s = state.swarm; if (!s) return;
@@ -907,8 +908,24 @@ function mentionContext() {
   if (!m) return null;
   return { start: before.length - m[2].length - 1, end: caret, query: m[2] };
 }
+function commandContext() {
+  const el = $('composeInput'); if (!el) return null;
+  const caret = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+  const before = el.value.slice(0, caret);
+  const m = /^\\s*\\/([A-Za-z-]*)$/.exec(before);
+  if (!m) return null;
+  return { start: before.lastIndexOf('/'), end: caret, query: m[1] };
+}
+function commandCandidates() {
+  return [{ value: 'room-update', kind: 'command', hint: 'start a room-improvement task (pings @atlas)' }];
+}
+function filteredCommands(query) {
+  const scored = commandCandidates().map((c, i) => ({ c, i, score: fuzzyScore(query, c.value) })).filter((x) => x.score >= 0);
+  scored.sort((a, b) => b.score - a.score || a.i - b.i);
+  return scored.map((x) => x.c);
+}
 function closeMentionMenu() {
-  composeMentionItems = []; composeMentionQuery = null;
+  composeMentionItems = []; composeMentionQuery = null; composeMenuMode = 'mention';
   const menu = $('mentionMenu'); if (menu) { menu.classList.remove('open'); menu.innerHTML = ''; }
 }
 function moveMention(delta) {
@@ -920,30 +937,34 @@ function moveMention(delta) {
 }
 function updateMentionMenu() {
   const el = $('composeInput'); const menu = $('mentionMenu'); if (!el || !menu) return;
-  const ctx = mentionContext();
+  const cmd = commandContext();
+  const ctx = cmd || mentionContext();
   if (!ctx) { closeMentionMenu(); return; }
+  composeMenuMode = cmd ? 'command' : 'mention';
   if (ctx.query !== composeMentionQuery) { composeMentionIndex = 0; composeMentionQuery = ctx.query; }
-  const items = filteredMentions(ctx.query);
+  const items = cmd ? filteredCommands(ctx.query) : filteredMentions(ctx.query);
   if (!items.length) {
     composeMentionItems = [];
-    menu.innerHTML = '<div class="mention-empty">No matching agent</div>';
+    menu.innerHTML = '<div class="mention-empty">' + (cmd ? 'No matching command' : 'No matching agent') + '</div>';
     menu.classList.add('open');
     return;
   }
   composeMentionItems = items.slice(0, 30);
   if (composeMentionIndex >= composeMentionItems.length) composeMentionIndex = 0;
-  menu.innerHTML = composeMentionItems.map((c, i) => '<div class="mention-item'+(i === composeMentionIndex ? ' active' : '')+'" data-i="'+i+'" role="option" aria-selected="'+(i === composeMentionIndex)+'"><span class="mention-name mono">@'+esc(c.value)+'</span><span class="mention-hint">'+esc(c.hint || (c.kind === 'all' ? 'everyone' : 'agent'))+'</span></div>').join('');
+  menu.innerHTML = composeMentionItems.map((c, i) => '<div class="mention-item'+(i === composeMentionIndex ? ' active' : '')+'" data-i="'+i+'" role="option" aria-selected="'+(i === composeMentionIndex)+'"><span class="mention-name mono">'+(cmd ? '/' : '@')+esc(c.value)+'</span><span class="mention-hint">'+esc(c.hint || (c.kind === 'all' ? 'everyone' : 'agent'))+'</span></div>').join('');
   menu.classList.add('open');
   for (const item of menu.querySelectorAll('.mention-item')) item.addEventListener('mousedown', (ev) => { ev.preventDefault(); acceptMention(Number(item.dataset.i)); });
   const active = menu.querySelector('.mention-item.active'); if (active) active.scrollIntoView({ block: 'nearest' });
 }
 function acceptMention(i) {
   const el = $('composeInput'); if (!el) return;
-  const item = composeMentionItems[i]; const ctx = mentionContext();
+  const item = composeMentionItems[i];
+  const isCmd = composeMenuMode === 'command';
+  const ctx = isCmd ? commandContext() : mentionContext();
   if (!item || !ctx) { closeMentionMenu(); return; }
   const before = el.value.slice(0, ctx.start);
   const after = el.value.slice(ctx.end);
-  const insertion = '@' + item.value + ' ';
+  const insertion = (isCmd ? '/' : '@') + item.value + ' ';
   el.value = before + insertion + after;
   const pos = (before + insertion).length;
   el.setSelectionRange(pos, pos);
