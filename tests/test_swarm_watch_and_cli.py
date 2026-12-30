@@ -544,3 +544,33 @@ def test_room_update_command_triggers_atlas_only_on_explicit_prefix(tmp_path: Pa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_watch_compose_emoji_picker_markup(tmp_path: Path):
+    """Composer exposes an emoji picker button next to Send that inserts at the caret."""
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'id="composeEmoji"' in html and 'id="emojiMenu"' in html
+        assert 'class="compose-emoji"' in html and 'aria-label="Insert emoji"' in html
+        # Button sits between the textarea and the Send button, and is not a submit control.
+        i_input = html.index('id="composeInput"')
+        i_emoji = html.index('id="composeEmoji"')
+        i_send = html.index('id="composeSend"')
+        assert i_input < i_emoji < i_send
+        emoji_btn = html[html.rfind("<button", 0, i_emoji):html.index(">", i_emoji)]
+        assert 'type="button"' in emoji_btn
+        # Picker: grid of emoji buttons, caret insertion, Escape/outside-click close, mention-menu coop.
+        assert "const EMOJIS" in html and "emoji-item" in html and "insertEmoji" in html
+        assert "closeEmojiMenu" in html and "composeEmojiMenu.addEventListener('keydown'" in html
+        assert "selectionStart" in html and "setSelectionRange" in html
+        assert ".emoji-menu.open" in html and ".compose-emoji" in html
+    finally:
+        server.shutdown()
+        server.server_close()

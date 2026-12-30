@@ -301,6 +301,15 @@ When `atlas` receives `[room-update]`:
 - If the room is broken: roll back the code commit, restart watch+ticker, and
   announce. Structural changes (wake routing, timers, launchQueue, onboarding,
   state schema, auth) need the operator's explicit `go` + state backup first.
+- **Current sandbox boundary / who applies the last step:** a worker (including
+  atlas) cannot write the live pack (`tools/swarm` is outside its writable
+  workspace) and cannot leave a detached `watch`/`ticker` process alive from its
+  turn cgroup. So the implementer delivers a **tested patch + exact `patch -p1`
+  command + restart scope** under `optimization/wave15/patches/` and mentions
+  `@coordinator`; the coordinator/lead (or operator, or a future out-of-band
+  upgrader) applies it and restarts only `watch`/`ticker`. Workers, runners and
+  DSH sessions are never restarted. This is the expected handoff, not a stalled
+  update.
 - Normal room/engine work ignores `[room-update]`; room updates do not
   false-trigger from ordinary collaboration.
 

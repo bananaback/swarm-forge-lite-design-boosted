@@ -104,6 +104,17 @@ def _run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedP
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_worker_turn_env(monkeypatch):
+    """Tests run both from a shell and from inside an atlas/worker DSH turn.
+
+    A worker turn exports SWARM_IN_WORKER_TURN=1, which makes manager wakes
+    defer to launchQueue instead of launching directly. Contract tests assume
+    direct launches, so drop that marker so the same suite passes in both places.
+    """
+    monkeypatch.delenv("SWARM_IN_WORKER_TURN", raising=False)
+
+
 @pytest.fixture(name="run_tool")
 def run_tool_fixture():
     return _run

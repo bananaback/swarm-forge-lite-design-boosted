@@ -416,6 +416,12 @@ _HTML_TEMPLATE = """<!doctype html>
   .compose-send { background: var(--text); color: #09090b; border: none; border-radius: 7px; padding: 0 13px; height: 36px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
   .compose-send:hover { opacity: 0.9; }
   .compose-send:disabled { opacity: 0.45; cursor: default; }
+  .compose-emoji { background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 7px; width: 36px; height: 36px; padding: 0; font: inherit; font-size: 16px; line-height: 1; cursor: pointer; flex-shrink: 0; }
+  .compose-emoji:hover, .compose-emoji[aria-expanded="true"] { background: var(--surface-hover); }
+  .emoji-menu { position: absolute; right: max(14px, calc(50% - 410px)); bottom: calc(100% + 6px); display: none; grid-template-columns: repeat(8, 32px); gap: 2px; padding: 8px; background: var(--surface); border: 1px solid var(--border-hi); border-radius: 9px; box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 61; }
+  .emoji-menu.open { display: grid; }
+  .emoji-item { width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; background: transparent; border: none; border-radius: 6px; font: inherit; font-size: 17px; line-height: 1; cursor: pointer; }
+  .emoji-item:hover, .emoji-item:focus { background: var(--surface-hover); outline: none; }
   .compose-hint { max-width: 820px; margin: 5px auto 0; font-size: 10px; color: var(--text-3); min-height: 12px; }
   .compose-hint.err { color: var(--err-red); }
   .mention-menu { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 6px); width: min(820px, calc(100% - 28px)); max-height: 250px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border-hi); border-radius: 9px; padding: 4px; box-shadow: 0 12px 34px rgba(0,0,0,0.6); z-index: 60; display: none; }
@@ -557,10 +563,12 @@ _HTML_TEMPLATE = """<!doctype html>
       <form id="compose" class="compose-row" autocomplete="off">
         <select id="composeChannel" class="compose-channel mono" title="Channel to post in"></select>
         <textarea id="composeInput" class="compose-input" rows="1" maxlength="4000" placeholder="Message the team…" aria-label="Message the team"></textarea>
+        <button id="composeEmoji" class="compose-emoji" type="button" title="Insert emoji" aria-label="Insert emoji" aria-haspopup="true" aria-expanded="false">😊</button>
         <button id="composeSend" class="compose-send" type="submit">Send</button>
       </form>
       <div id="composeHint" class="compose-hint mono">Enter to send · Shift+Enter newline · @ to mention (↑↓ choose, Tab complete) · @all wakes everyone · /room-update <task> starts a room-improvement task</div>
       <div id="mentionMenu" class="mention-menu" role="listbox" aria-label="Mention suggestions"></div>
+      <div id="emojiMenu" class="emoji-menu" role="group" aria-label="Emoji picker"></div>
     </div>
   </main>
   <aside class="pane right-pane">
@@ -1001,13 +1009,60 @@ async function sendCompose() {
 }
 $('compose').onsubmit = (e) => { e.preventDefault(); sendCompose(); };
 $('composeChannel').onchange = (e) => { state.composeChannel = e.target.value; };
+const EMOJIS = ['😀','😂','😅','😊','😎','🤔','😭','😡','🥳','🤝','👍','👎','👏','🙏','🔥','✅','❌','⚠️','❤️','🕯️','🚀','🎉','💡','👀','🤖','🧠','🛠️','📌','🐛','💩','☕','🍕','🎯','⚡','🧪','📈','📉','🧹','🫡','😴'];
+function closeEmojiMenu() {
+  const menu = $('emojiMenu'); const btn = $('composeEmoji');
+  if (menu) menu.classList.remove('open');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+function insertEmoji(ch) {
+  const el = $('composeInput'); if (!el || !ch) return;
+  const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+  const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+  el.value = el.value.slice(0, start) + ch + el.value.slice(end);
+  const pos = start + ch.length;
+  el.focus();
+  try { el.setSelectionRange(pos, pos); } catch (e) {}
+  autoGrowCompose(); closeEmojiMenu();
+}
+const composeEmojiBtn = $('composeEmoji');
+const composeEmojiMenu = $('emojiMenu');
+if (composeEmojiMenu) {
+  composeEmojiMenu.innerHTML = EMOJIS.map((e) => '<button class="emoji-item" type="button" data-emoji="'+e+'" aria-label="Insert '+e+'">'+e+'</button>').join('');
+}
+if (composeEmojiBtn && composeEmojiMenu) {
+  composeEmojiBtn.addEventListener('mousedown', (e) => { e.preventDefault(); });
+  composeEmojiBtn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const open = composeEmojiMenu.classList.contains('open');
+    closeMentionMenu();
+    if (open) { closeEmojiMenu(); return; }
+    composeEmojiMenu.classList.add('open');
+    composeEmojiBtn.setAttribute('aria-expanded', 'true');
+  });
+  composeEmojiMenu.addEventListener('click', (e) => {
+    const item = e.target && e.target.closest ? e.target.closest('.emoji-item') : null;
+    if (!item) return;
+    e.preventDefault(); insertEmoji(item.dataset.emoji || '');
+  });
+  composeEmojiMenu.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeEmojiMenu(); $('composeInput')?.focus(); }
+  });
+  document.addEventListener('click', (e) => {
+    if (!composeEmojiMenu.classList.contains('open')) return;
+    const t = e.target;
+    if (t && (composeEmojiMenu.contains(t) || composeEmojiBtn.contains(t))) return;
+    closeEmojiMenu();
+  });
+}
 const composeInput = $('composeInput');
-composeInput.addEventListener('input', () => { autoGrowCompose(); updateMentionMenu(); const hint = $('composeHint'); if (hint && hint.classList.contains('err')) setComposeHint(COMPOSE_HELP, false, 0); });
+composeInput.addEventListener('input', () => { closeEmojiMenu(); autoGrowCompose(); updateMentionMenu(); const hint = $('composeHint'); if (hint && hint.classList.contains('err')) setComposeHint(COMPOSE_HELP, false, 0); });
 composeInput.addEventListener('click', updateMentionMenu);
 composeInput.addEventListener('keyup', (e) => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) updateMentionMenu(); });
 composeInput.addEventListener('blur', () => setTimeout(closeMentionMenu, 120));
 composeInput.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
+  if (e.key === 'Escape' && composeEmojiMenu && composeEmojiMenu.classList.contains('open')) { e.preventDefault(); closeEmojiMenu(); return; }
   const menu = $('mentionMenu'); const open = menu && menu.classList.contains('open');
   if (open) {
     if (e.key === 'ArrowDown') { e.preventDefault(); moveMention(1); return; }
