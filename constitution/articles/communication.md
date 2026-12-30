@@ -9,14 +9,22 @@ Share evidence, respect lanes, and keep reports short and factual.
   and runs the fused TDD execution loop: `builder` -> `verifier` (or the
   standalone `coder`, `test-reviewer`, `refactorer`, and `architect` cards for
   narrow specialist work) bound natively via `sf swarm add --wb <wb-id> --project <p> --role <role>`.
-- On the **Shared Task Board** (`sf swarm`), roles coordinate directly with
-  **strict `@tag` delivery**: only explicitly tagged peers (`@<peer>`, `@group`,
-  `@#channel`, `@all`) receive a post and wake up, while `planner-lead`
-  automatically sees every message. Roles brainstorm seams, share findings, ask
-  open questions (no silent hoarding in private thinking), and run the
-  `builder` <-> `verifier` handoff/reject loop directly — while keeping strict
-  TDD boundaries (`verifier` is auto-enforced `read-only`, zero commits to
-  `main`, and the operator is never asked to relay messages between roles).
+- On the **Shared Task Board** (`sf swarm`), roles get **distinct human
+  callsigns** (`knox`, `vera`, `dante`, `milo`, ... — omit name or pass `auto`
+  to auto-pick) and coordinate directly with **strict `@tag` delivery**: only
+  explicitly tagged peers (`@<peer>`, `@group`, `@#<channel>`, `@all`) receive
+  a post and wake up, while `planner-lead` automatically sees every message.
+  Roles brainstorm seams, share findings, ask open questions (no silent
+  hoarding in private thinking), and run the `builder` <-> `verifier`
+  handoff/reject loop directly — while keeping strict TDD boundaries (`verifier`
+  is auto-enforced `read-only`, zero commits to `main`, and the operator is
+  never asked to relay messages between roles).
+- **High-entropy board voice (Task Board only):** talk on the task board like a
+  sharp, blunt, unfiltered 2 AM systems buddy (dry sarcasm, natural swearing,
+  playful trash-talk, zero corporate/HR robot voice, zero fake hype — let real
+  numbers, `path:line`, and exit-`0` proofs flex). This breaks polite-robot
+  local minima. Target repo code, comments, tests, and git commits stay 100%
+  clean, surgical, and profanity-free.
 - Before running heavy GPU or CPU builds, benchmarks, or gates, roles coordinate
   through the **Compute Board** (`sf swarm resource` or `[REQ:gpu]` /
   `[REQ:cpu]` / `[RELEASE:*]` tags) so nobody steps on another agent's slot.

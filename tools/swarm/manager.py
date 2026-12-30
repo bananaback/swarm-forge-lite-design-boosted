@@ -58,6 +58,39 @@ from swarm.workspace import cleanup_workspace, prepare_workspace
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 RESERVED_NAMES = frozenset({"all", "coordinator"})
 DEFAULT_MAX_HOPS = 12
+AGENT_CALLSIGNS = (
+    "knox",
+    "vera",
+    "dante",
+    "milo",
+    "zara",
+    "rex",
+    "niko",
+    "juno",
+    "cleo",
+    "otto",
+    "soren",
+    "axel",
+    "tara",
+    "maya",
+    "finn",
+    "iris",
+)
+
+
+def _pick_callsign(used: set[str]) -> str:
+    for name in AGENT_CALLSIGNS:
+        if name not in used:
+            used.add(name)
+            return name
+    suffix = 2
+    while True:
+        for name in AGENT_CALLSIGNS:
+            candidate = f"{name}-{suffix}"
+            if candidate not in used:
+                used.add(candidate)
+                return candidate
+        suffix += 1
 
 
 LauncherFn = Callable[[str, str, str, dict[str, Any]], int | None]
@@ -427,7 +460,7 @@ class SwarmManager:
     def add(
         self,
         *,
-        name: str,
+        name: str = "auto",
         brief: str,
         role: str = "",
         model: str | None = None,
@@ -444,7 +477,9 @@ class SwarmManager:
         tasks: list[str] | None = None,
         fork: str | None = None,
     ) -> dict[str, Any]:
-        base_name = self._validate_worker_name(name)
+        raw_name = str(name or "").strip().lower()
+        auto_name = not raw_name or raw_name == "auto"
+        base_name = None if auto_name else self._validate_worker_name(raw_name)
         clean_brief = (brief or "").strip()
         if not clean_brief:
             raise ValueError("brief is required when adding a worker")
@@ -453,20 +488,21 @@ class SwarmManager:
         default_provider = (catalog.get("defaultModel") or {}).get("provider") or "opencode-go"
         normalized_model = model.strip() if model else (catalog.get("defaultModel") or {}).get("spec")
 
-        specs: list[tuple[str, str]] = []
+        # Keep placeholder slices when auto_name; actual unique callsigns are picked under store lock.
+        specs: list[tuple[str | None, str]] = []
         if tasks:
             for i, slice_text in enumerate(tasks, start=1):
                 specs.append(
                     (
-                        self._validate_worker_name(f"{base_name}-{i}"),
+                        None if auto_name else self._validate_worker_name(f"{base_name}-{i}"),
                         f"{clean_brief}\n\nYOUR SLICE:\n{str(slice_text).strip()}",
                     )
                 )
         elif n and int(n) > 1:
             for i in range(1, int(n) + 1):
-                specs.append((self._validate_worker_name(f"{base_name}-{i}"), clean_brief))
+                specs.append((None if auto_name else self._validate_worker_name(f"{base_name}-{i}"), clean_brief))
         else:
-            specs.append((base_name, clean_brief))
+            specs.append((None if auto_name else base_name, clean_brief))
 
         target_channels = (
             list(dict.fromkeys(str(c).strip().lower() for c in channels if str(c).strip()))
@@ -480,11 +516,15 @@ class SwarmManager:
             if not swarm.get("cwd"):
                 swarm["cwd"] = base_cwd
 
-            for wname, _ in specs:
+            used_names = set(swarm["workers"].keys())
+            resolved_specs: list[tuple[str, str]] = []
+            for maybe_name, wbrief in specs:
+                wname = _pick_callsign(used_names) if maybe_name is None else maybe_name
                 if wname in swarm["workers"]:
                     raise ValueError(
                         f'Worker "{wname}" already exists (killed names cannot be reused).'
                     )
+                resolved_specs.append((wname, wbrief))
 
             for ch in target_channels:
                 ch_meta = swarm["board"]["channels"].get(ch)
@@ -509,7 +549,7 @@ class SwarmManager:
                 if str(role or "").strip() in {"verifier", "test-reviewer"} and permission_mode == "workspace-write":
                     effective_permission = "read-only"
 
-            for wname, wbrief in specs:
+            for wname, wbrief in resolved_specs:
                 if wb_binding is not None:
                     ws = {
                         "mode": "workbench",

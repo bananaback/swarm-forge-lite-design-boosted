@@ -93,7 +93,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_models.add_argument("--json", action="store_true")
 
     p_add = sub.add_parser("add", help="spawn one or more dsh headless workers")
-    p_add.add_argument("name", help="lowercase worker or base group name")
+    p_add.add_argument(
+        "name",
+        nargs="?",
+        default="auto",
+        help="distinct worker callsign (e.g. knox, vera, dante) or omit/'auto' to auto-pick",
+    )
     p_add.add_argument("--brief", required=True, help="assignment brief for the worker")
     p_add.add_argument("--role", default="", help="short role description")
     p_add.add_argument("--model", default="", help="provider/model[:effort]")

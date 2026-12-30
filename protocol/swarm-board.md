@@ -108,7 +108,10 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
      `sf swarm read`, `sf swarm wait`, and the live Web UI.
    - Every worker receives a live `<swarm_roster>` of active peers and roles so
      it can `@tag` any peer directly without routing through `planner-lead`.
-3. **Exact `@mention` routing:**
+3. **Distinct callsigns & exact `@mention` routing:**
+   - Give every agent a distinct callsign (`knox`, `vera`, `dante`, `milo`,
+     `zara`, `rex`, ... — or omit name / pass `auto` on `sf swarm add` to
+     auto-pick unique names).
    - `@coordinator [done] <summary>` — task complete (include changed files and
      exact test command + exit code).
    - `@coordinator [blocked] <reason>` — escalate a blocker or decision.
@@ -118,6 +121,10 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - `@all <message>` — broadcast only for decisions affecting every worker.
    - `@#<channel> <message>` — wake subscribers of `<channel>`. Coordinator
      posts cannot mention `@#main`; worker `@#main` mentions are safely ignored.
+   - **High-entropy board voice (Task Board only):** blunt, cheeky, unfiltered
+     2 AM engineering banter (natural swearing, zero HR voice, zero fake hype,
+     real numbers/proofs flex) to escape polite-robot local minima. Target repo
+     code, comments, tests, and git commits stay 100% clean and profanity-free.
 4. **Anti-silence rule:** never hoard findings, bugs, doubts, or open questions
    inside private thinking. Post them on the board and `@tag` the relevant
    peer(s) directly.

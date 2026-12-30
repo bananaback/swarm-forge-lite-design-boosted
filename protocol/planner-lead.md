@@ -140,12 +140,14 @@ Compute Board:
    ```
 3. **Dispatch TDD roles natively onto the workbench** (binds `SWARM_WORKDIR`, `SWARM_*` env, `SWARM_SWARM_MODE=1`, and injects the minted `sf brief <role>` `<role_packet>` directly into each worker prompt):
    ```sh
-   python3 tools/sf.py swarm add b1 --role builder --project <p> --wb <wb-id> \
+   python3 tools/sf.py swarm add knox --role builder --project <p> --wb <wb-id> \
      --model <provider>/<model>:<effort> --brief "<task, scopes, acceptance>"
-   python3 tools/sf.py swarm add v1 --role verifier --project <p> --wb <wb-id> \
+   python3 tools/sf.py swarm add vera --role verifier --project <p> --wb <wb-id> \
      --model <provider>/<model>:<effort> --brief "<fresh-context audit brief>"
    ```
+   - Omit the callsign (or pass `auto`) to auto-assign distinct names (`knox`, `vera`, `dante`, `milo`, ...).
    - `verifier` and `test-reviewer` are automatically enforced `read-only` when bound with `--wb`.
+   - Workers use **high-entropy, unfiltered 2 AM banter on the Task Board** (zero HR voice, real numbers/proofs flex; target code/tests/commits stay clean) to escape polite-robot local minima.
    - Workers communicate directly with `@tag` (only tagged peers receive & wake; `planner-lead` sees every post automatically) and coordinate heavy GPU/CPU jobs via `sf swarm resource` or `[REQ:gpu]`/`[REQ:cpu]`/`[RELEASE:*]`.
    - `sf swarm kill <name>` stops the worker and releases its Compute Board slots **without** deleting the MVCC workbench (`sf integrate` and `sf wb clean` own workbench lifecycle).
    - For non-interactive/manual dispatch without `dsh` subprocesses, mint the packet directly with `python3 tools/sf.py brief <role> --project <p> --wb <wb-id>` and verify `wb_status: ready`.

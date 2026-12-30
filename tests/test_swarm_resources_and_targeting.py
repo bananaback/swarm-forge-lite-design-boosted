@@ -373,3 +373,20 @@ def test_native_workbench_fusion_builder_verifier_and_kill_preserves_wb(tmp_path
     assert v_card["wbId"] == "wb-01"
     assert v_card["role"] == "verifier"
 
+
+def test_auto_callsigns_and_high_entropy_voice_protocol(tmp_path: Path) -> None:
+    store = SwarmStore(tmp_path / "swarm-callsigns")
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        return 0
+
+    mgr = SwarmManager(store, dsh_home=tmp_path, launcher=fake_launcher)
+    one = mgr.add(name="auto", brief="check cache")
+    two = mgr.add(brief="run bench", n=2)
+    assert [w["name"] for w in one["added"]] == ["knox"]
+    assert [w["name"] for w in two["added"]] == ["vera", "dante"]
+
+    assert "VOICE & HIGH-ENTROPY BANTER (TASK BOARD ONLY)" in STATIC_WORKER_PROTOCOL
+    assert "NO HR/corporate robot voice" in STATIC_WORKER_PROTOCOL
+    assert "profanity-free" in STATIC_WORKER_PROTOCOL
+
