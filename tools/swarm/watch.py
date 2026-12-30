@@ -241,17 +241,15 @@ _HTML_TEMPLATE = """<!doctype html>
   code, pre, .mono {
     font-family: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
-  /* Channels | Compute (GPU/CPU) | Workers | Taskboard | Live Stream */
-  .app { display: grid; grid-template-columns: 228px 238px 238px minmax(0, 1fr) 380px; height: 100vh; overflow: hidden; }
-  @media (max-width: 1500px) { .app { grid-template-columns: 205px 215px 215px minmax(0, 1fr) 340px; } }
-  @media (max-width: 1220px) { .app { grid-template-columns: 185px 195px 195px minmax(0, 1fr) 300px; } }
-  @media (max-width: 980px) { .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto 1fr 42vh; } }
+  /* Channels | GPU | CPU | Workers | Taskboard | Live Stream */
+  .app { display: grid; grid-template-columns: 200px 190px 190px 220px minmax(0, 1fr) 340px; height: 100vh; overflow: hidden; }
+  @media (max-width: 1500px) { .app { grid-template-columns: 180px 170px 170px 200px minmax(0, 1fr) 320px; } }
+  @media (max-width: 1220px) { .app { grid-template-columns: 160px 150px 150px 180px minmax(0, 1fr) 280px; } }
+  @media (max-width: 980px) { .app { grid-template-columns: 1fr; grid-template-rows: auto auto auto auto 1fr 42vh; } }
   .pane { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--side-bg); position: relative; }
   .left-pane { border-right: 1px solid var(--border); }
-  .compute-pane { border-right: 1px solid var(--border); }
-  .compute-pane .pane-scroll { padding: 8px; }
-  .workers-pane { border-right: 1px solid var(--border); }
-  .workers-pane .pane-scroll { padding: 8px; }
+  .gpu-pane, .cpu-pane, .workers-pane { border-right: 1px solid var(--border); }
+  .gpu-pane .pane-scroll, .cpu-pane .pane-scroll, .workers-pane .pane-scroll { padding: 8px; }
   .right-pane { border-left: 1px solid var(--border); }
   .board-pane { background: var(--board-bg); }
   .pane-head {
@@ -411,14 +409,24 @@ _HTML_TEMPLATE = """<!doctype html>
       <div id="channelList"></div>
     </div>
   </aside>
-  <aside class="pane compute-pane">
+  <aside class="pane gpu-pane">
     <div class="pane-head">
-      <div class="brand">Compute Board</div>
-      <span class="muted-num mono">GPU · CPU</span>
+      <div class="brand">GPU</div>
+      <span id="gpuHead" class="muted-num mono"></span>
     </div>
     <div class="pane-scroll">
-      <div id="resourceList"></div>
-      <div id="activityList"></div>
+      <div id="gpuResource"></div>
+      <div id="gpuActivity"></div>
+    </div>
+  </aside>
+  <aside class="pane cpu-pane">
+    <div class="pane-head">
+      <div class="brand">CPU</div>
+      <span id="cpuHead" class="muted-num mono"></span>
+    </div>
+    <div class="pane-scroll">
+      <div id="cpuResource"></div>
+      <div id="cpuActivity"></div>
     </div>
   </aside>
   <aside class="pane workers-pane">
@@ -557,30 +565,36 @@ function renderSidebar(force=false) {
   const acts = s.activity || [];
   const cpuActs = acts.filter((a)=> (a.kind || 'cpu') !== 'gpu');
   const gpuActs = acts.filter((a)=> (a.kind || 'cpu') === 'gpu');
+  const gpuSlots = resList.filter((r)=> r.id === 'gpu' || r.kind === 'gpu');
+  const cpuSlots = resList.filter((r)=> !(r.id === 'gpu' || r.kind === 'gpu'));
   const cmdLine = (a) => {
     const cmd = String(a.command || '').replace(/\\s+/g, ' ').trim();
     return cmd ? '<div class="act-cmd mono" title="'+esc(String(a.command||''))+'">$ '+esc(cmd)+'</div>' : '';
   };
-  const runRows = (items) => items.map((a)=>{
-    const c = agentColor(a.worker); const k = a.kind || 'cpu';
-    return '<div class="res-run" data-pick-w="'+esc(a.worker)+'"><div class="res-run-top"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="res-holder" style="color:'+c+'"><span class="agent-dot" style="background:'+c+'"></span>@'+esc(a.worker)+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div><div class="res-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</div>'+cmdLine(a)+'</div>';
-  }).join('');
-  $('resourceList').innerHTML = resList.map((r)=>{
+  const slotCard = (r) => {
     const held = Boolean(r.holder); const hc = held ? agentColor(r.holder) : ''; const q = Array.isArray(r.queue) ? r.queue : [];
     const isGpu = r.id === 'gpu' || r.kind === 'gpu';
+    const kindActs = isGpu ? gpuActs : cpuActs;
     const gAct = isGpu ? (gpuActs.find((a)=>a.worker === r.holder) || (r.autoHeld ? gpuActs[0] : null)) : null;
     const shownSince = (r.autoHeld && gAct) ? gAct.since : (r.acquiredAt || (gAct ? gAct.since : null));
     const shownTask = gAct ? gAct.task : r.task;
-    const cpuBusy = !isGpu && !held && cpuActs.length > 0;
+    const busy = !held && kindActs.length > 0;
     const qHtml = q.length ? '<div class="res-queue"><span>Queue:</span>'+q.map((item)=>{ const qc=agentColor(item.worker); const pr=item.priority&&item.priority!=='normal'?' ('+esc(item.priority)+')':''; return '<span class="res-qchip mono" data-pick-w="'+esc(item.worker)+'" style="color:'+qc+'">@'+esc(item.worker)+pr+'</span>'; }).join('')+'</div>' : '';
-    const runsHtml = cpuBusy ? runRows(cpuActs.slice(0, 4)) + (cpuActs.length > 4 ? '<div class="muted-num" style="padding:4px 6px">+'+(cpuActs.length-4)+' more…</div>' : '') : '';
     const heldHtml = held ? '<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+(r.autoHeld?' <span class="muted-num">auto</span>':'')+'</div>'+(shownTask?'<div class="res-task" title="'+esc(shownTask)+'">'+esc(shownTask)+'</div>':'')+(gAct?cmdLine(gAct):'') : '';
-    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(shownSince?' data-elapsed-since="'+esc(shownSince)+'"':'')+'>'+(shownSince?fmtElapsed(shownSince):'held')+'</span>':(cpuBusy?'<span class="res-held mono">'+cpuActs.length+' RUNNING</span>':'<span class="res-free mono">FREE</span>'))+'</div>'+heldHtml+runsHtml+qHtml+'</div>';
-  }).join('') || '<div class="muted-num" style="padding:2px 4px">No slots</div>';
-  $('activityList').innerHTML = acts.length ? '<div class="act-head">Running ('+acts.length+')</div>'+acts.map((a)=>{
+    const pill = held ? '<span class="res-held mono"'+(shownSince?' data-elapsed-since="'+esc(shownSince)+'"':'')+'>'+(shownSince?fmtElapsed(shownSince):'held')+'</span>' : (busy ? '<span class="res-held mono">'+kindActs.length+' RUNNING</span>' : '<span class="res-free mono">FREE</span>');
+    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+pill+'</div>'+heldHtml+qHtml+'</div>';
+  };
+  const actRows = (items) => items.length ? '<div class="act-head">Running ('+items.length+')</div>'+items.map((a)=>{
     const c = agentColor(a.worker); const k = a.kind || 'cpu';
     return '<div class="act-row" data-pick-w="'+esc(a.worker)+'"><div class="act-top"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="act-worker" style="color:'+c+'">@'+esc(a.worker)+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div><div class="act-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</div>'+cmdLine(a)+'</div>';
   }).join('') : '';
+  $('gpuResource').innerHTML = gpuSlots.map(slotCard).join('') || '<div class="muted-num" style="padding:2px 4px">No GPU slot</div>';
+  $('gpuActivity').innerHTML = actRows(gpuActs);
+  $('cpuResource').innerHTML = cpuSlots.map(slotCard).join('') || '<div class="muted-num" style="padding:2px 4px">No CPU slot</div>';
+  $('cpuActivity').innerHTML = actRows(cpuActs);
+  const gpuHead = $('gpuHead'); if (gpuHead) gpuHead.textContent = gpuActs.length ? gpuActs.length+' running' : (gpuSlots.some((r)=>r.holder) ? 'held' : 'free');
+  const cpuHead = $('cpuHead'); if (cpuHead) cpuHead.textContent = cpuActs.length ? cpuActs.length+' running' : (cpuSlots.some((r)=>r.holder) ? 'held' : 'free');
+  for (const pick of document.querySelectorAll('#gpuResource [data-pick-w], #cpuResource [data-pick-w], #gpuActivity [data-pick-w], #cpuActivity [data-pick-w]')) pick.onclick = () => { const t=pick.dataset.pickW; if (!t) return; if (state.selectedWorker!==t) { state.selectedWorker=t; state.streamAutoScroll=true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
   const killed = s.workers.filter((w)=>w.state==='killed');
   const shown = state.showKilled ? s.workers : s.workers.filter((w)=>w.state!=='killed');
   $('toggleKilled').textContent = killed.length ? (state.showKilled ? 'Hide killed' : 'Killed ('+killed.length+')') : '';

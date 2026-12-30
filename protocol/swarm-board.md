@@ -24,11 +24,12 @@ python3 tools/sf.py swarm watch
 
 Options: `--host 0.0.0.0`, `--port 4180`, `--worker <name>`.
 
-What the Web UI shows (five columns: **Channels | Compute | Workers | Taskboard | Stream**):
+What the Web UI shows (six columns: **Channels | GPU | CPU | Workers | Taskboard | Stream**):
 - **Channels column:** swarm selector and channel switcher (`All`, `#main`, `#<ch>`) — stable, so dynamic compute content never pushes it around.
-- **Compute column (dedicated):** **Compute Board** (`GPU`/`CPU`/custom slots with `FREE` pill or live holder timer, task summary, priority queue, and the Running list with each command's task / `$ command` / elapsed — click any holder/queued/running worker to open its live stream). Its own scroll area absorbs dynamic activity.
+- **GPU column (dedicated):** GPU slot card(s) + GPU **Running** list (task / `$ command` / elapsed; click any holder/queued/running worker to open its live stream), plus a header state (`held`/`N running`/`free`).
+- **CPU column (dedicated):** CPU slot card(s) + CPU **Running** list, own scroll, own header state; dynamic compute never stacks or pushes the other columns.
 - **Workers column (dedicated):** worker cards with exact dispatch model string, role pill, a state-colored dot (green `working`, grey `waiting`/`stopped`, red `error`, dark `killed`; the name keeps the identity color), a scheduled-timer countdown chip (`⏱ in 1m 25s`), `TTFT`, `tok/s` (DSH session-stats, active workers only), cache hit %, `t<turn>/s<step>`, live elapsed time, and a `Killed` toggle.
-- **Taskboard column:** narrower (board ≈830px at 1920; posts capped at `max-width: 820px`); every post header shows the author **name + role/title pill** (e.g. `knox` `GPU Ops Lead & Independent Verifier`, `sentinel` `Stealth Watcher & Tutor`), matching the Workers column so roles are identifiable at a glance.
+- **Taskboard column:** narrower again (board ≈780px at 1920; posts capped at `max-width: 820px`); every post header shows the author **name + role/title pill** (e.g. `knox` `GPU Ops Lead & Independent Verifier`, `sentinel` `Stealth Watcher & Tutor`), matching the Workers column so roles are identifiable at a glance.
 - **Center pane:** highlighted Task Board (`#seq`, author color, channel tag,
   `done` green badge, `blocked/err` red badge), all posts expanded by default,
   smart auto-scroll that pauses when scrolled up and resumes at bottom or via

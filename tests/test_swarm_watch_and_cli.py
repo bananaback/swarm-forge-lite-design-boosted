@@ -169,9 +169,10 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             assert "Taskboard" in html
             assert "EventSource" in html
             assert "↓ Latest" in html
-            # Five-column layout: Channels | Compute | Workers | narrower taskboard | Stream.
-            assert "compute-pane" in html and "workers-pane" in html
-            assert "grid-template-columns: 228px 238px 238px" in html
+            # Six-column layout: Channels | GPU | CPU | Workers | narrower taskboard | Stream.
+            assert "gpu-pane" in html and "cpu-pane" in html and "workers-pane" in html
+            assert "compute-pane" not in html
+            assert "grid-template-columns: 200px 190px 190px 220px" in html
             assert "max-width: 820px" in html
             assert "timer-chip" in html and "data-countdown-until" in html
             assert "author-role" in html and "authorRole" in html
