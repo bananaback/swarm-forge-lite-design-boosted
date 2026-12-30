@@ -175,3 +175,11 @@ def test_cli_swarms_diagnose_export_and_swarm_selector(tmp_path: Path) -> None:
     r_old = run("--swarm", sid, "status", "--json")
     assert r_old.returncode == 0, r_old.stderr
     assert json.loads(r_old.stdout)["swarmId"] == sid
+
+    # Sentinel one-shot scan + alert history on an idle swarm.
+    r_sent = run("sentinel", "--once", "--json")
+    assert r_sent.returncode == 0, r_sent.stderr
+    assert json.loads(r_sent.stdout)["alerts"] == []
+    r_alerts = run("alerts", "--json")
+    assert r_alerts.returncode == 0, r_alerts.stderr
+    assert json.loads(r_alerts.stdout)["alerts"] == []

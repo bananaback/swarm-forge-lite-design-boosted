@@ -152,6 +152,21 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
     ]
     log_file.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
 
+    alerts_file = store.logs_dir / mgr.active_swarm_id / "alerts.jsonl"
+    alerts_file.write_text(
+        json.dumps(
+            {
+                "ts": now_iso(),
+                "kind": "polling_loop",
+                "severity": "warn",
+                "worker": "w1",
+                "summary": "3 similar kaggle-poll commands in 600s",
+                "tutorSent": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     runner_log = store.logs_dir / mgr.active_swarm_id / "w1.runner.log"
     runner_log.write_text("[runner] start worker=w1\nTraceback (most recent call last):\n", encoding="utf-8")
 
@@ -171,6 +186,7 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             assert "workers-pane" in html
             assert "grid-template-columns: 250px 252px" in html
             assert "max-width: 820px" in html
+            assert "alertList" in html and "Sentinel" in html
 
         with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
             assert resp.status == 200
@@ -191,6 +207,7 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             act = next(a for a in snap["activity"] if a["worker"] == "w1")
             assert act["task"] == "Run baseline"
             assert act["command"] == "bash run_baseline.sh --all"
+            assert snap["alerts"] and snap["alerts"][-1]["kind"] == "polling_loop"
             gpu = next(r for r in snap["resources"] if r["id"] == "gpu")
             assert gpu["holder"] == "w1" and gpu["autoHeld"] is True
 
@@ -231,6 +248,12 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
         ) as resp:
             runner_data = json.loads(resp.read())
             assert "Traceback" in runner_data["text"]
+
+        with urllib.request.urlopen(
+            f"{base}/api/alerts?swarm={mgr.active_swarm_id}", timeout=5
+        ) as resp:
+            alerts_data = json.loads(resp.read())
+            assert alerts_data["alerts"][-1]["kind"] == "polling_loop"
 
         with urllib.request.urlopen(
             f"{base}/api/diagnose?swarm={mgr.active_swarm_id}", timeout=5

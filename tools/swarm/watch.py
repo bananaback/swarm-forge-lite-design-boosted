@@ -97,6 +97,27 @@ class _WatchState:
         mapped.sort(key=lambda x: (STATE_RANK.get(x["state"], 4), x["name"]))
         return mapped
 
+    def read_alerts(self, swarm_id: str, limit: int = 12) -> list[dict[str, Any]]:
+        path = self.store.logs_dir / swarm_id / "alerts.jsonl"
+        if not path.is_file():
+            return []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max(1, int(limit)) :]
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+        return out
+
     def get_swarm(self, swarm_id: str | None = None) -> dict[str, Any] | None:
         sid = swarm_id if (swarm_id and is_safe_id(swarm_id)) else self.get_active_swarm_id()
         if not sid or not is_safe_id(sid):
@@ -116,6 +137,7 @@ class _WatchState:
             "channels": _as_list(board.get("channels")),
             "resources": list_resources(raw_res),
             "activity": list_activity(raw_res),
+            "alerts": self.read_alerts(sid),
             "posts": _as_list(board.get("posts")),
             "workers": self.map_workers(sid, s.get("workers")),
         }
@@ -275,6 +297,11 @@ _HTML_TEMPLATE = """<!doctype html>
   .act-task { color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }
   .act-cmd { color: var(--text-3); font-size: 10px; margin-top: 2px; white-space: pre-wrap; word-break: break-all; max-height: 48px; overflow: hidden; }
   .act-elapsed { color: var(--text-3); font-variant-numeric: tabular-nums; flex-shrink: 0; margin-left: auto; }
+  .alert-row { padding: 5px 6px; border-radius: 6px; border-left: 2px solid #f59e0b; background: rgba(245,158,11,0.05); margin-bottom: 4px; }
+  .alert-top { display: flex; align-items: center; gap: 6px; }
+  .alert-kind { font-size: 9px; font-weight: 700; letter-spacing: 0.03em; padding: 1px 4px; border-radius: 4px; border: 1px solid rgba(245,158,11,0.35); color: #f59e0b; background: rgba(245,158,11,0.08); flex-shrink: 0; }
+  .alert-kind.alert { color: var(--err-red); border-color: rgba(251,113,133,0.35); background: rgba(251,113,133,0.08); }
+  .alert-summary { color: var(--text-2); font-size: 10.5px; margin-top: 2px; overflow-wrap: anywhere; }
   .res-run { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
   .res-run-top { display: flex; align-items: center; gap: 6px; }
   .res-run .res-holder { margin-top: 0; }
@@ -391,6 +418,8 @@ _HTML_TEMPLATE = """<!doctype html>
       <div class="sec-label">Compute Board</div>
       <div id="resourceList"></div>
       <div id="activityList"></div>
+      <div class="sec-label">Sentinel</div>
+      <div id="alertList"></div>
     </div>
   </aside>
   <aside class="pane workers-pane">
@@ -435,6 +464,7 @@ const AGENT_PALETTE = ['#22d3ee','#fbbf24','#a78bfa','#fb923c','#60a5fa','#f472b
 function agentColor(name) {
   if (!name) return '#a1a1aa';
   if (name === 'coordinator') return '#e4e4e7';
+  if (name === 'sentinel') return '#f59e0b';
   if (name === 'system') return '#71717a';
   let h = 2166136261;
   for (let i = 0; i < name.length; i++) { h ^= name.charCodeAt(i); h = Math.imul(h, 16777619); }
@@ -508,7 +538,7 @@ function renderSidebar(force=false) {
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
   const wLive = $('workerLiveCount'); if (wLive) wLive.textContent = wc+' live';
   updateInspectorHeader();
-  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.command,a.since]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.command,a.since]), al: (s.alerts||[]).map((a)=>[a.ts,a.kind,a.worker,a.summary]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
@@ -542,6 +572,12 @@ function renderSidebar(force=false) {
     const c = agentColor(a.worker); const k = a.kind || 'cpu';
     return '<div class="act-row" data-pick-w="'+esc(a.worker)+'"><div class="act-top"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="act-worker" style="color:'+c+'">@'+esc(a.worker)+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div><div class="act-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</div>'+cmdLine(a)+'</div>';
   }).join('') : '';
+  const sentinelAlerts = (s.alerts || []).slice(-4).reverse();
+  $('alertList').innerHTML = sentinelAlerts.length ? sentinelAlerts.map((a)=>{
+    const sev = a.severity === 'error' ? 'alert' : 'warn';
+    const wc2 = a.worker && a.worker !== '*' ? '<span class="act-worker" style="color:'+agentColor(a.worker)+'">@'+esc(a.worker)+'</span>' : '';
+    return '<div class="alert-row"><div class="alert-top"><span class="alert-kind mono '+esc(sev)+'">'+esc(String(a.kind||'alert').toUpperCase())+'</span>'+wc2+'<span class="act-elapsed mono">'+esc(String(a.ts||'').slice(11,19))+'</span></div><div class="alert-summary">'+esc(a.summary||'')+'</div></div>';
+  }).join('') : '<div class="muted-num" style="padding:2px 4px">no alerts</div>';
   for (const pick of document.querySelectorAll('#resourceList [data-pick-w], #activityList [data-pick-w]')) pick.onclick = () => { const t=pick.dataset.pickW; if (!t) return; if (state.selectedWorker!==t) { state.selectedWorker=t; state.streamAutoScroll=true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
   const killed = s.workers.filter((w)=>w.state==='killed');
   const shown = state.showKilled ? s.workers : s.workers.filter((w)=>w.state!=='killed');
@@ -626,7 +662,7 @@ function connectStream() {
   });
   es.addEventListener('meta', (ev) => {
     const meta = JSON.parse(ev.data); if (!state.swarm) return;
-    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; if (meta.activity) state.swarm.activity = meta.activity; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
+    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; if (meta.activity) state.swarm.activity = meta.activity; if (meta.alerts) state.swarm.alerts = meta.alerts; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
     renderSidebar(); pulseDot();
   });
   es.addEventListener('worker_init', (ev) => { state.workerEvents = JSON.parse(ev.data).events || []; renderStreamFull(); pulseDot(); });
@@ -741,6 +777,7 @@ def create_watch_server(
                         "channels": initial["channels"],
                         "resources": initial["resources"],
                         "activity": initial.get("activity") or [],
+                        "alerts": initial.get("alerts") or [],
                         "title": initial["title"],
                         "headSeq": initial["headSeq"],
                     },
@@ -756,6 +793,7 @@ def create_watch_server(
                     "channels": [],
                     "resources": list_resources(create_resource_state()),
                     "activity": [],
+                    "alerts": [],
                     "posts": [],
                     "workers": [],
                 }
@@ -792,6 +830,7 @@ def create_watch_server(
                             "channels": snap["channels"],
                             "resources": snap["resources"],
                             "activity": snap.get("activity") or [],
+                            "alerts": snap.get("alerts") or [],
                             "title": snap["title"],
                             "headSeq": snap["headSeq"],
                         }
@@ -888,6 +927,25 @@ def create_watch_server(
                 self._send_json(
                     200,
                     {"swarm": swarm, "worker": worker, "path": str(runner_file), "text": text},
+                )
+                return
+
+            if route == "/api/alerts":
+                sid = (qs.get("swarm") or qs.get("id") or [None])[0] or watch_state.get_active_swarm_id() or ""
+                try:
+                    limit = max(1, min(100, int((qs.get("tail") or ["20"])[0])))
+                except ValueError:
+                    limit = 20
+                if not is_safe_id(sid):
+                    self._send_json(400, {"error": "Invalid swarm id"})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "swarm": sid,
+                        "path": str(store.logs_dir / sid / "alerts.jsonl"),
+                        "alerts": watch_state.read_alerts(sid, limit),
+                    },
                 )
                 return
 

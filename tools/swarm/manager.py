@@ -63,7 +63,7 @@ from swarm.store import SwarmStore, is_pid_alive, normalize_stale_workers, now_i
 from swarm.workspace import cleanup_workspace, prepare_workspace
 
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
-RESERVED_NAMES = frozenset({"all", "coordinator"})
+RESERVED_NAMES = frozenset({"all", "coordinator", "sentinel", "system"})
 DEFAULT_MAX_HOPS = 12
 AGENT_CALLSIGNS = (
     "knox",
@@ -953,7 +953,11 @@ class SwarmManager:
                 if not worker or worker.get("state") == "killed":
                     continue
                 if worker.get("state") == "working":
-                    worker["pendingWake"] = {"hop": next_hop, "reason": f"#{post['seq']}"}
+                    worker["pendingWake"] = {
+                        "hop": next_hop,
+                        "reason": f"#{post['seq']}",
+                        "since": now_iso(),
+                    }
                     result["queued"].append(target_name)
                     continue
                 if not worker.get("initialized"):
@@ -1150,7 +1154,11 @@ class SwarmManager:
                     if not peer or peer.get("state") == "killed":
                         continue
                     if peer.get("state") == "working":
-                        peer["pendingWake"] = {"hop": next_hop, "reason": f"#{post['seq']}"}
+                        peer["pendingWake"] = {
+                            "hop": next_hop,
+                            "reason": f"#{post['seq']}",
+                            "since": now_iso(),
+                        }
                         continue
                     if not peer.get("initialized"):
                         prompt = build_worker_initial_prompt(
@@ -1395,6 +1403,29 @@ class SwarmManager:
             out_dir=out_dir,
             include_session=include_session,
         )
+
+    def alerts(self, *, tail: int = 20) -> dict[str, Any]:
+        with self.store.locked():
+            sid = self.active_swarm_id
+            if not sid:
+                raise ValueError("No active swarm id")
+            path = self.store.logs_dir / str(sid) / "alerts.jsonl"
+            items: list[dict[str, Any]] = []
+            if path.is_file():
+                try:
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    for line in lines[-max(1, int(tail)) :]:
+                        if not line.strip():
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(record, dict):
+                            items.append(record)
+                except OSError:
+                    pass
+            return {"swarmId": sid, "path": str(path), "alerts": items}
 
     def roster(self) -> dict[str, Any]:
         with self.store.locked():
