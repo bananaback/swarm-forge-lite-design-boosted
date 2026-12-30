@@ -377,24 +377,61 @@
   flex-direction: column;
   gap: 4px;
 }
+.compose-input-shell {
+  position: relative;
+  width: 100%;
+  background: var(--surface, #121318);
+  border: 1px solid var(--border-hi, #2e313d);
+  border-radius: 7px;
+}
+.compose-input-shell:focus-within {
+  border-color: var(--text-3, #6a6d78);
+}
+.compose-mirror {
+  position: absolute;
+  inset: 0;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+}
+.compose-mirror span {
+  color: transparent;
+}
+.compose-inline-tag {
+  color: transparent !important;
+  background: rgba(96, 165, 250, 0.24);
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.55) inset;
+  border-radius: 3px;
+}
 .compose-input {
+  position: relative;
+  z-index: 1;
+  display: block;
   width: 100%;
   resize: none;
   min-height: 36px;
   max-height: 200px;
-  background: var(--surface, #121318);
+  background: transparent;
   color: var(--text, #ededf0);
-  border: 1px solid var(--border-hi, #2e313d);
+  border: none;
   border-radius: 7px;
   padding: 7px 9px;
   font: inherit;
   font-size: 12.5px;
   line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
   outline: none;
   overflow-y: hidden;
-}
-.compose-input:focus {
-  border-color: var(--text-3, #6a6d78);
 }
 .compose-input::placeholder {
   color: var(--text-3, #6a6d78);

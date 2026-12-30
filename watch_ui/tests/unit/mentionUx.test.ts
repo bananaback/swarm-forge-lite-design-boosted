@@ -13,6 +13,7 @@ import {
 } from "../../src/lib/boardMarkdown";
 import {
   filterConfirmedTags,
+  highlightMentionSegments,
   neutralizeUnconfirmedMentions,
 } from "../../src/components/board/MentionMenu";
 import { Composer } from "../../src/components/board/Composer";
@@ -130,6 +131,48 @@ describe("unconfirmed @token neutralization (Tab-only mentions)", () => {
     expect(filterConfirmedTags("hey @aria and @ALL", ["aria", "all", "bob"])).toEqual(["aria", "all"]);
     expect(filterConfirmedTags("no tags here", ["aria"])).toEqual([]);
     expect(filterConfirmedTags("", ["aria"])).toEqual([]);
+  });
+});
+
+describe("composer inline mention highlight segments (#1906)", () => {
+  it("splits confirmed mention tokens into highlight segments while preserving exact text", () => {
+    const text = "hi @aria and @all, mail a@b.com";
+    const segs = highlightMentionSegments(text, ["aria"]);
+    expect(segs.map((s) => s.text).join("")).toBe(text);
+    expect(segs.filter((s) => s.mention).map((s) => s.text)).toEqual(["@aria"]);
+    expect(segs[1]).toEqual({ text: "@aria", mention: true });
+    // Unconfirmed @all and the email stay plain.
+    expect(segs.some((s) => s.mention && s.text.includes("@all"))).toBe(false);
+    expect(segs.some((s) => s.mention && s.text.includes("@b"))).toBe(false);
+  });
+
+  it("handles case-insensitive confirmed names, channels, multiple tags, and empty states", () => {
+    const multi = highlightMentionSegments("@ARIA @#wave15 @all", ["aria", "#wave15"]);
+    expect(multi.map((s) => s.text).join("")).toBe("@ARIA @#wave15 @all");
+    expect(multi.filter((s) => s.mention).map((s) => s.text)).toEqual(["@ARIA", "@#wave15"]);
+    expect(highlightMentionSegments("", ["aria"])).toEqual([]);
+    expect(highlightMentionSegments("plain text", [])).toEqual([{ text: "plain text", mention: false }]);
+    expect(highlightMentionSegments("hello @aria", [])).toEqual([{ text: "hello @aria", mention: false }]);
+    expect(highlightMentionSegments("no tags here", ["aria"])).toEqual([
+      { text: "no tags here", mention: false },
+    ]);
+  });
+
+  it("renders the Composer input shell and only mounts the mirror when tags are confirmed", () => {
+    const html = renderToStaticMarkup(
+      createElement(Composer, {
+        channels: [makeChannel("main")],
+        workers: [makeWorker("aria")],
+        operator: { name: "operator", role: "owner" },
+        defaultChannel: "main",
+        activeChannel: "main",
+        onSend: async () => ({ ok: true }),
+      }),
+    );
+    expect(html).toContain('class="compose-input-shell"');
+    expect(html).toContain("textarea");
+    // No confirmed tags on a fresh draft -> mirror not mounted (zero overlay cost).
+    expect(html).not.toContain("compose-mirror");
   });
 });
 

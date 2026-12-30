@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   filterConfirmedTags,
   filteredMentions,
+  highlightMentionSegments,
   isBulkInput,
   mentionContextAt,
   neutralizeUnconfirmedMentions,
@@ -69,6 +70,19 @@ describe("composer tag confirmation (Tab-required mentions)", () => {
     expect(out).toContain("@#wave15");
     expect(out).not.toMatch(/@all/);
     expect(out).toContain("@\u200ball");
+  });
+
+  it("splits composer text so only confirmed tags get inline highlight", () => {
+    const segments = highlightMentionSegments(
+      "@orion hi @all and @#wave15",
+      ["orion", "#wave15"],
+    );
+    expect(segments.filter((s) => s.mention).map((s) => s.text)).toEqual([
+      "@orion",
+      "@#wave15",
+    ]);
+    expect(segments.map((s) => s.text).join("")).toBe("@orion hi @all and @#wave15");
+    expect(segments.find((s) => s.text.includes("@all"))?.mention).toBe(false);
   });
 
   it("matches the backend token rules for mention contexts", () => {

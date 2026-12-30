@@ -201,7 +201,8 @@ describe("component SSR render (hooks + props sanity)", () => {
     );
     expect((html.match(/class="post"/g) ?? []).length).toBe(12);
     expect(html).not.toMatch(/Load \d+ older/i);
-    expect(html).not.toContain("hidden");
+    expect(html).not.toMatch(/\d+ hidden/);
+    expect(html).not.toContain("board-older-btn");
   });
 
   it("Taskboard filters the visible board by active channel", () => {

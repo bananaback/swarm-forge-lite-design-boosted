@@ -385,7 +385,9 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
         assert "if (mentionOpen) closeMention();" in src
         assert "neutralizeUnconfirmedMentions" in src and "filterConfirmedTags" in src
         assert "\\u200b" in src
-        assert "compose-tags" in src and "compose-tag" in src
+        # #1906: inline composer highlight via same-metrics backdrop mirror.
+        assert "compose-input-shell" in src and "compose-mirror" in src
+        assert "compose-inline-tag" in src and "highlightMentionSegments" in src
         assert "buildKnownMentionNames" in src and "WORD_BOUNDARY_BEFORE" in src
         assert ".mention {" in src and "background: rgba(96, 165, 250" in src
         # #1843/#1856: operator own posts + posts addressed to operator are highlighted.

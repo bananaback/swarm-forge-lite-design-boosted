@@ -113,6 +113,40 @@ export function filterConfirmedTags(text: string, tags: readonly string[]): stri
   return tags.filter((tag) => present.has(tag.toLowerCase()));
 }
 
+export interface MentionTextSegment {
+  text: string;
+  mention: boolean;
+}
+
+/**
+ * Split composer text into plain / confirmed-mention segments for the inline
+ * highlight overlay behind the textarea. Only Tab/click-confirmed tags are
+ * highlighted; layout-affecting styles (padding/border) are not applied to the
+ * overlay spans so text positions stay identical to the textarea.
+ */
+export function highlightMentionSegments(
+  text: string,
+  confirmed: readonly string[],
+): MentionTextSegment[] {
+  const source = String(text ?? "");
+  if (!source) return [];
+  const allowed = new Set((confirmed || []).map((tag) => tag.toLowerCase()));
+  if (allowed.size === 0) return [{ text: source, mention: false }];
+  const tokens = scanMentionTokens(source);
+  const segments: MentionTextSegment[] = [];
+  let cursor = 0;
+  for (const token of tokens) {
+    if (!allowed.has(token.raw.toLowerCase())) continue;
+    const start = token.index + token.prefix.length;
+    const end = start + 1 + token.raw.length;
+    if (start > cursor) segments.push({ text: source.slice(cursor, start), mention: false });
+    segments.push({ text: source.slice(start, end), mention: true });
+    cursor = end;
+  }
+  if (cursor < source.length) segments.push({ text: source.slice(cursor), mention: false });
+  return segments.length > 0 ? segments : [{ text: source, mention: false }];
+}
+
 /**
  * Only tags explicitly confirmed via Tab/click stay active mentions. Any
  * other @token (pasted text, manually typed, accidental @all/@name) gets a

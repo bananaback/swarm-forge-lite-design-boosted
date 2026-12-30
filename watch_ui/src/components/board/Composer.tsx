@@ -5,6 +5,7 @@ import {
   filterConfirmedTags,
   filteredCommands,
   filteredMentions,
+  highlightMentionSegments,
   isBulkInput,
   mentionContextAt,
   MentionMenu,
@@ -46,6 +47,7 @@ export const Composer = memo(function Composer({
   const [confirmedTags, setConfirmedTags] = useState<string[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mirrorRef = useRef<HTMLDivElement | null>(null);
   const emojiBtnRef = useRef<HTMLButtonElement | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -337,6 +339,10 @@ export const Composer = memo(function Composer({
   };
 
   const placeholder = `Message the team as ${operator?.name || "operator"} — @ to mention (Tab completes), or /room-update <task>`;
+  const inlineSegments = useMemo(
+    () => highlightMentionSegments(text, confirmedTags),
+    [text, confirmedTags],
+  );
 
   return (
     <div className="compose-wrap">
@@ -370,43 +376,62 @@ export const Composer = memo(function Composer({
               ))}
             </div>
           ) : null}
-          <textarea
-            ref={textareaRef}
-            className="compose-input"
-            rows={1}
-            value={text}
-            placeholder={placeholder}
-            maxLength={CHAR_LIMIT}
-            aria-label="Message"
-            onChange={(e) =>
-              onInput(e.target.value, (e.nativeEvent as InputEvent).inputType)
-            }
-            onPaste={() => {
-              closeMention();
-            }}
-            onDrop={() => {
-              closeMention();
-            }}
-            onClick={() => {
-              if (mentionOpen) closeMention();
-            }}
-            onKeyUp={(e) => {
-              if (
-                mentionOpen &&
-                ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
-              ) {
-                closeMention();
+          <div className="compose-input-shell">
+            {confirmedTags.length > 0 ? (
+              <div className="compose-mirror" aria-hidden="true" ref={mirrorRef}>
+                {inlineSegments.map((segment, index) =>
+                  segment.mention ? (
+                    <span key={index} className="compose-inline-tag">
+                      {segment.text}
+                    </span>
+                  ) : (
+                    <span key={index}>{segment.text}</span>
+                  ),
+                )}
+                {text.endsWith("\n") ? "\u200b" : null}
+              </div>
+            ) : null}
+            <textarea
+              ref={textareaRef}
+              className="compose-input"
+              rows={1}
+              value={text}
+              placeholder={placeholder}
+              maxLength={CHAR_LIMIT}
+              aria-label="Message"
+              onChange={(e) =>
+                onInput(e.target.value, (e.nativeEvent as InputEvent).inputType)
               }
-            }}
-            onKeyDown={onKeyDown}
-            onBlur={() => {
-              if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
-              blurTimerRef.current = setTimeout(() => {
+              onScroll={(e) => {
+                if (mirrorRef.current) mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
+              }}
+              onPaste={() => {
                 closeMention();
-                blurTimerRef.current = null;
-              }, 120);
-            }}
-          />
+              }}
+              onDrop={() => {
+                closeMention();
+              }}
+              onClick={() => {
+                if (mentionOpen) closeMention();
+              }}
+              onKeyUp={(e) => {
+                if (
+                  mentionOpen &&
+                  ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
+                ) {
+                  closeMention();
+                }
+              }}
+              onKeyDown={onKeyDown}
+              onBlur={() => {
+                if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = setTimeout(() => {
+                  closeMention();
+                  blurTimerRef.current = null;
+                }, 120);
+              }}
+            />
+          </div>
           {hint ? <div className={`compose-hint${hintErr ? " err" : ""}`}>{hint}</div> : null}
         </div>
         <div className="compose-actions">
