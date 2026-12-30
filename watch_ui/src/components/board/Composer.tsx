@@ -367,15 +367,6 @@ export const Composer = memo(function Composer({
         }}
       >
         <div className="compose-input-wrap">
-          {confirmedTags.length > 0 ? (
-            <div className="compose-tags" aria-label="Confirmed tags">
-              {confirmedTags.map((tag) => (
-                <span key={tag} className="compose-tag mono">
-                  @{tag}
-                </span>
-              ))}
-            </div>
-          ) : null}
           <div className="compose-input-shell">
             {confirmedTags.length > 0 ? (
               <div className="compose-mirror" aria-hidden="true" ref={mirrorRef}>

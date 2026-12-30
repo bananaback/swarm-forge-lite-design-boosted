@@ -393,6 +393,8 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
         # #1843/#1856: operator own posts + posts addressed to operator are highlighted.
         assert "operator-own" in src and "addressed-to-operator" in src
         assert "you-badge" in src and "to-you-badge" in src
+        # #1951/#1954: "to you" only for line-start mentions; code/URL quotes ignored.
+        assert "operatorPostHighlight" in src and "stripCodeAndUrls" in src and "LINE_PREFIX" in src
         assert "sendPost" in src and "/api/post" in src
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:

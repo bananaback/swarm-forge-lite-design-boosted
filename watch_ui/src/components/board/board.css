@@ -120,12 +120,12 @@
   background: linear-gradient(90deg, rgba(56, 189, 248, 0.22), rgba(56, 189, 248, 0.08) 55%, var(--surface-hover, #181a22) 100%);
 }
 .post.addressed-to-operator {
-  background: linear-gradient(90deg, rgba(251, 191, 36, 0.16), rgba(251, 191, 36, 0.05) 55%, var(--surface, #121318) 100%);
+  background: linear-gradient(90deg, rgba(74, 222, 128, 0.16), rgba(74, 222, 128, 0.05) 55%, var(--surface, #121318) 100%);
   border-left-width: 4px;
-  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(74, 222, 128, 0.18);
 }
 .post.addressed-to-operator:hover {
-  background: linear-gradient(90deg, rgba(251, 191, 36, 0.22), rgba(251, 191, 36, 0.08) 55%, var(--surface-hover, #181a22) 100%);
+  background: linear-gradient(90deg, rgba(74, 222, 128, 0.22), rgba(74, 222, 128, 0.08) 55%, var(--surface-hover, #181a22) 100%);
 }
 .op-badge {
   font-size: 9px;
@@ -142,9 +142,9 @@
   background: rgba(56, 189, 248, 0.14);
 }
 .to-you-badge {
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.45);
-  background: rgba(251, 191, 36, 0.14);
+  color: #4ade80;
+  border-color: rgba(74, 222, 128, 0.45);
+  background: rgba(74, 222, 128, 0.14);
 }
 @keyframes postEnter {
   from { opacity: 0; transform: translateY(4px); }
@@ -432,6 +432,10 @@
   word-break: break-word;
   outline: none;
   overflow-y: hidden;
+  scrollbar-width: none;
+}
+.compose-input::-webkit-scrollbar {
+  display: none;
 }
 .compose-input::placeholder {
   color: var(--text-3, #6a6d78);
@@ -494,22 +498,6 @@
 }
 .compose-hint.err {
   color: var(--err-red, #fb7185);
-}
-.compose-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.compose-tag {
-  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  font-size: 10px;
-  font-weight: 600;
-  color: #93c5fd;
-  background: rgba(59, 130, 246, 0.16);
-  border: 1px solid rgba(96, 165, 250, 0.38);
-  border-radius: 999px;
-  padding: 0 6px;
-  line-height: 1.5;
 }
 .mention-menu,
 .emoji-menu {

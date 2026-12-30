@@ -19,8 +19,6 @@ interface WelcomeFields {
 
 type PromptStatus = "idle" | "locked" | "loading" | "ready" | "unavailable";
 
-const MENTION_BOUNDARY_BEFORE = /[A-Za-z0-9._+-]/;
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -28,17 +26,21 @@ function escapeRegExp(value: string): string {
 /** Ignore mentions quoted inside fenced/inline code or URLs. */
 function stripCodeAndUrls(text: string): string {
   return text
-    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/```[\s\S]*?```/g, "\n")
     .replace(/`[^`\n]+`/g, " ")
     .replace(/https?:\/\/[^\s)]+/g, " ");
 }
 
+const LINE_PREFIX = /^(?:\s*(?:[>#*+\-]+|\d+[.)])\s*)*\s*/;
+
 /**
  * Classify a post for operator highlights (#1843):
  *  - "own": the post author is the operator (`from === operator.name`)
- *  - "addressed": the post text mentions `@<operator.name>` (case-insensitive,
- *    spaces allowed) or the `@operator` fallback, with word/email boundaries
- *    so `@Vo Trong Tin2` and `a@Vo Trong Tin` do not match
+ *  - "addressed": a line (after optional whitespace / markdown quote, bullet
+ *    or heading markers) BEGINS with `@<operator.name>` (case-insensitive,
+ *    spaces allowed) or the `@operator` fallback. Inline mentions in prose
+ *    (e.g. examples, review text) do not count, and boundary guards keep
+ *    `@Vo Trong Tin2` / `a@Vo Trong Tin` from matching.
  */
 export function operatorPostHighlight(
   from: string,
@@ -53,12 +55,15 @@ export function operatorPostHighlight(
   const candidates = new Set<string>();
   if (name) candidates.add(name);
   candidates.add("operator");
-  for (const candidate of candidates) {
-    const re = new RegExp(
-      `(^|[^A-Za-z0-9._+-])@${escapeRegExp(candidate)}(?![A-Za-z0-9_-])`,
-      "iu",
-    );
-    if (re.test(body)) return "addressed";
+  const patterns = Array.from(candidates, (candidate) =>
+    new RegExp(`^@${escapeRegExp(candidate)}(?![A-Za-z0-9_-])`, "iu"),
+  );
+  for (const line of body.split("\n")) {
+    const lead = line.replace(LINE_PREFIX, "");
+    if (!lead.startsWith("@")) continue;
+    for (const re of patterns) {
+      if (re.test(lead)) return "addressed";
+    }
   }
   return null;
 }
@@ -72,7 +77,7 @@ function PostCardImpl({ post, operator, role, color, knownMentions, onFetchPromp
   const highlight = operatorPostHighlight(post.from, text, operator);
   const isOperatorPost = highlight === "own";
   const isAddressedToOperator = highlight === "addressed";
-  const borderColor = isOperatorPost ? "#38bdf8" : isAddressedToOperator ? "#fbbf24" : authorColor;
+  const borderColor = isOperatorPost ? "#38bdf8" : isAddressedToOperator ? "#4ade80" : authorColor;
   const head = text.slice(0, 140);
   const isRoomUpdate = /^@[A-Za-z0-9_-]+ \[room-update\]/i.test(text.trim());
   const isDone = !(post.from === "coordinator" || isOperatorPost) && (head.includes("[done]") || head.includes("[VERIFIED]"));

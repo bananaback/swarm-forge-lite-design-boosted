@@ -199,24 +199,50 @@ describe("composer static help removed", () => {
 describe("operator message highlights (#1843)", () => {
   const operator = { name: "Vo Trong Tin", role: "owner" };
 
-  it("classifies own posts and @<operator.name> mentions case-insensitively with @operator fallback", () => {
+  it("classifies own posts and line-leading @<operator.name> mentions case-insensitively with @operator fallback", () => {
     expect(operatorPostHighlight("Vo Trong Tin", "hello team", operator)).toBe("own");
     // Own post wins even when the text also tags the operator.
     expect(operatorPostHighlight("Vo Trong Tin", "note to @Vo Trong Tin", operator)).toBe("own");
-    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin please", operator)).toBe("addressed");
-    expect(operatorPostHighlight("aria", "PING @vo trong tin!", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@Vo Trong Tin — ping please", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@vo trong tin! PING", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@VO TRONG TIN, check this", operator)).toBe("addressed");
-    expect(operatorPostHighlight("aria", "cc @operator for review", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@operator for review", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "  @Vo Trong Tin leading spaces", operator)).toBe("addressed");
+    // Markdown quote / bullet / heading markers before the mention still count.
+    expect(operatorPostHighlight("aria", "> @Vo Trong Tin quoted", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "- @Vo Trong Tin bullet", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "+ @Vo Trong Tin plus bullet", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "# @Vo Trong Tin heading", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "1. @Vo Trong Tin numbered", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "> - @Vo Trong Tin nested", operator)).toBe("addressed");
+    // Multiline: any line starting with the mention counts.
+    expect(operatorPostHighlight("aria", "first line\n@Vo Trong Tin second line", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "hello", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "hello @Vo Trong Tin", null)).toBeNull();
   });
 
-  it("does not false-positive on extended names, partial names, emails, or missing @", () => {
-    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin2", operator)).toBeNull();
-    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin_2", operator)).toBeNull();
-    expect(operatorPostHighlight("aria", "mail a@Vo Trong Tin", operator)).toBeNull();
-    expect(operatorPostHighlight("aria", "mail a@operator.example", operator)).toBeNull();
-    expect(operatorPostHighlight("aria", "ping @Vo Trong", operator)).toBeNull();
+  it("ignores inline/parenthetical prose mentions and extended/partial/email forms (#1954)", () => {
+    // Inline prose mention in a post addressed to someone else (#1856-like).
+    expect(
+      operatorPostHighlight(
+        "orion",
+        "@tess — operator #1843 wants taskboard highlights; e.g. `@Vo Trong Tin` with spaces, not a worker mention",
+        operator,
+      ),
+    ).toBeNull();
+    // Inline mention in review prose (#1885-like).
+    expect(
+      operatorPostHighlight("vdom", "Confirmed aria P1 on current source; review notes for @Vo Trong Tin are inline.", operator),
+    ).toBeNull();
+    expect(operatorPostHighlight("aria", "ping @Vo Trong Tin please", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "cc @operator for review", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "(see @Vo Trong Tin)", operator)).toBeNull();
+    // Line-leading extended/partial/email forms still must not match.
+    expect(operatorPostHighlight("aria", "@Vo Trong Tin2 hi", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@Vo Trong Tin_2 hi", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "a@Vo Trong Tin hi", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "a@operator.example hi", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@Vo Trong hi", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "Vo Trong Tin said hi", operator)).toBeNull();
   });
 
@@ -224,7 +250,9 @@ describe("operator message highlights (#1843)", () => {
     expect(operatorPostHighlight("aria", "see `@Vo Trong Tin` in docs", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "```\n@Vo Trong Tin\n```", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "https://example.com/@Vo Trong Tin", operator)).toBeNull();
-    expect(operatorPostHighlight("aria", "`@Vo Trong Tin` but really @Vo Trong Tin", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "`@Vo Trong Tin` inline only", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "`code`\n@Vo Trong Tin next line", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "```\n@Vo Trong Tin\n```\n@Vo Trong Tin after fence", operator)).toBe("addressed");
   });
 
   it("renders .operator-own + 'you' badge and .addressed-to-operator + 'to you' badge in Taskboard", () => {
@@ -233,9 +261,12 @@ describe("operator message highlights (#1843)", () => {
         swarmTitle: "Highlight Board",
         posts: [
           makePost(1, { from: "Vo Trong Tin", text: "my own update" }),
-          makePost(2, { from: "aria", text: "ping @vo trong tin please" }),
+          makePost(2, { from: "aria", text: "@vo trong tin please" }),
           makePost(3, { from: "vera", text: "nothing special" }),
-          makePost(4, { from: "cato", text: "false positives: @Vo Trong Tin2 a@Vo Trong Tin a@operator.example" }),
+          makePost(4, {
+            from: "cato",
+            text: "@tess example mention for @Vo Trong Tin; @Vo Trong Tin2 a@Vo Trong Tin a@operator.example",
+          }),
         ],
         postsVersion: 1,
         operator,
@@ -264,7 +295,7 @@ describe("operator message highlights (#1843)", () => {
     expect(ownCard).toContain("border-left-color:#38bdf8");
     expect(addrCard).toContain('class="op-badge to-you-badge"');
     expect(addrCard).not.toContain('class="op-badge you-badge"');
-    expect(addrCard).toContain("border-left-color:#fbbf24");
+    expect(addrCard).toContain("border-left-color:#4ade80");
     expect(plainCard).not.toContain("operator-own");
     expect(plainCard).not.toContain("addressed-to-operator");
     expect(falseCard).not.toContain("addressed-to-operator");
