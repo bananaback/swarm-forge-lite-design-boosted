@@ -110,7 +110,7 @@ edit their own worktrees and never coordinate through a mutable shared file.
 | Ephemeral MVCC worktree | Isolate one worker's writes on local disk | `sf wb create <wb-id> --worktree [--base-ref <ref>]` |
 | Atomic DAG queue | Claim ready tasks race-free, critical-path first | `sf queue` |
 | Deterministic supervisor | Drive the worker/reconciler loop over the DAG | `sf run` |
-| Board-driven `dsh` swarm | Shared task board, `@mention` wakes, and live SSE Web UI for `dsh web` | `sf swarm` / `sf swarm watch` |
+| Board-driven `dsh` swarm | Strict `@tag` peer brainstorming (`<swarm_roster>`, coordinator sees all), GPU/CPU Compute Board (`[REQ:<slot>]`/`[RELEASE:<slot>]`), and live SSE Web UI for `dsh web` | `sf swarm` / `sf swarm resource` / `sf swarm watch` |
 | Weighted admission | Cap gate weight while preserving a free-memory floor | automatic per gate |
 | OCC merge train | Batch accepted commits onto `swarm/<goal-id>` and bisect regressions | `sf integrate` |
 | Final merge | Land the staging branch on `main` | operator, ordinary git, once |

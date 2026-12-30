@@ -133,9 +133,14 @@ train, and bisect regressions. It sizes workers from `sf capacity` with `--worke
 **Board-driven `dsh` swarm (`sf swarm`):** when running `planner-lead` directly
 inside interactive `dsh web` (without an external MCP coordinator), use
 `python3 tools/sf.py swarm ...` and launch `python3 tools/sf.py swarm watch` for
-the live SSE Task Board Web UI (`http://127.0.0.1:4177`). See
-[swarm-board.md](swarm-board.md) for `@mention` routing, anti-echo rules,
-isolated worktrees, and model switching.
+the live SSE Task Board Web UI (`http://127.0.0.1:4177`). It enforces **strict
+`@tag` delivery** (only tagged workers receive and wake; `planner-lead` sees
+every post), **proactive peer brainstorming** (live `<swarm_roster>` +
+anti-silence rule so agents share findings/questions openly instead of hiding
+them in thinking), and a persistent **GPU/CPU Compute Board**
+(`sf swarm resource ...` + worker `[REQ:gpu]`/`[RELEASE:gpu]` tags, shown live
+in the Web UI sidebar). See [swarm-board.md](swarm-board.md) for details,
+anti-echo rules, isolated worktrees, and model switching.
 
 **Manual MVCC worktree dispatch:**
 
