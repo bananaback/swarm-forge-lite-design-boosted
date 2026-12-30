@@ -10,8 +10,6 @@ import {
   type MentionItem,
 } from "./MentionMenu";
 
-const COMPOSE_HELP =
-  "Enter to send · Shift+Enter newline · @ to mention (↑↓ choose, Tab complete) · @all wakes everyone · /room-update <task> starts a room-improvement task";
 const CHAR_LIMIT = 4000;
 const EMPTY_MENTIONS: MentionItem[] = [];
 
@@ -34,7 +32,7 @@ export const Composer = memo(function Composer({
 }: ComposerProps) {
   const [text, setText] = useState("");
   const [channel, setChannel] = useState(defaultChannel);
-  const [hint, setHint] = useState(COMPOSE_HELP);
+  const [hint, setHint] = useState("");
   const [hintErr, setHintErr] = useState(false);
   const [sending, setSending] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -108,7 +106,7 @@ export const Composer = memo(function Composer({
     }
     if (holdMs !== 0) {
       hintTimerRef.current = setTimeout(() => {
-        setHint(COMPOSE_HELP);
+        setHint("");
         setHintErr(false);
         hintTimerRef.current = null;
       }, holdMs || 8000);
@@ -304,7 +302,7 @@ export const Composer = memo(function Composer({
     setText(value);
     if (emojiOpen) setEmojiOpen(false);
     updateMention();
-    if (hintErr) setComposeHint(COMPOSE_HELP, false, 0);
+    if (hintErr) setComposeHint("", false, 0);
   };
 
   const placeholder = `Message the team as ${operator?.name || "operator"} — @ to mention (Tab completes), or /room-update <task>`;
@@ -354,7 +352,7 @@ export const Composer = memo(function Composer({
               }, 120);
             }}
           />
-          <div className={`compose-hint${hintErr ? " err" : ""}`}>{hint}</div>
+          {hint ? <div className={`compose-hint${hintErr ? " err" : ""}`}>{hint}</div> : null}
         </div>
         <div className="compose-actions">
           <select

@@ -368,8 +368,9 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
     try:
         src = _assert_ui_shell(base)
         assert "Composer" in src and "MentionMenu" in src
-        assert "Shift+Enter newline" in src and "@all wakes everyone" in src
-        assert "/room-update <task> starts a room-improvement task" in src
+        # Operator #1801: long static compose hint removed to free vertical space.
+        assert "Shift+Enter newline" not in src and "@all wakes everyone" not in src
+        assert "COMPOSE_HELP" not in src
         assert "filteredMentions" in src and "filteredCommands" in src
         assert "fuzzyScore" in src and "acceptMention" in src and "mention-item" in src
         assert "sendPost" in src and "/api/post" in src
