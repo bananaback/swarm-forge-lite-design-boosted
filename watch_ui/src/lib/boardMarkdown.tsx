@@ -5,10 +5,35 @@ const AGENT_PALETTE = [
   "#22d3ee", "#fbbf24", "#a78bfa", "#fb923c", "#60a5fa", "#f472b6", "#818cf8", "#facc15", "#c084fc", "#f87171",
 ];
 
+// Operator display-name family: historical posts authored as "Vo Trong Tin"
+// and new posts authored as "Tin" both resolve to the same operator identity.
+const OPERATOR_NAME_FAMILY: Record<string, readonly string[]> = {
+  tin: ["Tin", "Vo Trong Tin"],
+  "vo trong tin": ["Tin", "Vo Trong Tin"],
+};
+
+/** Operator names/aliases used for highlighting, colors and known mentions. */
+export function operatorNameAliases(operator?: OperatorInfo | null): string[] {
+  const name = String(operator?.name || "").trim();
+  if (!name) return [];
+  const family = OPERATOR_NAME_FAMILY[name.toLowerCase()];
+  if (!family) return [name];
+  const out: string[] = [];
+  for (const candidate of [name, ...family]) {
+    if (candidate && !out.some((x) => x.toLowerCase() === candidate.toLowerCase())) out.push(candidate);
+  }
+  return out;
+}
+
 /** Deterministic author color matching the legacy taskboard palette. */
 export function agentColor(name: string | null | undefined, operator?: OperatorInfo | null): string {
   if (!name) return "#a1a1aa";
-  if (operator && name === operator.name) return operator.color || "#34d399";
+  if (
+    operator &&
+    operatorNameAliases(operator).some((alias) => alias.toLowerCase() === name.toLowerCase())
+  ) {
+    return operator.color || "#34d399";
+  }
   if (name === "coordinator") return "#e4e4e7";
   if (name === "sentinel") return "#f59e0b";
   if (name === "system") return "#71717a";
@@ -34,7 +59,7 @@ export function buildKnownMentionNames(
   channels?: ChannelInfo[] | null,
 ): ReadonlySet<string> {
   const names = new Set<string>(["all", "coordinator", "system"]);
-  if (operator?.name) names.add(operator.name);
+  for (const alias of operatorNameAliases(operator)) names.add(alias);
   const groups: Record<string, number> = {};
   for (const w of workers || []) {
     const name = w?.name;

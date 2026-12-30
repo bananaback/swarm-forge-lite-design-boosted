@@ -8,7 +8,9 @@ import { describe, expect, it } from "vitest";
 import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  agentColor,
   buildKnownMentionNames,
+  operatorNameAliases,
   renderBoardMarkdown,
 } from "../../src/lib/boardMarkdown";
 import {
@@ -218,6 +220,8 @@ describe("operator message highlights (#1843)", () => {
     // Replies opening with another mention then the operator (#1811/#1840 style).
     expect(operatorPostHighlight("aria", "@orion @Vo Trong Tin — reply", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@orion, @operator hi", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@#wave15 @Vo Trong Tin — hi", operator)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@orion: @Vo Trong Tin hi", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@Vo Trong Tin. Done", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@operator. Next sentence", operator)).toBe("addressed");
     // Multiline: any line starting with the mention counts.
@@ -244,6 +248,7 @@ describe("operator message highlights (#1843)", () => {
     expect(operatorPostHighlight("aria", "(see @Vo Trong Tin)", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@orion — prose about @Vo Trong Tin later", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@orion @all — review text mentioning @Vo Trong Tin", operator)).toBeNull();
+    expect(operatorPostHighlight("aria", "@#wave15 @all — prose @Vo Trong Tin", operator)).toBeNull();
     // Line-leading extended/partial/email forms still must not match.
     expect(operatorPostHighlight("aria", "@Vo Trong Tin2 hi", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@Vo Trong Tin_2 hi", operator)).toBeNull();
@@ -309,5 +314,61 @@ describe("operator message highlights (#1843)", () => {
     expect(plainCard).not.toContain("addressed-to-operator");
     expect(falseCard).not.toContain("addressed-to-operator");
     expect(falseCard).not.toContain("to-you-badge");
+  });
+
+  it("supports the Tin / Vo Trong Tin operator-name family for historical + renamed posts", () => {
+    const tinOp = { name: "Tin", role: "owner" };
+    expect(operatorNameAliases(tinOp)).toEqual(["Tin", "Vo Trong Tin"]);
+    expect(operatorNameAliases(operator)).toEqual(["Vo Trong Tin", "Tin"]);
+    // Historical posts authored as "Vo Trong Tin" remain own after rename.
+    expect(operatorPostHighlight("Vo Trong Tin", "old post", tinOp)).toBe("own");
+    expect(operatorPostHighlight("Tin", "new post", tinOp)).toBe("own");
+    expect(operatorPostHighlight("aria", "@Vo Trong Tin — hi", tinOp)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@Tin — hi", tinOp)).toBe("addressed");
+    expect(operatorPostHighlight("aria", "@Tina hi", tinOp)).toBeNull();
+    expect(operatorPostHighlight("aria", "@Tin2 hi", tinOp)).toBeNull();
+    expect(operatorPostHighlight("aria", "prose @Tin later", tinOp)).toBeNull();
+    // Known names + operator color keep both aliases.
+    const names = buildKnownMentionNames([], tinOp, [makeChannel("main")]);
+    expect(names.has("Tin")).toBe(true);
+    expect(names.has("Vo Trong Tin")).toBe(true);
+    expect(agentColor("Vo Trong Tin", tinOp)).toBe("#34d399");
+    expect(agentColor("Tin", tinOp)).toBe("#34d399");
+    // Unrelated operator names don't inherit the alias family.
+    expect(operatorNameAliases({ name: "Alice", role: "owner" })).toEqual(["Alice"]);
+    expect(operatorPostHighlight("Tin", "hi", { name: "Alice", role: "owner" })).toBeNull();
+  });
+
+  it("renders historical own + renamed addressed highlights after operator rename to Tin", () => {
+    const html = renderToStaticMarkup(
+      createElement(Taskboard, {
+        swarmTitle: "Renamed Board",
+        posts: [
+          makePost(1, { from: "Vo Trong Tin", text: "historical own message" }),
+          makePost(2, { from: "aria", text: "@Tin please check" }),
+          makePost(3, { from: "vera", text: "prose about @Tin later" }),
+        ],
+        postsVersion: 1,
+        operator: { name: "Tin", role: "owner" },
+        workers: [makeWorker("aria"), makeWorker("vera")],
+        channels: [makeChannel("wave15")],
+        activeChannel: "*",
+        defaultChannel: "wave15",
+        rightOpen: false,
+        rightTab: "stream",
+        onOpenTab: () => {},
+        onSendPost: async () => ({ ok: true }),
+        onFetchPrompt: async () => ({ prompt: "" }),
+      }),
+    );
+    expect(html.match(/class="post operator-own"/g) ?? []).toHaveLength(1);
+    expect(html.match(/class="post addressed-to-operator"/g) ?? []).toHaveLength(1);
+    expect(html).toContain("you-badge");
+    expect(html).toContain("to-you-badge");
+    expect(html).toContain("@Tin");
+    // Historical post by "Vo Trong Tin" keeps the operator role pill via aliases.
+    const ownCard = html.slice(html.indexOf('id="post-1"'), html.indexOf('id="post-2"'));
+    expect(ownCard).toContain('class="author-role mono">owner<');
+    expect(ownCard).toContain('class="op-badge you-badge"');
   });
 });

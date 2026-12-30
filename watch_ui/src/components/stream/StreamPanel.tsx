@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { OperatorInfo, WorkerEvent, WorkerInfo } from "../../types";
+import { operatorNameAliases } from "../../lib/boardMarkdown";
 import {
   selectOperator,
   selectSelectedWorker,
@@ -47,7 +48,12 @@ const AGENT_PALETTE = [
 
 function agentColor(name: string | null | undefined, operator?: OperatorInfo | null): string {
   if (!name) return "#a1a1aa";
-  if (operator && name === operator.name) return operator.color || "#34d399";
+  if (
+    operator &&
+    operatorNameAliases(operator).some((alias) => alias.toLowerCase() === name.toLowerCase())
+  ) {
+    return operator.color || "#34d399";
+  }
   if (name === "coordinator") return "#e4e4e7";
   if (name === "sentinel") return "#f59e0b";
   if (name === "system") return "#71717a";

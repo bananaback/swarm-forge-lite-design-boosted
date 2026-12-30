@@ -8,7 +8,7 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { agentColor, buildKnownMentionNames } from "../../lib/boardMarkdown";
+import { agentColor, buildKnownMentionNames, operatorNameAliases } from "../../lib/boardMarkdown";
 import type {
   ChannelInfo,
   OperatorInfo,
@@ -129,7 +129,10 @@ export const Taskboard = memo(function Taskboard({
 
   const roles = useMemo(() => {
     const map = new Map<string, string>();
-    if (operator) map.set(operator.name, operator.role || "Operator");
+    if (operator) {
+      const operatorRole = operator.role || "Operator";
+      for (const alias of operatorNameAliases(operator)) map.set(alias, operatorRole);
+    }
     map.set("coordinator", "Coordinator");
     map.set("system", "System");
     for (const w of workers || []) map.set(w.name, w.role || "");

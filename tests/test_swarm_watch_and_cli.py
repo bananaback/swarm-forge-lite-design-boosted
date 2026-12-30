@@ -398,6 +398,8 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
         # #1980/#1984: leading mention runs + green addressed highlight (#1962).
         assert "LEADING_MENTION" in src and "LEADING_SEPARATOR" in src
         assert "#4ade80" in src and "rgba(74, 222, 128" in src
+        # #1985/#2016: operator rename alias family keeps "Tin" <-> "Vo Trong Tin".
+        assert "operatorNameAliases" in src and '"Vo Trong Tin"' in src and '"Tin"' in src
         assert "sendPost" in src and "/api/post" in src
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:

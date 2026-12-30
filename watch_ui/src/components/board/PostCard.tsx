@@ -1,5 +1,5 @@
 import { memo, useRef, useState } from "react";
-import { agentColor, renderBoardMarkdown } from "../../lib/boardMarkdown";
+import { agentColor, operatorNameAliases, renderBoardMarkdown } from "../../lib/boardMarkdown";
 import { fmtTime } from "../../lib/format";
 import type { OperatorInfo, Post, PromptResponse } from "../../types";
 
@@ -32,8 +32,8 @@ function stripCodeAndUrls(text: string): string {
 }
 
 const LINE_PREFIX = /^(?:\s*(?:[>#*+\-]+|\d+[.)])\s*)*\s*/;
-const LEADING_MENTION = /^@[A-Za-z0-9][A-Za-z0-9_-]*/;
-const LEADING_SEPARATOR = /^[\s,;&/]+/;
+const LEADING_MENTION = /^@#?[A-Za-z0-9][A-Za-z0-9_-]*/;
+const LEADING_SEPARATOR = /^[\s,;&/:]+/;
 
 /**
  * Classify a post for operator highlights (#1843):
@@ -52,12 +52,11 @@ export function operatorPostHighlight(
   operator?: OperatorInfo | null,
 ): "own" | "addressed" | null {
   if (!operator) return null;
-  const name = String(operator.name || "").trim();
-  if (name && from === name) return "own";
+  const aliases = operatorNameAliases(operator);
+  if (aliases.some((alias) => alias === from)) return "own";
   const body = stripCodeAndUrls(String(text || ""));
   if (!body.includes("@")) return null;
-  const candidates = new Set<string>();
-  if (name) candidates.add(name);
+  const candidates = new Set<string>(aliases);
   candidates.add("operator");
   const patterns = Array.from(candidates, (candidate) =>
     new RegExp(`^@${escapeRegExp(candidate)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`, "iu"),
