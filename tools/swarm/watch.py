@@ -500,7 +500,8 @@ function renderSidebar(force=false) {
   for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; renderSidebar(true); renderBoardFull(); };
   const resList = s.resources || [];
   const acts = s.activity || [];
-  const runningCount = acts.length;
+  const cpuActs = acts.filter((a)=> (a.kind || 'cpu') !== 'gpu');
+  const gpuActs = acts.filter((a)=> (a.kind || 'cpu') === 'gpu');
   const cmdLine = (a) => {
     const cmd = String(a.command || '').replace(/\\s+/g, ' ').trim();
     return cmd ? '<div class="act-cmd mono" title="'+esc(String(a.command||''))+'">$ '+esc(cmd)+'</div>' : '';
@@ -511,10 +512,15 @@ function renderSidebar(force=false) {
   }).join('');
   $('resourceList').innerHTML = resList.map((r)=>{
     const held = Boolean(r.holder); const hc = held ? agentColor(r.holder) : ''; const q = Array.isArray(r.queue) ? r.queue : [];
-    const cpuBusy = !held && r.id === 'cpu' && runningCount > 0;
+    const isGpu = r.id === 'gpu' || r.kind === 'gpu';
+    const gAct = isGpu ? (gpuActs.find((a)=>a.worker === r.holder) || (r.autoHeld ? gpuActs[0] : null)) : null;
+    const shownSince = (r.autoHeld && gAct) ? gAct.since : (r.acquiredAt || (gAct ? gAct.since : null));
+    const shownTask = gAct ? gAct.task : r.task;
+    const cpuBusy = !isGpu && !held && cpuActs.length > 0;
     const qHtml = q.length ? '<div class="res-queue"><span>Queue:</span>'+q.map((item)=>{ const qc=agentColor(item.worker); const pr=item.priority&&item.priority!=='normal'?' ('+esc(item.priority)+')':''; return '<span class="res-qchip mono" data-pick-w="'+esc(item.worker)+'" style="color:'+qc+'">@'+esc(item.worker)+pr+'</span>'; }).join('')+'</div>' : '';
-    const runsHtml = cpuBusy ? runRows(acts.slice(0, 4)) + (runningCount > 4 ? '<div class="muted-num" style="padding:4px 6px">+'+(runningCount-4)+' more…</div>' : '') : '';
-    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(r.acquiredAt?' data-elapsed-since="'+esc(r.acquiredAt)+'"':'')+'>'+(r.acquiredAt?fmtElapsed(r.acquiredAt):'held')+'</span>':(cpuBusy?'<span class="res-held mono">'+runningCount+' RUNNING</span>':'<span class="res-free mono">FREE</span>'))+'</div>'+(held?'<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+(r.autoHeld?' <span class="muted-num">auto</span>':'')+'</div>'+(r.task?'<div class="res-task" title="'+esc(r.task)+'">'+esc(r.task)+'</div>':''):'')+runsHtml+qHtml+'</div>';
+    const runsHtml = cpuBusy ? runRows(cpuActs.slice(0, 4)) + (cpuActs.length > 4 ? '<div class="muted-num" style="padding:4px 6px">+'+(cpuActs.length-4)+' more…</div>' : '') : '';
+    const heldHtml = held ? '<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+(r.autoHeld?' <span class="muted-num">auto</span>':'')+'</div>'+(shownTask?'<div class="res-task" title="'+esc(shownTask)+'">'+esc(shownTask)+'</div>':'')+(gAct?cmdLine(gAct):'') : '';
+    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(shownSince?' data-elapsed-since="'+esc(shownSince)+'"':'')+'>'+(shownSince?fmtElapsed(shownSince):'held')+'</span>':(cpuBusy?'<span class="res-held mono">'+cpuActs.length+' RUNNING</span>':'<span class="res-free mono">FREE</span>'))+'</div>'+heldHtml+runsHtml+qHtml+'</div>';
   }).join('') || '<div class="muted-num" style="padding:2px 4px">No slots</div>';
   $('activityList').innerHTML = acts.length ? '<div class="act-head">Running ('+acts.length+')</div>'+acts.map((a)=>{
     const c = agentColor(a.worker); const k = a.kind || 'cpu';

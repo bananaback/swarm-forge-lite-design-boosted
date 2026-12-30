@@ -240,7 +240,7 @@ def _format_resources(
         text = "compute: (no slots defined)"
         return "\n".join([text, *_format_activity(activity)])
     lines = ["compute:"]
-    cpu_running = list(activity or [])
+    cpu_running = [a for a in (activity or []) if a.get("kind") != "gpu"]
     for s in slots:
         if s.get("holder"):
             held = f" ({s['heldSec']}s)" if s.get("heldSec") is not None else ""

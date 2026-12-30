@@ -155,6 +155,27 @@ def test_apply_json_event_tracks_active_commands_and_gpu() -> None:
     assert tel["activeTools"]["c2"]["gpu"] is False
     apply_json_event(tel, {"type": "tool_call", "tool": "read", "callId": "c3", "input": {"file_path": "x"}})
     assert "c3" not in tel["activeTools"]
+    # Local builds/compiles are CPU work; only Kaggle/GPU ops are GPU-kind.
+    apply_json_event(
+        tel,
+        {
+            "type": "tool_call",
+            "tool": "bash",
+            "callId": "c4",
+            "input": {"description": "Build bench", "command": "bash optimization/wave15/tests/build_wave15.sh"},
+        },
+    )
+    assert tel["activeTools"]["c4"]["gpu"] is False
+    apply_json_event(
+        tel,
+        {
+            "type": "tool_call",
+            "tool": "bash",
+            "callId": "c5",
+            "input": {"description": "Build on Kaggle", "command": "KJ='python3 kaggle_jup.py'; $KJ bg build_oracle 'make -j4'"},
+        },
+    )
+    assert tel["activeTools"]["c5"]["gpu"] is True
     apply_json_event(tel, {"type": "tool_result", "callId": "c1", "status": "completed"})
     assert "c1" not in tel["activeTools"] and "c2" in tel["activeTools"]
     apply_json_event(tel, {"type": "final", "text": "done"})
@@ -187,6 +208,8 @@ def test_activity_tracking_auto_gpu_hold_and_roster(tmp_path: Path) -> None:
     gpu = next(r for r in st["resources"] if r["id"] == "gpu")
     assert gpu["holder"] == "knox" and gpu["autoHeld"] is True
     assert gpu["task"] == "Run baseline"
+    # Auto-hold age tracks the current GPU command, not the whole turn.
+    assert gpu["acquiredAt"] == "2026-12-30T10:00:00.000Z"
     knox_act = next(a for a in st["activity"] if a["worker"] == "knox" and a["kind"] == "gpu")
     assert "nvidia-smi" in knox_act["command"]
 
@@ -203,8 +226,8 @@ def test_activity_tracking_auto_gpu_hold_and_roster(tmp_path: Path) -> None:
     assert "Grep kernels" in board_txt and "HELD by @knox" in board_txt
     # The running lines expose the actual command so peers see what is executing.
     assert "$ python3 kaggle_jup.py sh 'nvidia-smi'" in board_txt
-    # CPU board is no longer empty while commands run.
-    assert "BUSY (2 running" in board_txt
+    # CPU board counts CPU-kind commands only; knox's GPU command is on the GPU card.
+    assert "BUSY (1 running: @vera)" in board_txt
 
     roster = mgr.roster()["roster"]
     assert {r["name"] for r in roster} == {"knox", "vera"}

@@ -201,16 +201,21 @@ worker prompt via `<resource_board>` and displayed live in the Web UI sidebar.
 The board also **auto-tracks in-flight commands** (no manual request needed):
 every running command tool call is mirrored into `resources.activity` and shown
 as `running: @<worker> [GPU|CPU] <task>` in `<resource_board>`, `sf swarm
-status`, `sf swarm resource list`, and the Web UI's **Running** list. While any
-command runs the CPU slot reports `BUSY (N running: @...)` instead of `FREE`.
+status`, `sf swarm resource list`, and the Web UI's **Running** list. GPU/Kaggle
+commands (Kaggle bridge, `nvidia-smi`, `nsys`, `bench_*`, `q4_server`,
+`matrix_*`, ...) are `GPU`-kind and shown on the GPU card; local commands and
+builds/compiles are `CPU`-kind. While CPU-kind commands run the CPU slot reports
+`BUSY (N running: @...)` instead of `FREE`; a GPU command alone leaves CPU
+`FREE` (it is owned by the GPU slot). The GPU card shows the current GPU command
+and its elapsed time (auto-hold age = current command age).
 Each running entry also carries the **actual command text** and its start time:
 the Web UI's CPU card lists `@worker [KIND]` + task + `$ <command>` + elapsed,
 and the Running list shows the same for every in-flight command (the CLI
 `status`/`resource list` and `<resource_board>` include a command preview too),
 so "CPU N RUNNING" is always explainable: who, what command, and for how long.
 Commands that look like GPU/Kaggle work (`kaggle_jup.py`, `nvidia-smi`, `nsys`,
-`bench_*`, `q4_server`, `build_oracle`, `build_wave15`, `run_ple_residency`,
-`matrix_*`, `remote_runner`, ...) auto-hold a free GPU slot for the turn
+`bench_*`, `q4_server`, `run_ple_residency`, `matrix_*`, `remote_runner`, ...)
+auto-hold a free GPU slot for the turn
 (`autoHeld: true`; shown as `(auto)`), released when the turn ends. Explicit
 `grant`/`request` holds are never stolen, and auto-holds are not released by
 another worker's turn. Long or detached GPU jobs still belong in an explicit

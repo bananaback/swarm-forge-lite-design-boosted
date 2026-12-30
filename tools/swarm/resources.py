@@ -406,10 +406,17 @@ def list_activity(resources: Mapping[str, Any] | None) -> list[dict[str, Any]]:
 
 
 def auto_hold_slot(
-    resources: dict[str, Any], *, slot: str, worker: str, task: str = ""
+    resources: dict[str, Any],
+    *,
+    slot: str,
+    worker: str,
+    task: str = "",
+    since: str | None = None,
 ) -> bool:
     """Auto-claim a free slot for in-flight work; never steal an explicit hold.
 
+    ``since`` is the current command's start time; an auto hold tracks the
+    current command's age instead of the whole turn's first-command age.
     Returns True when the slot ends up auto-held by ``worker``.
     """
     if not worker:
@@ -426,10 +433,13 @@ def auto_hold_slot(
     if not current:
         s["holder"] = worker
         s["task"] = clean_task
-        s["acquiredAt"] = _now_iso()
+        s["acquiredAt"] = since or _now_iso()
         s["etaSec"] = None
-    elif clean_task:
-        s["task"] = clean_task
+    else:
+        if clean_task:
+            s["task"] = clean_task
+        if since:
+            s["acquiredAt"] = since
     s["autoHeld"] = True
     return True
 
@@ -452,8 +462,8 @@ def format_resource_board(resources: Mapping[str, Any] | None) -> str:
     activity = list_activity(resources)
     if not slots:
         return "(no compute slots defined)"
-    # Every in-flight command occupies CPU, including GPU/Kaggle drivers.
-    cpu_running = list(activity)
+    # GPU/Kaggle commands are shown on the GPU card; CPU counts CPU-kind commands.
+    cpu_running = [a for a in activity if a.get("kind") != "gpu"]
     lines: list[str] = []
     for s in slots:
         if s["holder"]:

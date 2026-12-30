@@ -326,7 +326,11 @@ class SwarmManager:
         gpu_running = [e for e in entries if e["kind"] == "gpu"]
         if gpu_running:
             worker["gpuAutoHeld"] = auto_hold_slot(
-                resources, slot="gpu", worker=wname, task=gpu_running[0]["task"]
+                resources,
+                slot="gpu",
+                worker=wname,
+                task=gpu_running[0]["task"],
+                since=gpu_running[0].get("since"),
             )
         if finalize:
             if worker.get("gpuAutoHeld"):
