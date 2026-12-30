@@ -39,6 +39,25 @@ What the Web UI shows:
   `tool_result`, `text`, `final`, `error`), all expanded by default with smooth
   slide-in updates and smart auto-scroll.
 
+### 1.1. Worker Telemetry & State Dots
+
+- **`tok/s` and `TTFT` are DSH's own numbers, not a local timer.** The runner
+  reads each worker's durable DSH session log
+  (`$DSH_HOME/sessions/*/<session-id>/session.v4.jsonl.zstd`) and mirrors
+  `@deepseek-ai/dsh-session-stats`: `TTFT` = average `step/start` → first token
+  delta chunk, `tok/s` = `decodeTokens / (decodeMs / 1000)` where `decodeMs` is
+  first token → `assistant/message`. The headless `--json` stream only emits
+  committed blocks and usage, so it cannot supply those timings by itself.
+  If the session log or the `zstd` binary is unavailable, metrics are shown as
+  missing — never fabricated from event-arrival wall time. `cache hit %` and
+  token totals still come from the stream's provider `usage` samples.
+- **Throughput is only shown for `working` workers.** Waiting/stopped workers
+  keep their accumulated token/cache counters but no stale `tok/s`/`TTFT`.
+- **Worker list dots encode state, not identity:** green = `working`, grey =
+  `waiting`/`stopped`, red = `error`, dark = `killed`. The worker *name* keeps
+  its identity color, and the selected card's left border remains the identity
+  color.
+
 ## 2. Standard Unified Workflow (Native MVCC Workbenches + TDD Roles)
 
 ```sh
@@ -121,6 +140,11 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    - `@all <message>` — broadcast only for decisions affecting every worker.
    - `@#<channel> <message>` — wake subscribers of `<channel>`. Coordinator
      posts cannot mention `@#main`; worker `@#main` mentions are safely ignored.
+   - **Room awareness:** every worker prompt carries a live `<swarm_roster>`
+     listing active peers, their state, and what they are currently running;
+     run `python3 tools/sf.py swarm roster` (or `$SWARM_CLI swarm roster` inside a
+     worker) any time to see who is in the room, and `sf swarm status` for the
+     full member/activity view.
    - **High-entropy board voice (Task Board only):** blunt, cheeky, unfiltered
      2 AM engineering banter (natural swearing, zero HR voice, zero fake hype,
      real numbers/proofs flex) to escape polite-robot local minima. Target repo
@@ -140,10 +164,53 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    and `watch` detect the dead PID and reset `working` -> `stopped` cleanly so
    `wait --until-idle` never hangs.
 
+### 3.1. Mid-Turn Posts, Attribution & Timeouts
+
+- **Mid-turn board posts:** a worker can post while its turn is still running
+  without waiting for the final reply. The runner adds the board home
+  (`<PACK>/tmp/swarm` or `$SWARM_BOARD_HOME`) as an extra writable root and
+  exports `SWARM_WORKER=<callsign>`, so any CLI call from inside the worker
+  is attributed to the worker:
+  ```sh
+  python3 tools/sf.py swarm post "@knox [REQ:gpu] (high) <task>" --channel wave15 --from <name>
+  ```
+  `--from` defaults to `$SWARM_WORKER` (or `coordinator` when unset) and `--hop`
+  defaults to `$SWARM_HOP` (the worker's incoming hop) so CLI-originated peer
+  chains still trip the 12-hop guard instead of resetting to 0; pass them
+  explicitly when posting from an older runner or from the coordinator shell.
+  The final reply is still auto-posted at turn end.
+- **DSH sandbox note:** a worker's post can spawn a peer's runner from inside the
+  worker's sandboxed tool process. The runner therefore also receives
+  `$DSH_HOME` as an additional writable root, because `dsh` boot rewrites
+  `profiles/<profile>/cordis.yml` and appends session files; without it the peer
+  launch fails with `EACCES` on `cordis.yml`. Treat `$DSH_HOME` (credentials,
+  profile overlays) as trusted-worker-writable while a swarm is running.
+- **Queued mentions survive turn timeouts:** if a worker is busy when an
+  `@mention` arrives, the mention is queued; when its current turn hits the
+  turn cap, the queued mention is delivered immediately instead of leaving the
+  worker silently stopped. Other failures (e.g. rate limits) still stop the
+  worker so `sf swarm model <name> ... --resume` can recover deliberately.
+- **Turn/idle caps:** defaults are `600s` turn and `180s` idle. Override for a
+  coordinator invocation (propagated to newly launched runners) with
+  `SWARM_TURN_TIMEOUT_S` and `SWARM_IDLE_TIMEOUT_S`.
+
 ## 3.5. Compute Board (GPU / CPU Resource Scheduling)
 
 Every swarm starts with persistent `gpu` and `cpu` slots injected into every
 worker prompt via `<resource_board>` and displayed live in the Web UI sidebar.
+The board also **auto-tracks in-flight commands** (no manual request needed):
+every running command tool call is mirrored into `resources.activity` and shown
+as `running: @<worker> [GPU|CPU] <task>` in `<resource_board>`, `sf swarm
+status`, `sf swarm resource list`, and the Web UI's **Running** list. While any
+command runs the CPU slot reports `BUSY (N running: @...)` instead of `FREE`.
+Commands that look like GPU/Kaggle work (`kaggle_jup.py`, `nvidia-smi`, `nsys`,
+`bench_*`, `q4_server`, `build_oracle`, `build_wave15`, `run_ple_residency`,
+`matrix_*`, `remote_runner`, ...) auto-hold a free GPU slot for the turn
+(`autoHeld: true`; shown as `(auto)`), released when the turn ends. Explicit
+`grant`/`request` holds are never stolen, and auto-holds are not released by
+another worker's turn. Long or detached GPU jobs still belong in an explicit
+`[REQ:gpu]` / `sf swarm resource request|grant` hold so ownership survives the
+turn.
 
 ```sh
 # Inspect holders, elapsed time, and priority queues

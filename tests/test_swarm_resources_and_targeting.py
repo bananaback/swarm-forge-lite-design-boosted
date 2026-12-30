@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +37,7 @@ from swarm.resources import (
     remove_slot,
     request_slot,
 )
+from swarm.runner import apply_json_event, create_dsh_telemetry
 from swarm.store import SwarmStore
 from swarm.watch import _WatchState
 
@@ -124,6 +126,119 @@ def test_resource_lifecycle() -> None:
     assert len(list_resources(res)) == 2
 
 
+def test_apply_json_event_tracks_active_commands_and_gpu() -> None:
+    tel = create_dsh_telemetry()
+    apply_json_event(
+        tel,
+        {
+            "type": "tool_call",
+            "tool": "bash",
+            "callId": "c1",
+            "input": {
+                "description": "Run baseline",
+                "command": "KJ=...; python3 kaggle_jup.py sh 'nvidia-smi'",
+            },
+        },
+    )
+    assert tel["activeTools"]["c1"]["gpu"] is True
+    assert tel["activeTools"]["c1"]["task"] == "Run baseline"
+    apply_json_event(
+        tel,
+        {
+            "type": "tool_call",
+            "tool": "bash",
+            "callId": "c2",
+            "input": {"description": "Grep kernels", "command": "grep -rn Q4_ src | head"},
+        },
+    )
+    assert tel["activeTools"]["c2"]["gpu"] is False
+    apply_json_event(tel, {"type": "tool_call", "tool": "read", "callId": "c3", "input": {"file_path": "x"}})
+    assert "c3" not in tel["activeTools"]
+    apply_json_event(tel, {"type": "tool_result", "callId": "c1", "status": "completed"})
+    assert "c1" not in tel["activeTools"] and "c2" in tel["activeTools"]
+    apply_json_event(tel, {"type": "final", "text": "done"})
+    assert tel["activeTools"] == {}
+
+
+def test_activity_tracking_auto_gpu_hold_and_roster(tmp_path: Path) -> None:
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((worker_name, prompt))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="knox", brief="GPU lane", role="GPU Ops")
+    mgr.add(name="vera", brief="Verify lane", role="Verify")
+
+    def prog(worker: str, active: dict) -> None:
+        mgr.record_worker_progress(
+            swarm_id=sid, worker_name=worker, telemetry={"activeTools": active}
+        )
+
+    prog(
+        "knox",
+        {"c1": {"tool": "bash", "task": "Run baseline", "gpu": True, "startedAt": "2026-12-30T10:00:00.000Z"}},
+    )
+    st = mgr.status()
+    gpu = next(r for r in st["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] == "knox" and gpu["autoHeld"] is True
+    assert gpu["task"] == "Run baseline"
+    assert any(a["worker"] == "knox" and a["kind"] == "gpu" for a in st["activity"])
+
+    prog(
+        "vera",
+        {"c2": {"tool": "bash", "task": "Grep kernels", "gpu": False, "startedAt": "2026-12-30T10:00:01.000Z"}},
+    )
+    st = mgr.status()
+    assert {a["worker"] for a in st["activity"]} == {"knox", "vera"}
+    snap = store.load_swarm(sid, normalize=False)
+    assert snap is not None
+    board_txt = format_resource_board(snap["resources"])
+    assert "running:" in board_txt
+    assert "Grep kernels" in board_txt and "HELD by @knox" in board_txt
+    # CPU board is no longer empty while commands run.
+    assert "BUSY (2 running" in board_txt
+
+    roster = mgr.roster()["roster"]
+    assert {r["name"] for r in roster} == {"knox", "vera"}
+    knox_entry = next(r for r in roster if r["name"] == "knox")
+    assert knox_entry["activity"][0]["task"] == "Run baseline"
+
+    # Finishing knox's turn clears activity and releases the auto-held slot.
+    out = mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    assert out["ok"] is True
+    st = mgr.status()
+    gpu = next(r for r in st["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] is None and gpu["autoHeld"] is False
+    assert all(a["worker"] != "knox" for a in st["activity"])
+    assert any(a["worker"] == "vera" for a in st["activity"])
+
+    # An explicit hold is never stolen or auto-released by another worker's run.
+    mgr.resource("grant", slot="gpu", name="vera", task="manual bench")
+    prog(
+        "knox",
+        {"c3": {"tool": "bash", "task": "Run oracle", "gpu": True, "startedAt": "2026-12-30T10:00:05.000Z"}},
+    )
+    gpu = next(r for r in mgr.status()["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] == "vera" and gpu["autoHeld"] is False
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="knox",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "done2"}},
+        incoming_hop=0,
+    )
+    gpu = next(r for r in mgr.status()["resources"] if r["id"] == "gpu")
+    assert gpu["holder"] == "vera"
+
+
 def test_prompts_keep_static_prefix_and_inject_roster_and_resources() -> None:
     p1 = build_worker_initial_prompt(
         worker_name="alpha",
@@ -147,6 +262,23 @@ def test_prompts_keep_static_prefix_and_inject_roster_and_resources() -> None:
     assert p2.startswith(STATIC_WORKER_PROTOCOL)
     assert "<swarm_roster>" in p1 and "@beta [waiting] — Verifier" in p1
     assert "<resource_board>" in p1 and "HELD by @beta" in p1
+    assert "WHO IS IN THE ROOM" in STATIC_WORKER_PROTOCOL
+    p_busy = build_worker_initial_prompt(
+        worker_name="alpha",
+        brief="Do A",
+        workspace_path="/repo",
+        workspace_mode="inherit",
+        roster=[
+            {
+                "name": "beta",
+                "role": "Verifier",
+                "state": "working",
+                "channels": ["main"],
+                "activity": [{"kind": "gpu", "task": "run baseline"}],
+            }
+        ],
+    )
+    assert "running: GPU: run baseline" in p_busy
 
 
 def test_manager_targeted_delivery_auto_tags_handoff_and_kill_release(tmp_path: Path) -> None:

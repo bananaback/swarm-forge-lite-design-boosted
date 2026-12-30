@@ -32,6 +32,7 @@ if str(PACK / "tools") not in sys.path:
 import packconfig
 import packschema
 import slots
+import vault
 
 # A project tree on a FUSE/SSHFS mount is the one layout the v3 worktree model
 # cannot use: `git worktree add` writes thousands of small files, and every gate
@@ -412,9 +413,35 @@ def _repo_files(project: Path) -> list[str]:
     )
 
 
-def _sidecar_leaks(project: Path, entry: dict) -> list[str]:
+def _sidecar_leaks(pack: Path, project: Path, entry: dict) -> list[str]:
     patterns = _sidecar_forbidden_paths(entry)
-    return [rel for rel in _repo_files(project) if _is_sidecar_leak(rel, patterns)]
+    leaks = [rel for rel in _repo_files(project) if _is_sidecar_leak(rel, patterns)]
+    sidecar_root = _resolve_sidecar_root(pack, entry, project)
+    if sidecar_root is None or not leaks:
+        return leaks
+    state = vault.read_sync_state(sidecar_root)
+    if not state:
+        return leaks
+    baseline = {
+        vault._normalize_rel_path(item)
+        for item in state.get("repo_baseline_forbidden", [])
+        if isinstance(item, str) and item.strip()
+    }
+    if not baseline:
+        return leaks
+    tracked_dirty = vault._git_tracked_and_dirty(project)
+    if tracked_dirty is None:
+        return leaks
+    tracked, dirty = tracked_dirty
+    return [
+        leak
+        for leak in leaks
+        if not (
+            vault._normalize_rel_path(leak) in baseline
+            and vault._normalize_rel_path(leak) in tracked
+            and vault._normalize_rel_path(leak) not in dirty
+        )
+    ]
 
 
 def _shared_venv_rows(
@@ -567,7 +594,7 @@ def _project_rows(pack: Path, entry: dict, name: str) -> list[tuple[str, str]]:
         rows.append(
             _row("ok" if exists else "fail", f"mode: sidecar ({sidecar_path})")
         )
-        leaks = _sidecar_leaks(project, entry)
+        leaks = _sidecar_leaks(pack, project, entry)
         if leaks:
             rows.append(
                 _row(

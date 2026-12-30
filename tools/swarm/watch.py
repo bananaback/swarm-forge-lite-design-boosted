@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from swarm.resources import create_resource_state, list_resources
+from swarm.resources import create_resource_state, list_activity, list_resources
 from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
 
 STATE_RANK = {"working": 0, "waiting": 1, "stopped": 2, "error": 2, "killed": 3}
@@ -36,7 +36,6 @@ class _WatchState:
     def __init__(self, store: SwarmStore, default_worker: str | None = None) -> None:
         self.store = store
         self.default_worker = default_worker
-        self._metrics_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
 
     def get_active_swarm_id(self) -> str | None:
         active = self.store.read_state().get("activeSwarmId")
@@ -63,79 +62,15 @@ class _WatchState:
         items.sort(key=lambda x: x["updatedAt"], reverse=True)
         return {"activeSwarmId": active_id, "swarms": items}
 
-    def derive_metrics_from_jsonl(self, swarm_id: str, worker_name: str) -> dict[str, Any]:
-        log_file = self.store.logs_dir / swarm_id / f"{worker_name}.jsonl"
-        try:
-            st = log_file.stat()
-        except OSError:
-            return {"ttftMs": None, "tokPerSec": None}
-        key = str(log_file)
-        cached = self._metrics_cache.get(key)
-        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-            return cached[2]
-
-        ttft_ms: int | None = None
-        tok_per_sec: float | None = None
-        try:
-            max_bytes = min(st.st_size, 2 * 1024 * 1024)
-            start = max(0, st.st_size - max_bytes)
-            with open(log_file, "rb") as fh:
-                fh.seek(start)
-                raw = fh.read(max_bytes)
-            text = raw.decode("utf-8", errors="replace")
-            if start > 0:
-                nl = text.find("\n")
-                if nl >= 0:
-                    text = text[nl + 1 :]
-            turn_start_ms: int | None = None
-            first_token_ms: int | None = None
-            turn_out_tok = 0
-            for line in text.splitlines():
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                ts_ms = _parse_iso_ms(ev.get("ts"))
-                etype = ev.get("type")
-                if etype == "status" and ev.get("phase") == "turn_start":
-                    turn_start_ms = ts_ms
-                    first_token_ms = None
-                    turn_out_tok = 0
-                elif etype in {"thinking", "text", "tool_call"}:
-                    if first_token_ms is None and ts_ms is not None:
-                        first_token_ms = ts_ms
-                        if turn_start_ms is not None:
-                            ttft_ms = max(0, ts_ms - turn_start_ms)
-                elif etype == "status" and isinstance(ev.get("usage"), dict):
-                    turn_out_tok += int(ev["usage"].get("outputTokens") or 0)
-                    if first_token_ms is not None and ts_ms is not None and turn_out_tok > 0:
-                        gen_sec = max(0.05, (ts_ms - first_token_ms) / 1000.0)
-                        tok_per_sec = round(turn_out_tok / gen_sec, 1)
-        except OSError:
-            pass
-
-        result = {"ttftMs": ttft_ms, "tokPerSec": tok_per_sec}
-        self._metrics_cache[key] = (st.st_mtime, st.st_size, result)
-        return result
-
     def map_workers(self, swarm_id: str, raw_workers: Any) -> list[dict[str, Any]]:
         mapped: list[dict[str, Any]] = []
         for w in _as_list(raw_workers):
             if not isinstance(w, dict):
                 continue
             name = str(w.get("name") or "")
-            ttft_ms = w.get("ttftMs")
-            tok_per_sec = w.get("tokPerSec")
-            if (ttft_ms is None or tok_per_sec is None) and swarm_id and name:
-                derived = self.derive_metrics_from_jsonl(swarm_id, name)
-                if ttft_ms is None:
-                    ttft_ms = derived["ttftMs"]
-                if tok_per_sec is None:
-                    tok_per_sec = derived["tokPerSec"]
+            working = w.get("state") == "working"
+            ttft_ms = w.get("ttftMs") if working else None
+            tok_per_sec = w.get("tokPerSec") if working else None
             mapped.append(
                 {
                     "name": name,
@@ -153,6 +88,7 @@ class _WatchState:
                     "usage": w.get("usage"),
                     "ttftMs": ttft_ms,
                     "tokPerSec": tok_per_sec,
+                    "dshStats": w.get("dshStats") if working else None,
                     "currentRunStartedAt": w.get("currentRunStartedAt"),
                     "createdAt": w.get("createdAt"),
                 }
@@ -178,6 +114,7 @@ class _WatchState:
             "headSeq": int(board.get("headSeq", 0)),
             "channels": _as_list(board.get("channels")),
             "resources": list_resources(raw_res),
+            "activity": list_activity(raw_res),
             "posts": _as_list(board.get("posts")),
             "workers": self.map_workers(sid, s.get("workers")),
         }
@@ -323,6 +260,14 @@ _HTML_TEMPLATE = """<!doctype html>
   .link-btn { background: none; border: none; color: var(--text-3); font-size: 10.5px; cursor: pointer; padding: 0; }
   .link-btn:hover { color: var(--text); }
   .res-card { padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); margin-bottom: 5px; }
+  .act-head { font-size: 9.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); margin: 8px 4px 4px; }
+  .act-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 6px; cursor: pointer; font-size: 11px; }
+  .act-row:hover { background: var(--surface-hover); }
+  .act-kind { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border-hi); color: var(--text-2); flex-shrink: 0; }
+  .act-kind.gpu { color: #f59e0b; border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.08); }
+  .act-worker { font-weight: 700; flex-shrink: 0; }
+  .act-task { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+  .act-elapsed { color: var(--text-3); font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .res-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .res-name { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--text-2); display: flex; align-items: center; gap: 5px; }
   .res-kind { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px; border: 1px solid var(--border-hi); color: var(--text-3); }
@@ -433,6 +378,7 @@ _HTML_TEMPLATE = """<!doctype html>
       <div id="channelList"></div>
       <div class="sec-label">Compute Board</div>
       <div id="resourceList"></div>
+      <div id="activityList"></div>
       <div class="sec-label"><span>Workers</span><button id="toggleKilled" class="link-btn"></button></div>
       <div id="workerList"></div>
     </div>
@@ -471,6 +417,15 @@ function agentColor(name) {
   let h = 2166136261;
   for (let i = 0; i < name.length; i++) { h ^= name.charCodeAt(i); h = Math.imul(h, 16777619); }
   return AGENT_PALETTE[(h >>> 0) % AGENT_PALETTE.length];
+}
+function stateDotColor(state) {
+  switch (state) {
+    case 'working': return '#22c55e';
+    case 'error': return '#fb7185';
+    case 'stopped': return '#a1a1aa';
+    case 'killed': return '#3f3f46';
+    default: return '#52525b'; // waiting / idle: deliberately grey, not an identity color
+  }
 }
 const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '' };
 const $ = (id) => document.getElementById(id);
@@ -517,8 +472,8 @@ function updateInspectorHeader() {
   st.className = 'state-chip '+esc(w.state); st.textContent = isW ? fmtElapsed(w.currentRunStartedAt) : w.state;
   $('inspectorModel').textContent = w.model || 'default';
   const parts = [];
-  if (w.tokPerSec != null) parts.push(w.tokPerSec+' tok/s');
-  if (w.ttftMs != null) parts.push('TTFT '+fmtTtft(w.ttftMs));
+  if (isW && w.tokPerSec != null) parts.push(w.tokPerSec+' tok/s');
+  if (isW && w.ttftMs != null) parts.push('TTFT '+fmtTtft(w.ttftMs));
   const hit = fmtCacheHit(w.usage); if (hit) parts.push(hit+' cache');
   if (w.usage?.totalTokens) parts.push(fmtTok(w.usage.totalTokens)+' tok');
   parts.push('t'+w.turnCount+'/s'+w.stepCount);
@@ -530,27 +485,34 @@ function renderSidebar(force=false) {
   const wc = s.workers.filter((w) => w.state === 'working').length;
   $('swarmTitle').textContent = s.title; $('boardStats').textContent = wc+' live · '+s.posts.length+' posts';
   updateInspectorHeader();
-  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,(r.queue||[]).map((q)=>[q.worker,q.priority])]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
+  const key = JSON.stringify({ ch: state.channel, sk: state.showKilled, sel: state.selectedWorker, pc: s.posts.length, chans: s.channels.map((c)=>c.name), res: (s.resources||[]).map((r)=>[r.id,r.holder,r.task,r.acquiredAt,r.autoHeld,(r.queue||[]).map((q)=>[q.worker,q.priority])]), act: (s.activity||[]).map((a)=>[a.worker,a.kind,a.task,a.since]), ws: s.workers.map((w)=>[w.name,w.role,w.wbId,w.state,w.model,w.turnCount,w.stepCount,w.lastTool,w.tokPerSec,w.ttftMs,w.usage?.cacheReadTokens||0]) });
   if (!force && key === state.lastSidebarKey) return; state.lastSidebarKey = key;
   const counts = {'*': s.posts.length}; for (const p of s.posts) counts[p.channel] = (counts[p.channel]||0)+1;
   const chans = ['*', ...s.channels.map((c)=>c.name)];
   $('channelList').innerHTML = chans.map((name)=>'<button class="chan-btn '+(state.channel===name?'active':'')+'" data-ch="'+esc(name)+'"><span>'+esc(name==='*'?'All':'#'+name)+'</span><span class="muted-num">'+(counts[name]||0)+'</span></button>').join('');
   for (const btn of $('channelList').querySelectorAll('button')) btn.onclick = () => { state.channel = btn.dataset.ch; renderSidebar(true); renderBoardFull(); };
   const resList = s.resources || [];
+  const runningCount = (s.activity || []).length;
   $('resourceList').innerHTML = resList.map((r)=>{
     const held = Boolean(r.holder); const hc = held ? agentColor(r.holder) : ''; const q = Array.isArray(r.queue) ? r.queue : [];
+    const cpuBusy = !held && r.id === 'cpu' && runningCount > 0;
     const qHtml = q.length ? '<div class="res-queue"><span>Queue:</span>'+q.map((item)=>{ const qc=agentColor(item.worker); const pr=item.priority&&item.priority!=='normal'?' ('+esc(item.priority)+')':''; return '<span class="res-qchip mono" data-pick-w="'+esc(item.worker)+'" style="color:'+qc+'">@'+esc(item.worker)+pr+'</span>'; }).join('')+'</div>' : '';
-    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(r.acquiredAt?' data-elapsed-since="'+esc(r.acquiredAt)+'"':'')+'>'+(r.acquiredAt?fmtElapsed(r.acquiredAt):'held')+'</span>':'<span class="res-free mono">FREE</span>')+'</div>'+(held?'<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+'</div>'+(r.task?'<div class="res-task" title="'+esc(r.task)+'">'+esc(r.task)+'</div>':''):'')+qHtml+'</div>';
+    return '<div class="res-card"><div class="res-top"><span class="res-name"><span class="res-kind mono">'+esc((r.kind||'other').toUpperCase())+'</span>'+esc(r.label||r.id.toUpperCase())+'</span>'+(held?'<span class="res-held mono"'+(r.acquiredAt?' data-elapsed-since="'+esc(r.acquiredAt)+'"':'')+'>'+(r.acquiredAt?fmtElapsed(r.acquiredAt):'held')+'</span>':(cpuBusy?'<span class="res-held mono">'+runningCount+' RUNNING</span>':'<span class="res-free mono">FREE</span>'))+'</div>'+(held?'<div class="res-holder" data-pick-w="'+esc(r.holder)+'" style="color:'+hc+'"><span class="agent-dot" style="background:'+hc+'"></span>@'+esc(r.holder)+(r.autoHeld?' <span class="muted-num">auto</span>':'')+'</div>'+(r.task?'<div class="res-task" title="'+esc(r.task)+'">'+esc(r.task)+'</div>':''):'')+qHtml+'</div>';
   }).join('') || '<div class="muted-num" style="padding:2px 4px">No slots</div>';
-  for (const pick of $('resourceList').querySelectorAll('[data-pick-w]')) pick.onclick = () => { const t=pick.dataset.pickW; if (!t) return; if (state.selectedWorker!==t) { state.selectedWorker=t; state.streamAutoScroll=true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
+  const acts = s.activity || [];
+  $('activityList').innerHTML = acts.length ? '<div class="act-head">Running</div>'+acts.map((a)=>{ const c=agentColor(a.worker); const k=(a.kind||'cpu'); return '<div class="act-row" data-pick-w="'+esc(a.worker)+'"><span class="act-kind mono '+esc(k)+'">'+esc(k.toUpperCase())+'</span><span class="act-worker" style="color:'+c+'">@'+esc(a.worker)+'</span><span class="act-task" title="'+esc(a.task||'')+'">'+esc(a.task||'(command)')+'</span><span class="act-elapsed mono" data-elapsed-since="'+esc(a.since||'')+'">'+(a.since?fmtElapsed(a.since):'')+'</span></div>'; }).join('') : '';
+  for (const pick of document.querySelectorAll('#resourceList [data-pick-w], #activityList [data-pick-w]')) pick.onclick = () => { const t=pick.dataset.pickW; if (!t) return; if (state.selectedWorker!==t) { state.selectedWorker=t; state.streamAutoScroll=true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
   const killed = s.workers.filter((w)=>w.state==='killed');
   const shown = state.showKilled ? s.workers : s.workers.filter((w)=>w.state!=='killed');
   $('toggleKilled').textContent = killed.length ? (state.showKilled ? 'Hide killed' : 'Killed ('+killed.length+')') : '';
   $('workerList').innerHTML = shown.map((w)=>{
-    const color = agentColor(w.name); const hit = fmtCacheHit(w.usage); const isW = w.state==='working'&&w.currentRunStartedAt;
-    const mp = []; if (w.tokPerSec!=null) mp.push(w.tokPerSec+' t/s'); if (w.ttftMs!=null) mp.push('TTFT '+fmtTtft(w.ttftMs)); if (hit) mp.push(hit+' hit'); mp.push('t'+w.turnCount+'/s'+w.stepCount);
+    const color = agentColor(w.name); const dot = stateDotColor(w.state); const hit = fmtCacheHit(w.usage); const isW = w.state==='working'&&w.currentRunStartedAt;
+    const mp = [];
+    if (isW && w.tokPerSec!=null) mp.push('<span title="DSH session-stats decode throughput: decodeTokens / decodeMs">'+esc(w.tokPerSec)+' t/s</span>');
+    if (isW && w.ttftMs!=null) mp.push('<span title="DSH session-stats TTFT: step start → first token delta chunk">TTFT '+esc(fmtTtft(w.ttftMs))+'</span>');
+    if (hit) mp.push('<span title="cacheReadTokens / (inputTokens + cacheReadTokens)">'+esc(hit)+' hit</span>'); mp.push('<span>t'+esc(w.turnCount)+'/s'+esc(w.stepCount)+'</span>');
     const wbTag = [w.wbId, w.role].filter(Boolean).join(' · ');
-    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+color+'"></span>'+esc(w.name)+'</div><span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.map((x)=>'<span>'+esc(x)+'</span>').join('')+'</div></div>';
+    return '<div class="worker-card '+(state.selectedWorker===w.name?'selected':'')+'" data-w="'+esc(w.name)+'" style="border-left-color:'+color+'"><div class="worker-top"><div class="worker-name" style="color:'+color+'"><span class="agent-dot" style="background:'+dot+';opacity:'+(w.state==='working'?1:0.55)+'"></span>'+esc(w.name)+'</div><span class="state-chip '+esc(w.state)+' mono"'+(isW?' data-elapsed-since="'+esc(w.currentRunStartedAt)+'"':'')+'>'+(isW?fmtElapsed(w.currentRunStartedAt):esc(w.state))+'</span></div>'+(wbTag?'<div class="wb-pill mono">'+esc(wbTag)+'</div>':'')+'<div class="worker-model mono">'+esc(w.model)+'</div><div class="worker-metrics mono">'+mp.join('')+'</div></div>';
   }).join('');
   for (const el of $('workerList').querySelectorAll('.worker-card')) el.onclick = () => { if (state.selectedWorker !== el.dataset.w) { state.selectedWorker = el.dataset.w; state.streamAutoScroll = true; $('streamJumpBtn').classList.remove('show'); connectStream(); } renderSidebar(true); };
 }
@@ -623,7 +585,7 @@ function connectStream() {
   });
   es.addEventListener('meta', (ev) => {
     const meta = JSON.parse(ev.data); if (!state.swarm) return;
-    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
+    state.swarm.workers = meta.workers; state.swarm.channels = meta.channels; if (meta.resources) state.swarm.resources = meta.resources; if (meta.activity) state.swarm.activity = meta.activity; state.swarm.title = meta.title; state.swarm.headSeq = meta.headSeq;
     renderSidebar(); pulseDot();
   });
   es.addEventListener('worker_init', (ev) => { state.workerEvents = JSON.parse(ev.data).events || []; renderStreamFull(); pulseDot(); });
@@ -737,6 +699,7 @@ def create_watch_server(
                         "workers": initial["workers"],
                         "channels": initial["channels"],
                         "resources": initial["resources"],
+                        "activity": initial.get("activity") or [],
                         "title": initial["title"],
                         "headSeq": initial["headSeq"],
                     },
@@ -751,6 +714,7 @@ def create_watch_server(
                     "headSeq": 0,
                     "channels": [],
                     "resources": list_resources(create_resource_state()),
+                    "activity": [],
                     "posts": [],
                     "workers": [],
                 }
@@ -786,6 +750,7 @@ def create_watch_server(
                             "workers": snap["workers"],
                             "channels": snap["channels"],
                             "resources": snap["resources"],
+                            "activity": snap.get("activity") or [],
                             "title": snap["title"],
                             "headSeq": snap["headSeq"],
                         }

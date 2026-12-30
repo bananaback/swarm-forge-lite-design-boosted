@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -81,18 +82,61 @@ def test_swarm_cli_end_to_end_and_error_guidance(tmp_path: Path):
     assert r_status.returncode == 0, r_status.stderr
     assert json.loads(r_status.stdout)["title"] == "CLI Test"
 
+    r_roster = run_cli("roster", "--json")
+    assert r_roster.returncode == 0, r_roster.stderr
+    roster_data = json.loads(r_roster.stdout)
+    assert roster_data["roster"] == []
+    assert roster_data["swarmId"]
+
+
+def test_worker_cli_post_defaults_from_swarm_worker(tmp_path: Path):
+    home = tmp_path / "swarm-home"
+    env = {
+        **__import__("os").environ,
+        "SWARM_BOARD_HOME": str(home),
+        "SWARM_WORKER": "vera",
+        "SWARM_HOP": "3",
+    }
+    res = subprocess.run(
+        [sys.executable, str(TOOLS / "sf.py"), "swarm", "post", "hello from vera", "--json"],
+        cwd=PACK,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    post = json.loads(res.stdout)["post"]
+    assert post["from"] == "vera"
+    assert post["hop"] == 3
+
 
 def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
     store = SwarmStore(tmp_path / "swarm")
     mgr = SwarmManager(
         store,
         dsh_home=tmp_path / "no-dsh",
-        launcher=lambda sid, w, p, pay: None,
+        launcher=lambda sid, w, p, pay: os.getpid(),  # alive PID: worker stays working
     )
     mgr.set_title("Live Watch Board")
     mgr.add(name="w1", brief="initial task", model="marin/deepseek-v4.1-flash-1214:low")
+    # An in-flight GPU command must show up as activity + an auto-held GPU slot.
+    mgr.record_worker_progress(
+        swarm_id=mgr.active_swarm_id,
+        worker_name="w1",
+        telemetry={
+            "activeTools": {
+                "c1": {
+                    "tool": "bash",
+                    "task": "Run baseline",
+                    "gpu": True,
+                    "startedAt": now_iso(),
+                }
+            }
+        },
+    )
 
-    # Write a JSONL log with timestamps so watch derives ttftMs and tokPerSec fallback.
+    # JSONL stream log (for the raw stream view; it must NOT be used to invent tok/s).
     log_file = store.worker_log_path(mgr.active_swarm_id, "w1")
     events = [
         {"type": "status", "phase": "turn_start", "ts": "2026-12-29T10:00:00.000Z"},
@@ -133,8 +177,38 @@ def test_watch_http_endpoints_derived_metrics_and_sse_live_push(tmp_path: Path):
             snap = json.loads(resp.read())
             w1 = snap["workers"][0]
             assert w1["model"] == "marin/deepseek-v4.1-flash-1214:low"
-            assert w1["ttftMs"] == 500
-            assert w1["tokPerSec"] == 100.0
+            # JSONL alone must not fabricate telemetry: no DSH stats yet -> None.
+            assert w1["ttftMs"] is None
+            assert w1["tokPerSec"] is None
+            assert any(a["worker"] == "w1" and a["task"] == "Run baseline" for a in snap["activity"])
+            gpu = next(r for r in snap["resources"] if r["id"] == "gpu")
+            assert gpu["holder"] == "w1" and gpu["autoHeld"] is True
+
+        # Now record DSH session-stats figures; they must surface verbatim.
+        dsh_stats = {
+            "source": "dsh-session",
+            "turn": 2,
+            "steps": 1,
+            "llmMs": 1200,
+            "toolMs": 300,
+            "ttftMs": 450,
+            "ttftSumMs": 450,
+            "ttftSteps": 1,
+            "decodeMs": 750,
+            "decodeTokens": 240,
+            "tokPerSec": 320.0,
+        }
+        mgr.record_worker_progress(
+            swarm_id=mgr.active_swarm_id,
+            worker_name="w1",
+            telemetry={"dshStats": dsh_stats, "ttftMs": 450, "tokPerSec": 320.0},
+        )
+        with urllib.request.urlopen(f"{base}/api/swarm", timeout=5) as resp:
+            snap = json.loads(resp.read())
+            w1 = snap["workers"][0]
+            assert w1["ttftMs"] == 450
+            assert w1["tokPerSec"] == 320.0
+            assert w1["dshStats"]["decodeTokens"] == 240
 
         with urllib.request.urlopen(
             f"{base}/api/worker-log?swarm={mgr.active_swarm_id}&worker=w1", timeout=5

@@ -16,6 +16,7 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "- Your final response for this turn is posted automatically to the shared task board under your name.",
         "- ONLY workers you @mention (or @group, @#<channel> subscribers, or @all) receive your message and wake up.",
         "- @coordinator always sees every board post automatically — do NOT CC @coordinator on routine peer discussions.",
+        "- WHO IS IN THE ROOM: <swarm_roster> lists active peers and what they are running; `$SWARM_CLI swarm roster` (or `$SWARM_CLI swarm status`) shows the live room, and `$SWARM_CLI swarm read --since <seq>` shows the board mid-turn.",
         "- Address recipients with @mentions:",
         "  * @coordinator [done] <concise summary>   — when your assigned task is finished (include files changed and test output).",
         "  * @coordinator [blocked] <reason>         — if you are blocked or need a decision.",
@@ -34,7 +35,7 @@ STATIC_WORKER_PROTOCOL = "\n".join(
         "- Clean-code boundary: keep the dirty banter on the Task Board ONLY — target repo code, comments, tests, and git commits stay 100% clean, surgical, and profanity-free.",
         "",
         "COMPUTE BOARD (GPU / CPU SCHEDULING):",
-        "- Check <resource_board> before running heavy GPU or CPU jobs — never step on another worker's active slot.",
+        "- Check <resource_board> before running heavy GPU or CPU jobs — never step on another worker's active slot. The board auto-tracks in-flight commands and prints `running: @worker [GPU/CPU] task`; GPU-looking commands auto-hold a free GPU slot for the turn, but long/detached jobs must be claimed explicitly.",
         "- Request a slot on the board with [REQ:gpu] <task> or [REQ:cpu] <task> (optional priority: [REQ:gpu] (high) <task>); @tag @coordinator and/or the current @<holder> to coordinate scheduling.",
         "- Release immediately when done with [RELEASE:gpu] or [RELEASE:cpu] (cancel a pending request with [CANCEL:gpu] or [CANCEL:cpu]).",
         "",
@@ -55,7 +56,14 @@ def _format_roster(roster: Iterable[Mapping[str, Any]] | None) -> str:
     for p in roster:
         role = f" — {p['role']}" if p.get("role") else ""
         chs = f" [{', '.join(p['channels'])}]" if p.get("channels") else ""
-        lines.append(f"- @{p['name']} [{p.get('state') or 'waiting'}]{role}{chs}")
+        running = p.get("activity") or []
+        run_txt = ""
+        if running:
+            run_txt = " — running: " + "; ".join(
+                f"{str(a.get('kind') or 'cpu').upper()}: {a.get('task') or '?'}"
+                for a in running[:2]
+            )
+        lines.append(f"- @{p['name']} [{p.get('state') or 'waiting'}]{role}{chs}{run_txt}")
     return "\n".join(lines) if lines else "(no other active peers)"
 
 

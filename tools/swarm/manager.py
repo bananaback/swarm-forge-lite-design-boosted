@@ -35,17 +35,22 @@ from swarm.models import (
 )
 from swarm.prompts import build_worker_initial_prompt, build_worker_wake_prompt
 from swarm.resources import (
+    auto_hold_slot,
     cancel_request,
+    clear_worker_activity,
     create_resource_state,
     define_slot,
     ensure_resource_state,
     format_resource_board,
     grant_slot,
+    list_activity,
     list_resources,
+    release_auto_slot,
     release_all_for_worker,
     release_slot,
     remove_slot,
     request_slot,
+    set_worker_activity,
 )
 from swarm.runner import (
     DEFAULT_IDLE_TIMEOUT_S,
@@ -140,12 +145,16 @@ class SwarmManager:
         dsh_home: str | Path | None = None,
         max_hops: int = DEFAULT_MAX_HOPS,
         launcher: LauncherFn | None = None,
-        turn_timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
-        idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_S,
+        turn_timeout_s: float | None = None,
+        idle_timeout_s: float | None = None,
     ) -> None:
         self.store = store
         self.dsh_home = Path(dsh_home) if dsh_home is not None else default_dsh_home()
         self.max_hops = int(max_hops)
+        if turn_timeout_s is None:
+            turn_timeout_s = float(os.environ.get("SWARM_TURN_TIMEOUT_S", DEFAULT_TURN_TIMEOUT_S))
+        if idle_timeout_s is None:
+            idle_timeout_s = float(os.environ.get("SWARM_IDLE_TIMEOUT_S", DEFAULT_IDLE_TIMEOUT_S))
         self.turn_timeout_s = float(turn_timeout_s)
         self.idle_timeout_s = float(idle_timeout_s)
         self._custom_launcher = launcher
@@ -252,21 +261,76 @@ class SwarmManager:
     def _active_roster(
         self, swarm: dict[str, Any], exclude_name: str | None = None
     ) -> list[dict[str, Any]]:
+        running_by_worker: dict[str, list[dict[str, str]]] = {}
+        for item in list_activity(ensure_resource_state(swarm)):
+            wname = str(item.get("worker") or "")
+            if wname:
+                running_by_worker.setdefault(wname, []).append(
+                    {
+                        "kind": str(item.get("kind") or "cpu"),
+                        "task": str(item.get("task") or ""),
+                    }
+                )
         roster: list[dict[str, Any]] = []
         for w in swarm.get("workers", {}).values():
             wname = str(w.get("name") or "")
             if w.get("state") == "killed" or not wname or wname == exclude_name:
                 continue
-            roster.append(
-                {
-                    "name": wname,
-                    "role": w.get("role") or "",
-                    "state": w.get("state") or "waiting",
-                    "channels": self._worker_channels(swarm, wname),
-                }
-            )
+            entry: dict[str, Any] = {
+                "name": wname,
+                "role": w.get("role") or "",
+                "state": w.get("state") or "waiting",
+                "channels": self._worker_channels(swarm, wname),
+            }
+            if running_by_worker.get(wname):
+                entry["activity"] = running_by_worker[wname][:2]
+            roster.append(entry)
         roster.sort(key=lambda r: r["name"])
         return roster
+
+    def _sync_worker_activity(
+        self,
+        swarm: dict[str, Any],
+        worker: dict[str, Any],
+        active_tools: Any,
+        *,
+        finalize: bool = False,
+    ) -> None:
+        """Mirror a worker's in-flight commands onto the Compute Board.
+
+        CPU activity lists every running command; GPU-looking commands also
+        auto-claim a free GPU slot (never stealing an explicit hold). Auto holds
+        are released when the worker's turn ends.
+        """
+        resources = ensure_resource_state(swarm)
+        wname = str(worker.get("name") or "")
+        entries: list[dict[str, Any]] = []
+        if isinstance(active_tools, dict):
+            for call_id, info in active_tools.items():
+                if not isinstance(info, dict):
+                    continue
+                task = str(info.get("task") or "").strip()
+                if not task:
+                    continue
+                entries.append(
+                    {
+                        "worker": wname,
+                        "kind": "gpu" if info.get("gpu") else "cpu",
+                        "task": task[:120],
+                        "since": str(info.get("startedAt") or now_iso()),
+                        "callId": str(call_id),
+                    }
+                )
+        set_worker_activity(resources, wname, entries)
+        gpu_running = [e for e in entries if e["kind"] == "gpu"]
+        if gpu_running:
+            worker["gpuAutoHeld"] = auto_hold_slot(
+                resources, slot="gpu", worker=wname, task=gpu_running[0]["task"]
+            )
+        if finalize:
+            if worker.get("gpuAutoHeld"):
+                release_auto_slot(resources, slot="gpu", worker=wname)
+            worker["gpuAutoHeld"] = False
 
     def _apply_resource_directives(
         self, swarm: dict[str, Any], *, from_name: str, text: str
@@ -339,6 +403,14 @@ class SwarmManager:
         incoming_hop: int,
         post_channel: str | None = None,
     ) -> None:
+        resources = ensure_resource_state(swarm)
+        clear_worker_activity(resources, worker["name"])
+        release_auto_slot(resources, slot="gpu", worker=worker["name"])
+        worker["gpuAutoHeld"] = False
+        # Never show the previous turn's numbers while a new turn is booting.
+        worker["ttftMs"] = None
+        worker["tokPerSec"] = None
+        worker["dshStats"] = None
         worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
         worker["pendingWake"] = None
         worker["state"] = "working"
@@ -613,6 +685,7 @@ class SwarmManager:
                     "usage": None,
                     "ttftMs": None,
                     "tokPerSec": None,
+                    "dshStats": None,
                     "recentEvents": [],
                     "lastStderr": "",
                     "runnerPid": None,
@@ -695,7 +768,11 @@ class SwarmManager:
             swarm = self._load_locked()
             resources = ensure_resource_state(swarm)
             if op == "list":
-                return {"op": op, "resources": list_resources(resources)}
+                return {
+                    "op": op,
+                    "resources": list_resources(resources),
+                    "activity": list_activity(resources),
+                }
             if op == "define":
                 if not slot:
                     raise ValueError("slot id is required for define")
@@ -901,13 +978,17 @@ class SwarmManager:
                 worker["lastTool"] = telemetry["lastTool"]
             if telemetry.get("usage"):
                 worker["usage"] = telemetry["usage"]
-            if telemetry.get("ttftMs") is not None:
-                worker["ttftMs"] = telemetry["ttftMs"]
-            if telemetry.get("tokPerSec") is not None:
-                worker["tokPerSec"] = telemetry["tokPerSec"]
+            if "dshStats" in telemetry:
+                worker["dshStats"] = telemetry.get("dshStats")
+            if "ttftMs" in telemetry:
+                worker["ttftMs"] = telemetry.get("ttftMs")
+            if "tokPerSec" in telemetry:
+                worker["tokPerSec"] = telemetry.get("tokPerSec")
             if telemetry.get("events"):
                 worker["recentEvents"] = list(telemetry["events"])[-50:]
             worker["lastActivityAt"] = now_iso()
+            if "activeTools" in telemetry:
+                self._sync_worker_activity(swarm, worker, telemetry.get("activeTools"))
             self.store.save_swarm(swarm)
 
     def finish_worker_turn(
@@ -941,16 +1022,19 @@ class SwarmManager:
                 worker["lastTool"] = tel["lastTool"]
             if tel.get("usage"):
                 worker["usage"] = tel["usage"]
-            if tel.get("ttftMs") is not None:
-                worker["ttftMs"] = tel["ttftMs"]
-            if tel.get("tokPerSec") is not None:
-                worker["tokPerSec"] = tel["tokPerSec"]
+            if "dshStats" in tel:
+                worker["dshStats"] = tel.get("dshStats")
+            if "ttftMs" in tel:
+                worker["ttftMs"] = tel.get("ttftMs")
+            if "tokPerSec" in tel:
+                worker["tokPerSec"] = tel.get("tokPerSec")
             if tel.get("events"):
                 worker["recentEvents"] = list(tel["events"])[-50:]
             if tel.get("stderr"):
                 worker["lastStderr"] = tel["stderr"]
             worker["lastError"] = result.get("error")
             worker["lastActivityAt"] = now_iso()
+            self._sync_worker_activity(swarm, worker, {}, finalize=True)
             worker["runnerPid"] = None
             worker["currentRunStartedAt"] = None
 
@@ -1048,7 +1132,15 @@ class SwarmManager:
 
             self_next_run_id: str | None = None
             pending = worker.get("pendingWake")
-            if isinstance(pending, dict) and worker.get("state") == "waiting":
+            # Deliver queued mentions for normal completion and turn timeouts: a
+            # worker that just hit the turn cap would otherwise swallow the
+            # @mention that arrived while it was busy and sit silently stopped.
+            # Other failures (e.g. rate limits) stay stopped for switch_model/resume.
+            timed_out = bool(result.get("timedOut"))
+            if isinstance(pending, dict) and (
+                worker.get("state") == "waiting"
+                or (worker.get("state") == "stopped" and timed_out)
+            ):
                 worker["pendingWake"] = None
                 unread = self._unread_for_worker(swarm, worker)
                 if unread:
@@ -1187,8 +1279,10 @@ class SwarmManager:
                         "turnCount": int(w.get("turnCount") or 0),
                         "stepCount": int(w.get("stepCount") or 0),
                         "lastTool": w.get("lastTool"),
-                        "ttftMs": w.get("ttftMs"),
-                        "tokPerSec": w.get("tokPerSec"),
+                        # Throughput/TTFT are only meaningful for an active turn.
+                        "ttftMs": w.get("ttftMs") if w.get("state") == "working" else None,
+                        "tokPerSec": w.get("tokPerSec") if w.get("state") == "working" else None,
+                        "dshStats": w.get("dshStats") if w.get("state") == "working" else None,
                         "usage": w.get("usage"),
                         "lastSeenSeq": int(w.get("lastSeenSeq") or 0),
                         "lastError": w.get("lastError"),
@@ -1205,7 +1299,17 @@ class SwarmManager:
                 "watchCommand": "python3 tools/sf.py swarm watch",
                 "channels": list_channels(swarm["board"]),
                 "resources": list_resources(ensure_resource_state(swarm)),
+                "activity": list_activity(ensure_resource_state(swarm)),
                 "members": members,
+            }
+
+    def roster(self) -> dict[str, Any]:
+        with self.store.locked():
+            swarm = self._load_locked()
+            return {
+                "swarmId": swarm["id"],
+                "headSeq": int(swarm["board"].get("headSeq", 0)),
+                "roster": self._active_roster(swarm),
             }
 
     def logs(self, worker_name: str, *, tail: int = 50) -> dict[str, Any]:
@@ -1325,6 +1429,7 @@ class SwarmManager:
                 worker["pendingWake"] = None
                 worker["state"] = "killed"
                 released = release_all_for_worker(ensure_resource_state(swarm), worker["name"])
+                clear_worker_activity(ensure_resource_state(swarm), worker["name"])
                 cleanup = cleanup_workspace(worker)
                 killed.append(
                     {

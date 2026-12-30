@@ -18,6 +18,7 @@ _TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
+from swarm.dshstats import load_session_stats
 from swarm.store import SwarmStore, now_iso
 
 MAX_EVENT_LOG = 50
@@ -25,6 +26,49 @@ MAX_STDERR_BYTES = 8 * 1024
 DEFAULT_TURN_TIMEOUT_S = 600.0
 DEFAULT_IDLE_TIMEOUT_S = 180.0
 PROGRESS_THROTTLE_S = 1.5
+COMMAND_TOOLS = frozenset({"bash", "exec", "sh", "shell"})
+# Strong signals that a command is doing GPU / Kaggle-bench work rather than
+# local source reading. Kept narrow to avoid grepping `Q4_...` names by mistake.
+GPU_TASK_HINTS = (
+    "kaggle_jup.py",
+    "nvidia-smi",
+    "nsys ",
+    "nvcc ",
+    "bench_e2e",
+    "bench_prefill",
+    "bench_wave15",
+    "bench_oracle",
+    "/tmp/bench",
+    "q4_server",
+    "build_oracle",
+    "build_wave15",
+    "run_ple_residency",
+    "matrix_mtp",
+    "matrix_stage2",
+    "remote_runner",
+    "cuda_visible_devices",
+    "kaggle",
+)
+
+
+def summarize_command(
+    tool: Any, tool_input: Any, started_at: str | None = None
+) -> dict[str, Any] | None:
+    """Return activity metadata for an in-flight command tool call, else None."""
+    if str(tool or "") not in COMMAND_TOOLS or not isinstance(tool_input, dict):
+        return None
+    command = str(tool_input.get("command") or "").strip()
+    if not command:
+        return None
+    description = str(tool_input.get("description") or "").strip()
+    task = description or command.splitlines()[0]
+    haystack = f"{description} {command}".lower()
+    return {
+        "tool": str(tool),
+        "task": task[:120],
+        "gpu": any(hint in haystack for hint in GPU_TASK_HINTS),
+        "startedAt": started_at or now_iso(),
+    }
 
 
 def build_dsh_args(
@@ -90,12 +134,11 @@ def create_dsh_telemetry(initial: dict[str, Any] | None = None) -> dict[str, Any
         "finalText": None,
         "finalReason": None,
         "usage": dict(init["usage"]) if isinstance(init.get("usage"), dict) else None,
-        "turnStartedAtMs": init.get("turnStartedAtMs", now_ms),
-        "firstTokenAtMs": None,
-        "turnOutputTokens": 0,
         "ttftMs": None,
         "tokPerSec": None,
+        "dshStats": None,
         "events": [],
+        "activeTools": {},
         "stderr": "",
     }
 
@@ -119,10 +162,6 @@ def apply_json_event(
         phase = event.get("phase")
         if phase:
             telemetry["phase"] = phase
-        if phase == "turn_start":
-            telemetry["turnStartedAtMs"] = ts_ms
-            telemetry["firstTokenAtMs"] = None
-            telemetry["turnOutputTokens"] = 0
         if isinstance(event.get("turn"), (int, float)) and not isinstance(event.get("turn"), bool):
             telemetry["turn"] = int(event["turn"])
         if isinstance(event.get("step"), (int, float)) and not isinstance(event.get("step"), bool):
@@ -130,39 +169,39 @@ def apply_json_event(
         usage = event.get("usage")
         if isinstance(usage, dict):
             telemetry["usage"] = add_usage_totals(telemetry.get("usage"), usage)
-            telemetry["turnOutputTokens"] = int(telemetry.get("turnOutputTokens") or 0) + int(
-                usage.get("outputTokens") or 0
-            )
-            first_ms = telemetry.get("firstTokenAtMs")
-            if first_ms is not None and telemetry["turnOutputTokens"] > 0:
-                gen_sec = max(0.05, (ts_ms - first_ms) / 1000.0)
-                telemetry["tokPerSec"] = round(telemetry["turnOutputTokens"] / gen_sec, 1)
         record["phase"] = phase
         if event.get("reason"):
             record["reason"] = event["reason"]
     elif ev_type == "tool_call":
-        if telemetry.get("firstTokenAtMs") is None and telemetry.get("turnStartedAtMs") is not None:
-            telemetry["firstTokenAtMs"] = ts_ms
-            telemetry["ttftMs"] = max(0, round(ts_ms - telemetry["turnStartedAtMs"]))
         if event.get("tool"):
             telemetry["lastTool"] = str(event["tool"])
         record["tool"] = event.get("tool")
         record["callId"] = event.get("callId")
+        info = summarize_command(event.get("tool"), event.get("input"))
+        if info is not None:
+            active = telemetry.setdefault("activeTools", {})
+            if not isinstance(active, dict):
+                active = {}
+                telemetry["activeTools"] = active
+            call_id = str(event.get("callId") or f"anon-{len(active)}")
+            active[call_id] = info
+            if len(active) > 16:
+                for stale in list(active)[:-16]:
+                    active.pop(stale, None)
+            record["task"] = info["task"]
+            record["gpu"] = info["gpu"]
     elif ev_type == "tool_result":
         record["callId"] = event.get("callId")
         record["status"] = event.get("status")
+        active = telemetry.get("activeTools")
+        if isinstance(active, dict):
+            active.pop(str(event.get("callId") or ""), None)
     elif ev_type == "text":
-        if telemetry.get("firstTokenAtMs") is None and telemetry.get("turnStartedAtMs") is not None:
-            telemetry["firstTokenAtMs"] = ts_ms
-            telemetry["ttftMs"] = max(0, round(ts_ms - telemetry["turnStartedAtMs"]))
         text = event.get("text")
         if isinstance(text, str):
             telemetry["lastText"] = text[-500:]
             record["preview"] = text[:160]
     elif ev_type == "thinking":
-        if telemetry.get("firstTokenAtMs") is None and telemetry.get("turnStartedAtMs") is not None:
-            telemetry["firstTokenAtMs"] = ts_ms
-            telemetry["ttftMs"] = max(0, round(ts_ms - telemetry["turnStartedAtMs"]))
         text = event.get("text")
         record["preview"] = text[:120] if isinstance(text, str) else ""
     elif ev_type == "final":
@@ -171,11 +210,7 @@ def apply_json_event(
         text = event.get("text")
         telemetry["finalText"] = text if isinstance(text, str) else ""
         telemetry["finalReason"] = event.get("reason")
-        first_ms = telemetry.get("firstTokenAtMs")
-        turn_out = int(telemetry.get("turnOutputTokens") or 0)
-        if first_ms is not None and turn_out > 0:
-            gen_sec = max(0.05, (ts_ms - first_ms) / 1000.0)
-            telemetry["tokPerSec"] = round(turn_out / gen_sec, 1)
+        telemetry["activeTools"] = {}
         record["reason"] = event.get("reason")
         record["preview"] = telemetry["finalText"][:160]
 
@@ -344,7 +379,9 @@ def run_dsh_turn(
                     with state_lock:
                         apply_json_event(telemetry, event)
                     _emit_log(event)
-                    _maybe_progress(force=False)
+                    # Tool start/end must reach the board promptly; otherwise a
+                    # long command is invisible while it runs.
+                    _maybe_progress(force=event.get("type") in {"tool_call", "tool_result"})
 
         def _read_stderr() -> None:
             assert proc.stderr is not None
@@ -459,6 +496,18 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
     store = SwarmStore(args.home)
     mgr = SwarmManager(store, swarm_id=args.swarm)
     current_run_id: str | None = args.run_id
+    dsh_home_env = os.environ.get("DSH_HOME")
+    dsh_home = Path(dsh_home_env).expanduser() if dsh_home_env else (Path.home() / ".dsh")
+
+    def _attach_dsh_stats(telemetry: Any) -> None:
+        """Fill TTFT/tok/s from DSH's own session stats (no invented timers)."""
+        if not isinstance(telemetry, dict):
+            return
+        session_id = telemetry.get("sessionId")
+        stats = load_session_stats(dsh_home, str(session_id)) if session_id else None
+        telemetry["dshStats"] = stats
+        telemetry["ttftMs"] = stats.get("ttftMs") if stats else None
+        telemetry["tokPerSec"] = stats.get("tokPerSec") if stats else None
 
     while current_run_id:
         payload = store.read_run_payload(current_run_id)
@@ -495,14 +544,45 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
                 extra_env = worker["extraEnv"]
             if not extra_paths and isinstance(worker.get("extraPaths"), list):
                 extra_paths = worker["extraPaths"]
+            # Identify the worker to its own tool calls so mid-turn `sf swarm post`
+            # attributes the message to this callsign instead of "coordinator".
+            merged_env = dict(extra_env) if isinstance(extra_env, dict) else {}
+            merged_env.setdefault("SWARM_WORKER", args.worker)
+            merged_env.setdefault("SWARM_BOARD_HOME", str(store.home_dir.resolve()))
+            merged_env.setdefault("SWARM_SWARM_ID", args.swarm)
+            # Mid-turn CLI posts must continue the current peer chain instead of
+            # resetting `--hop 0`, or the 12-hop auto-wake guard is bypassed.
+            merged_env.setdefault("SWARM_HOP", str(incoming_hop))
+            # Convenience handles so workers can call the board CLI from any cwd.
+            merged_env.setdefault("SWARM_PACK", str(_TOOLS_DIR.parent))
+            merged_env.setdefault("SWARM_CLI", f"python3 {_TOOLS_DIR / 'sf.py'}")
+            extra_env = merged_env
             add_dirs: list[str] = []
             if worker.get("managedWorktree") and worker.get("gitCommonDir"):
                 add_dirs.append(str(worker["gitCommonDir"]))
+            # Workers may post/read the shared task board mid-turn via the `sf swarm`
+            # CLI. The board home lives outside the worker's cwd, so grant it as an
+            # additional writable root (workspace-write otherwise denies `.lock`).
+            add_dirs.append(str(store.home_dir.resolve()))
+            # A worker's mid-turn post can wake a peer; that spawns a new runner from
+            # inside the worker's tool sandbox. The runner's `dsh` boot rewrites
+            # <DSH_HOME>/profiles/<profile>/cordis.yml and appends session files, so
+            # without write access to DSH_HOME the peer's next dsh dies with EACCES
+            # on cordis.yml. Grant DSH_HOME so @peer wakes can launch workers.
+            dsh_home_env = os.environ.get("DSH_HOME")
+            dsh_home = (
+                Path(dsh_home_env).expanduser().resolve()
+                if dsh_home_env
+                else (Path.home() / ".dsh").resolve()
+            )
+            if dsh_home.is_dir():
+                add_dirs.append(str(dsh_home))
             store.save_swarm(swarm)
 
         log_path = store.worker_log_path(args.swarm, args.worker)
 
         def _on_progress(snapshot: dict[str, Any]) -> None:
+            _attach_dsh_stats(snapshot)
             mgr.record_worker_progress(
                 swarm_id=args.swarm,
                 worker_name=args.worker,
@@ -526,6 +606,7 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
             idle_timeout_s=idle_timeout_s,
         )
 
+        _attach_dsh_stats(result.get("telemetry"))
         outcome = mgr.finish_worker_turn(
             swarm_id=args.swarm,
             worker_name=args.worker,

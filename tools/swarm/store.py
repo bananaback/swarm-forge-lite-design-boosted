@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from swarm.resources import clear_worker_activity, ensure_resource_state, release_auto_slot
+
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 
@@ -64,6 +66,7 @@ def normalize_stale_workers(swarm: dict[str, Any]) -> bool:
     Returns True if any worker was normalized.
     """
     changed = False
+    stale_names: list[str] = []
     workers = swarm.get("workers")
     if not isinstance(workers, dict):
         return False
@@ -76,7 +79,19 @@ def normalize_stale_workers(swarm: dict[str, Any]) -> bool:
                 worker["state"] = "stopped"
                 worker["runnerPid"] = None
                 worker["currentRunStartedAt"] = None
+                stale_names.append(str(worker.get("name") or ""))
                 changed = True
+    if changed:
+        # A killed runner never reaches finish_worker_turn: drop its in-flight
+        # activity and auto-held GPU slot so they do not outlive the turn.
+        resources = ensure_resource_state(swarm)
+        for name in stale_names:
+            if not name:
+                continue
+            clear_worker_activity(resources, name)
+            release_auto_slot(resources, slot="gpu", worker=name)
+            if isinstance(workers.get(name), dict):
+                workers[name]["gpuAutoHeld"] = False
     return changed
 
 

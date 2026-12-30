@@ -49,9 +49,21 @@ def test_store_normalizes_dead_pid_working_workers(tmp_path: Path):
         "title": "stale",
         "board": {"headSeq": 0, "posts": [], "channels": {}},
         "workers": {
-            "dead": {"name": "dead", "state": "working", "runnerPid": 99999999, "currentRunStartedAt": "t"},
+            "dead": {"name": "dead", "state": "working", "runnerPid": 99999999, "currentRunStartedAt": "t", "gpuAutoHeld": True},
             "nopid": {"name": "nopid", "state": "working", "runnerPid": None, "currentRunStartedAt": "t"},
             "alive": {"name": "alive", "state": "working", "runnerPid": os.getpid(), "currentRunStartedAt": "t"},
+        },
+        "resources": {
+            "slots": {
+                "gpu": {
+                    "id": "gpu", "kind": "gpu", "label": "GPU",
+                    "holder": "dead", "task": "bench", "acquiredAt": "t", "etaSec": None,
+                    "autoHeld": True, "queue": [],
+                }
+            },
+            "activity": [
+                {"worker": "dead", "kind": "gpu", "task": "bench", "since": "t", "callId": "c1"}
+            ],
         },
     }
     store.save_swarm(swarm)
@@ -61,7 +73,104 @@ def test_store_normalizes_dead_pid_working_workers(tmp_path: Path):
     assert loaded["workers"]["dead"]["runnerPid"] is None
     assert loaded["workers"]["nopid"]["state"] == "stopped"
     assert loaded["workers"]["alive"]["state"] == "working"
+    # A killed runner's activity and auto-held GPU slot must not outlive the turn.
+    assert loaded["resources"]["activity"] == []
+    gpu = loaded["resources"]["slots"]["gpu"]
+    assert gpu["holder"] is None and gpu["autoHeld"] is False
     assert not normalize_stale_workers(loaded)
+
+
+def test_timeout_env_override(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("SWARM_TURN_TIMEOUT_S", "42")
+    monkeypatch.setenv("SWARM_IDLE_TIMEOUT_S", "7")
+    mgr = SwarmManager(
+        SwarmStore(tmp_path / "swarm"),
+        dsh_home=tmp_path,
+        launcher=lambda *args: 0,
+    )
+    assert mgr.turn_timeout_s == 42.0
+    assert mgr.idle_timeout_s == 7.0
+
+
+def test_pending_wake_delivered_after_failed_turn(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[tuple[str, str, str, dict]] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append((swarm_id, worker_name, prompt, payload))
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="Own A")
+    mgr.add(name="w2", brief="Own B")
+
+    # A mention that lands while w2 is working is queued, not dropped.
+    queued = mgr.post_message(text="@w2 queued ping", from_name="coordinator")
+    assert queued["queued"] == ["w2"]
+
+    # w2's in-flight turn now fails (e.g. turn timeout): the queued mention must
+    # still be delivered so the worker does not stay silent forever.
+    launched.clear()
+    out = mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w2",
+        result={"ok": False, "error": "turn timeout", "timedOut": True, "telemetry": {}},
+        incoming_hop=1,
+    )
+    assert out["ok"] is False
+    assert [(name, "queued ping" in prompt) for _, name, prompt, _ in launched] == [("w2", True)]
+    swarm = store.load_swarm(sid, normalize=False)
+    assert swarm is not None
+    worker = swarm["workers"]["w2"]
+    assert worker["state"] == "working"
+    assert worker["pendingWake"] is None
+
+
+def test_wake_clears_stale_worker_metrics(tmp_path: Path):
+    store = SwarmStore(tmp_path / "swarm")
+    launched: list[str] = []
+
+    def fake_launcher(swarm_id: str, worker_name: str, prompt: str, payload: dict) -> int:
+        launched.append(worker_name)
+        return os.getpid()
+
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=fake_launcher)
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="work")
+    mgr.record_worker_progress(
+        swarm_id=sid,
+        worker_name="w1",
+        telemetry={
+            "activeTools": {"c1": {"tool": "bash", "task": "bench", "gpu": True, "startedAt": "2026-12-30T10:00:00.000Z"}},
+            "ttftMs": 500,
+            "tokPerSec": 999.0,
+            "dshStats": {"source": "dsh-session", "tokPerSec": 999.0},
+        },
+    )
+    mgr.finish_worker_turn(
+        swarm_id=sid,
+        worker_name="w1",
+        result={"ok": True, "telemetry": {"sessionId": "s1", "finalText": "done"}},
+        incoming_hop=0,
+    )
+    st = mgr.status()
+    assert st["activity"] == []
+    # Idle workers expose no throughput/TTFT; the last-turn figures stay internal.
+    assert {m["name"]: m for m in st["members"]}["w1"]["tokPerSec"] is None
+    internal = store.load_swarm(sid, normalize=False)
+    assert internal is not None
+    assert internal["workers"]["w1"]["tokPerSec"] == 999.0
+    # A new wake clears the previous turn's DSH metrics before the first sample.
+    mgr.post_message(text="@w1 resume", from_name="coordinator")
+    w = {m["name"]: m for m in mgr.status()["members"]}["w1"]
+    assert w["state"] == "working"
+    assert w["ttftMs"] is None and w["tokPerSec"] is None and w["dshStats"] is None
+    internal = store.load_swarm(sid, normalize=False)
+    assert internal is not None
+    assert internal["workers"]["w1"]["ttftMs"] is None
+    assert internal["workers"]["w1"]["tokPerSec"] is None
+    assert internal["workers"]["w1"]["dshStats"] is None
 
 
 def test_manager_lifecycle_hop_limit_pending_wake_and_switch_model(tmp_path: Path):
@@ -179,10 +288,11 @@ def test_add_and_kill_cleans_git_worktree(tmp_path: Path):
 
 
 def test_telemetry_and_idle_timeout(tmp_path: Path):
-    tel = create_dsh_telemetry({"turnStartedAtMs": 1000})
+    tel = create_dsh_telemetry({})
     apply_json_event(tel, {"type": "status", "phase": "turn_start", "turn": 1}, now_ms=1000)
     apply_json_event(tel, {"type": "thinking", "text": "reasoning"}, now_ms=1400)
-    assert tel["ttftMs"] == 400
+    # No invented timing: without DSH session stats, TTFT/tok/s stay unset.
+    assert tel["ttftMs"] is None and tel["tokPerSec"] is None
     apply_json_event(
         tel,
         {
@@ -194,7 +304,7 @@ def test_telemetry_and_idle_timeout(tmp_path: Path):
         },
         now_ms=3400,
     )
-    assert tel["tokPerSec"] == 125.0
+    assert tel["tokPerSec"] is None
     assert tel["usage"]["cacheReadTokens"] == 80
 
     sleeper = tmp_path / "fake_sleep_dsh.py"
@@ -262,9 +372,10 @@ print(json.dumps({"type": "final", "sessionId": "ses-fake-1", "reason": "complet
         assert any("@beta please confirm handoff" in t for t in texts)
         assert any("beta confirmed handoff from alpha" in t for t in texts)
 
-        # Ensure live metrics were recorded from JSONL
+        # A fake dsh writes no DSH session log; the board must not invent metrics.
         members = {m["name"]: m for m in mgr.status()["members"]}
-        assert members["alpha"]["ttftMs"] is not None
+        assert members["alpha"]["ttftMs"] is None
+        assert members["alpha"]["tokPerSec"] is None
         assert members["beta"]["turnCount"] >= 2
     finally:
         mgr.kill("all")

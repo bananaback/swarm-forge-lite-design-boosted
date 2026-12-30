@@ -36,6 +36,7 @@ def _default_slot(slot_id: str, kind: str, label: str = "") -> dict[str, Any]:
         "task": "",
         "acquiredAt": None,
         "etaSec": None,
+        "autoHeld": False,
         "queue": [],
     }
 
@@ -45,7 +46,8 @@ def create_resource_state() -> dict[str, Any]:
         "slots": {
             "gpu": _default_slot("gpu", "gpu", "GPU"),
             "cpu": _default_slot("cpu", "cpu", "CPU"),
-        }
+        },
+        "activity": [],
     }
 
 
@@ -130,6 +132,7 @@ def _snapshot_slot(s: Mapping[str, Any], now_ts: float | None = None) -> dict[st
         "acquiredAt": acq,
         "etaSec": s.get("etaSec"),
         "heldSec": held_sec,
+        "autoHeld": bool(s.get("autoHeld", False)),
         "queue": [dict(q) for q in raw_q] if isinstance(raw_q, list) else [],
     }
 
@@ -247,6 +250,7 @@ def grant_slot(
     s["task"] = clean_task or str((queued or {}).get("task") or "")
     s["etaSec"] = clean_eta if clean_eta is not None else (queued or {}).get("etaSec")
     s["acquiredAt"] = _now_iso()
+    s["autoHeld"] = False
     return {"granted": True, "previousHolder": current or None, "slot": _snapshot_slot(s)}
 
 
@@ -278,6 +282,7 @@ def release_slot(
     s["task"] = ""
     s["acquiredAt"] = None
     s["etaSec"] = None
+    s["autoHeld"] = False
 
     if handoff and queue:
         nxt = queue.pop(0)
@@ -285,6 +290,7 @@ def release_slot(
         s["task"] = str(nxt.get("task") or "")
         s["etaSec"] = nxt.get("etaSec")
         s["acquiredAt"] = _now_iso()
+        s["autoHeld"] = False
         return {
             "released": True,
             "previousHolder": current,
@@ -349,6 +355,7 @@ def release_all_for_worker(resources: Mapping[str, Any] | None, worker: str) -> 
             s["task"] = ""
             s["acquiredAt"] = None
             s["etaSec"] = None
+            s["autoHeld"] = False
             released.append(sid)
         q = s.get("queue")
         if isinstance(q, list):
@@ -369,16 +376,94 @@ def list_resources(resources: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return views
 
 
+def set_worker_activity(
+    resources: dict[str, Any], worker: str, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Replace one worker's in-flight command entries on the activity feed."""
+    feed = resources.setdefault("activity", [])
+    if not isinstance(feed, list):
+        feed = []
+        resources["activity"] = feed
+    feed[:] = [a for a in feed if not (isinstance(a, dict) and a.get("worker") == worker)]
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("worker") == worker:
+            feed.append(dict(entry))
+    feed.sort(key=lambda a: (str(a.get("since") or ""), str(a.get("worker") or "")))
+    return [dict(a) for a in feed]
+
+
+def clear_worker_activity(resources: dict[str, Any], worker: str) -> list[dict[str, Any]]:
+    return set_worker_activity(resources, worker, [])
+
+
+def list_activity(resources: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(resources, Mapping):
+        return []
+    feed = resources.get("activity")
+    if not isinstance(feed, list):
+        return []
+    return [dict(a) for a in feed if isinstance(a, dict)]
+
+
+def auto_hold_slot(
+    resources: dict[str, Any], *, slot: str, worker: str, task: str = ""
+) -> bool:
+    """Auto-claim a free slot for in-flight work; never steal an explicit hold.
+
+    Returns True when the slot ends up auto-held by ``worker``.
+    """
+    if not worker:
+        return False
+    s = _ensure_slot(resources, slot)
+    clean_task = str(task or "").strip()[:160]
+    current = s.get("holder")
+    if current and current != worker:
+        return False
+    if current == worker and not s.get("autoHeld"):
+        if clean_task and not s.get("task"):
+            s["task"] = clean_task
+        return False  # explicit hold stays explicit
+    if not current:
+        s["holder"] = worker
+        s["task"] = clean_task
+        s["acquiredAt"] = _now_iso()
+        s["etaSec"] = None
+    elif clean_task:
+        s["task"] = clean_task
+    s["autoHeld"] = True
+    return True
+
+
+def release_auto_slot(resources: dict[str, Any], *, slot: str, worker: str) -> bool:
+    """Release a slot only if it is auto-held by ``worker``."""
+    s = (resources.get("slots") or {}).get(slot)
+    if not isinstance(s, dict) or s.get("holder") != worker or not s.get("autoHeld"):
+        return False
+    s["holder"] = None
+    s["task"] = ""
+    s["acquiredAt"] = None
+    s["etaSec"] = None
+    s["autoHeld"] = False
+    return True
+
+
 def format_resource_board(resources: Mapping[str, Any] | None) -> str:
     slots = list_resources(resources)
+    activity = list_activity(resources)
     if not slots:
         return "(no compute slots defined)"
+    # Every in-flight command occupies CPU, including GPU/Kaggle drivers.
+    cpu_running = list(activity)
     lines: list[str] = []
     for s in slots:
         if s["holder"]:
             held = f" ({s['heldSec']}s)" if s["heldSec"] is not None else ""
             task = f" — {s['task']}" if s["task"] else ""
-            holder_part = f"HELD by @{s['holder']}{held}{task}"
+            auto = " (auto)" if s.get("autoHeld") else ""
+            holder_part = f"HELD by @{s['holder']}{held}{task}{auto}"
+        elif s["id"] == "cpu" and cpu_running:
+            names = ", ".join(f"@{a['worker']}" for a in cpu_running[:4])
+            holder_part = f"BUSY ({len(cpu_running)} running: {names})"
         else:
             holder_part = "FREE"
         if s["queue"]:
@@ -392,4 +477,9 @@ def format_resource_board(resources: Mapping[str, Any] | None) -> str:
         else:
             q_part = ""
         lines.append(f"- {s['id']} [{s['kind'].upper()}]: {holder_part}{q_part}")
+    if activity:
+        lines.append("running:")
+        for a in activity:
+            kind = str(a.get("kind") or "cpu").upper()
+            lines.append(f"- @{a['worker']} [{kind}] {a.get('task') or '(command)'}")
     return "\n".join(lines)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 __all__ = [
     "board",
+    "dshstats",
     "manager",
     "models",
     "prompts",

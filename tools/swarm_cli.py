@@ -42,6 +42,7 @@ SUBCOMMANDS = (
     "resource",
     "kill",
     "reset",
+    "roster",
     "watch",
 )
 
@@ -126,8 +127,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_post = sub.add_parser("post", help="post a message to the board and wake @mentioned workers")
     p_post.add_argument("text", help="message text (use @name, @group, @#channel, @all)")
     p_post.add_argument("--channel", default=DEFAULT_CHANNEL)
-    p_post.add_argument("--from", dest="from_name", default="coordinator")
-    p_post.add_argument("--hop", type=int, default=0)
+    p_post.add_argument(
+        "--from",
+        dest="from_name",
+        default=os.environ.get("SWARM_WORKER") or "coordinator",
+        help="post author (defaults to $SWARM_WORKER for workers, else coordinator)",
+    )
+    p_post.add_argument(
+        "--hop",
+        type=int,
+        default=int(os.environ.get("SWARM_HOP") or 0),
+        help="current hop depth (defaults to $SWARM_HOP for workers, else 0)",
+    )
     p_post.add_argument("--json", action="store_true")
 
     p_read = sub.add_parser("read", help="read board posts since a sequence number")
@@ -196,6 +207,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reset.add_argument("--cwd", default="")
     p_reset.add_argument("--json", action="store_true")
 
+    p_roster = sub.add_parser(
+        "roster", help="list who is in the room (active workers and what they are running)"
+    )
+    p_roster.add_argument("--json", action="store_true")
+
     p_watch = sub.add_parser("watch", help="start the live SSE Task Board Web UI server")
     p_watch.add_argument("--host", default=os.environ.get("HOST") or "127.0.0.1")
     p_watch.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 4177))
@@ -204,15 +220,33 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _format_resources(slots: list[dict[str, Any]]) -> str:
+def _format_activity(activity: list[dict[str, Any]] | None) -> list[str]:
+    lines: list[str] = []
+    if activity:
+        lines.append("  running:")
+        for a in activity:
+            kind = str(a.get("kind") or "cpu").upper()
+            lines.append(f"    - @{a.get('worker')} [{kind}] {a.get('task') or '(command)'}")
+    return lines
+
+
+def _format_resources(
+    slots: list[dict[str, Any]], activity: list[dict[str, Any]] | None = None
+) -> str:
     if not slots:
-        return "compute: (no slots defined)"
+        text = "compute: (no slots defined)"
+        return "\n".join([text, *_format_activity(activity)])
     lines = ["compute:"]
+    cpu_running = list(activity or [])
     for s in slots:
         if s.get("holder"):
             held = f" ({s['heldSec']}s)" if s.get("heldSec") is not None else ""
             task = f" — {s['task']}" if s.get("task") else ""
-            holder = f"HELD by @{s['holder']}{held}{task}"
+            auto = " (auto)" if s.get("autoHeld") else ""
+            holder = f"HELD by @{s['holder']}{held}{task}{auto}"
+        elif s.get("id") == "cpu" and cpu_running:
+            names = ", ".join(f"@{a.get('worker')}" for a in cpu_running[:4])
+            holder = f"BUSY ({len(cpu_running)} running: {names})"
         else:
             holder = "FREE"
         q = s.get("queue") or []
@@ -225,6 +259,7 @@ def _format_resources(slots: list[dict[str, Any]]) -> str:
             else ""
         )
         lines.append(f"  - {s['id']} [{str(s.get('kind') or 'other').upper()}]: {holder}{q_part}")
+    lines.extend(_format_activity(activity))
     return "\n".join(lines)
 
 
@@ -235,16 +270,17 @@ def _format_status(st: dict[str, Any]) -> str:
         "channels: " + ", ".join(f"#{c['name']}" for c in st["channels"]),
     ]
     if st.get("resources") is not None:
-        lines.append(_format_resources(st["resources"]))
+        lines.append(_format_resources(st["resources"], st.get("activity")))
     if not st["members"]:
         lines.append("workers: (none)")
         return "\n".join(lines)
     lines.append("workers:")
     for m in st["members"]:
         metrics = []
-        if m.get("tokPerSec") is not None:
+        working = m.get("state") == "working"
+        if working and m.get("tokPerSec") is not None:
             metrics.append(f"{m['tokPerSec']} tok/s")
-        if m.get("ttftMs") is not None:
+        if working and m.get("ttftMs") is not None:
             metrics.append(f"TTFT {m['ttftMs']}ms")
         metrics.append(f"t{m.get('turnCount', 0)}/s{m.get('stepCount', 0)}")
         if m.get("lastTool"):
@@ -424,10 +460,28 @@ def main(argv: list[str] | None = None) -> int:
                 channel=args.channel,
             )
             if args.op == "list":
-                txt = _format_resources(res["resources"])
+                txt = _format_resources(res["resources"], res.get("activity"))
             else:
-                txt = _format_resources(res["resources"])
+                txt = _format_resources(res["resources"], res.get("activity"))
             return _emit(res, as_json=args.json, text=txt)
+
+        if args.command == "roster":
+            res = mgr.roster()
+            lines = [f"room ({len(res['roster'])}):"]
+            for p in res["roster"]:
+                running = p.get("activity") or []
+                run_txt = ""
+                if running:
+                    run_txt = " — running: " + "; ".join(
+                        f"{str(a.get('kind') or 'cpu').upper()}: {a.get('task') or '?'}"
+                        for a in running
+                    )
+                lines.append(
+                    f"  - @{p['name']} [{p.get('state') or 'waiting'}] "
+                    f"{p.get('role') or '-'}{run_txt}"
+                )
+            text = "\n".join(lines) if res["roster"] else "room: (empty)"
+            return _emit(res, as_json=args.json, text=text)
 
         if args.command == "kill":
             res = mgr.kill(args.name)
