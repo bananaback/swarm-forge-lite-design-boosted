@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -18,6 +20,45 @@ from swarm.resources import create_resource_state, list_activity, list_resources
 from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
 
 STATE_RANK = {"working": 0, "waiting": 1, "stopped": 2, "error": 2, "killed": 3}
+
+PROMPT_PASSWORD_ITERATIONS = 200_000
+PROMPT_PASSWORD_FILE = Path.home() / ".config" / "swarmforge" / "prompt_password"
+
+
+def hash_prompt_password(password: str, iterations: int = PROMPT_PASSWORD_ITERATIONS) -> str:
+    """Return a self-describing PBKDF2-SHA256 hash spec for the operator password."""
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), salt, int(iterations))
+    return f"pbkdf2_sha256${int(iterations)}${salt.hex()}${digest.hex()}"
+
+
+def load_prompt_password_spec() -> str:
+    """Operator password hash spec: env override or local untracked config file."""
+    spec = (os.environ.get("SWARM_PROMPT_PASSWORD_HASH") or "").strip()
+    if spec:
+        return spec
+    try:
+        if PROMPT_PASSWORD_FILE.is_file():
+            return PROMPT_PASSWORD_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def verify_prompt_password(password: str, spec: str) -> bool:
+    parts = (spec or "").split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+    except ValueError:
+        return False
+    if iterations <= 0 or not password:
+        return False
+    got = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(got, expected)
 
 
 def _as_list(val: Any) -> list[Any]:
@@ -393,6 +434,12 @@ _HTML_TEMPLATE = """<!doctype html>
   .prompt-toggle:hover { color: var(--text); background: var(--surface-hover); }
   .prompt-toggle:disabled { opacity: 0.6; cursor: default; }
   .prompt-body { margin: 6px 0 0; padding: 8px 10px; max-height: 340px; overflow: auto; background: var(--inset); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
+  .prompt-unlock-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .prompt-key { background: var(--surface); color: var(--text); border: 1px solid var(--border-hi); border-radius: 5px; padding: 4px 7px; font-size: 11px; width: 150px; outline: none; }
+  .prompt-key:focus { border-color: var(--text-3); }
+  .prompt-unlock { background: var(--text); color: #09090b; border: none; border-radius: 5px; padding: 4px 9px; font-size: 10.5px; font-weight: 600; cursor: pointer; }
+  .prompt-unlock:disabled { opacity: 0.5; cursor: default; }
+  .prompt-error { color: var(--err-red); font-size: 10px; }
   @keyframes slideIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
   .post-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 11.5px; color: var(--text-3); }
   .seq { color: var(--text-2); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -549,7 +596,7 @@ function stateDotColor(state) {
     default: return '#52525b'; // waiting / idle: deliberately grey, not an identity color
   }
 }
-const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '', composeChannel: '', channelsCollapsed: (() => { try { const v = localStorage.getItem('swarm-channels-collapsed'); return v === null ? true : v === 'true'; } catch (e) { return true; } })() };
+const state = { swarmId: null, swarm: null, channel: '*', showKilled: false, selectedWorker: DEFAULT_WORKER || null, boardAutoScroll: true, streamAutoScroll: true, workerEvents: [], es: null, lastSidebarKey: '', lastSwarmListKey: '', composeChannel: '', promptKey: '', channelsCollapsed: (() => { try { const v = localStorage.getItem('swarm-channels-collapsed'); return v === null ? true : v === 'true'; } catch (e) { return true; } })() };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtTime = (iso) => { if (!iso) return ''; const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }); };
@@ -949,22 +996,51 @@ composeInput.addEventListener('keydown', (e) => {
 });
 window.addEventListener('resize', autoGrowCompose);
 autoGrowCompose();
+async function requestPrompt(btn, body, worker, key) {
+  btn.disabled = true; btn.textContent = 'unlocking…';
+  try {
+    const res = await fetch('/api/prompt?swarm='+encodeURIComponent(state.swarmId || '')+'&worker='+encodeURIComponent(worker), { headers: { 'X-Swarm-Prompt-Password': key } });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 403) { btn.textContent = '▸ initial prompt (only you can see this)'; return 'auth'; }
+    if (!res.ok || !data.prompt) { btn.textContent = '▸ initial prompt unavailable'; return 'missing'; }
+    body.textContent = data.prompt; body.dataset.loaded = '1'; body.hidden = false; btn.textContent = '▾ initial prompt (only you can see this)'; return 'ok';
+  } catch (e) {
+    btn.textContent = '▸ initial prompt unavailable'; return 'error';
+  } finally { btn.disabled = false; }
+}
+function openPromptUnlock(btn, body, worker) {
+  const post = btn.closest('.post'); if (!post) return;
+  let row = post.querySelector('.prompt-unlock-row');
+  if (!row) {
+    row = document.createElement('div'); row.className = 'prompt-unlock-row';
+    row.innerHTML = '<input class="prompt-key mono" type="password" placeholder="operator password" autocomplete="off" spellcheck="false" /><button class="prompt-unlock mono" type="button">Unlock</button><span class="prompt-error mono"></span>';
+    body.parentNode.insertBefore(row, body);
+    const input = row.querySelector('.prompt-key'); const go = row.querySelector('.prompt-unlock'); const err = row.querySelector('.prompt-error');
+    const attempt = async () => {
+      const key = input.value; if (!key) { input.focus(); return; }
+      go.disabled = true; err.textContent = '';
+      const status = await requestPrompt(btn, body, worker, key);
+      go.disabled = false;
+      if (status === 'ok') { state.promptKey = key; row.remove(); }
+      else if (status === 'auth') { err.textContent = 'wrong password'; input.select(); }
+      else { err.textContent = status === 'missing' ? 'no prompt stored' : 'unavailable'; }
+    };
+    go.onclick = attempt;
+    input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); attempt(); } };
+    input.focus();
+  } else { row.querySelector('.prompt-key').focus(); }
+}
 document.addEventListener('click', async (ev) => {
   const btn = ev.target && ev.target.closest ? ev.target.closest('.prompt-toggle') : null;
   if (!btn) return;
   const seq = btn.dataset.promptSeq; const worker = btn.dataset.promptWorker || '';
-  const body = document.querySelector('[data-prompt-body="'+seq+'"]'); if (!body) return;
+  const post = btn.closest('.post'); if (!post) return;
+  const body = post.querySelector('[data-prompt-body="'+seq+'"]'); if (!body) return;
   if (!body.hidden) { body.hidden = true; btn.textContent = '▸ initial prompt (only you can see this)'; return; }
   if (body.dataset.loaded === '1') { body.hidden = false; btn.textContent = '▾ initial prompt (only you can see this)'; return; }
-  btn.disabled = true; btn.textContent = 'loading prompt…';
-  try {
-    const res = await fetch('/api/prompt?swarm='+encodeURIComponent(state.swarmId || '')+'&worker='+encodeURIComponent(worker));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.prompt) { btn.textContent = '▸ initial prompt unavailable'; return; }
-    body.textContent = data.prompt; body.dataset.loaded = '1'; body.hidden = false; btn.textContent = '▾ initial prompt (only you can see this)';
-  } catch (e) {
-    btn.textContent = '▸ initial prompt unavailable';
-  } finally { btn.disabled = false; }
+  if (!state.promptKey) { openPromptUnlock(btn, body, worker); return; }
+  const status = await requestPrompt(btn, body, worker, state.promptKey);
+  if (status === 'auth') { state.promptKey = ''; openPromptUnlock(btn, body, worker); }
 });
 function wireAutoScroll(scrollId, btnId, key) {
   const sc = $(scrollId); const btn = $(btnId);
@@ -1006,7 +1082,9 @@ def create_watch_server(
     operator_name: str | None = None,
     operator_role: str | None = None,
     manager: SwarmManager | None = None,
+    prompt_password_hash: str | None = None,
 ) -> ThreadingHTTPServer:
+    prompt_password_spec = prompt_password_hash if prompt_password_hash is not None else load_prompt_password_spec()
     watch_state = _WatchState(
         store,
         default_worker=default_worker,
@@ -1263,6 +1341,10 @@ def create_watch_server(
                 if not is_safe_id(sid) or not is_safe_id(worker):
                     self._send_json(400, {"error": "Invalid params"})
                     return
+                provided = self.headers.get("X-Swarm-Prompt-Password") or ""
+                if not prompt_password_spec or not verify_prompt_password(provided, prompt_password_spec):
+                    self._send_json(403, {"error": "Operator password required"})
+                    return
                 prompt_path = store.initial_prompt_path(sid, worker)
                 text = ""
                 try:
@@ -1274,8 +1356,9 @@ def create_watch_server(
                     self._send_json(404, {"error": "No stored initial prompt for this worker"})
                     return
                 # Operator-only surface: never embedded in board posts, wake
-                # packets, or ambient digests; the dashboard fetches it only when
-                # the operator expands a welcome post.
+                # packets, or ambient digests. Requires the operator password
+                # (sent in X-Swarm-Prompt-Password) before any prompt text is
+                # returned; the password hash lives outside the repo.
                 self._send_json(200, {"swarm": sid, "worker": worker, "prompt": text, "operatorOnly": True})
                 return
 

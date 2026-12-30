@@ -20,7 +20,7 @@ if str(TOOLS) not in sys.path:
 
 from swarm.manager import SwarmManager
 from swarm.store import SwarmStore, now_iso
-from swarm.watch import create_watch_server
+from swarm.watch import create_watch_server, hash_prompt_password
 
 
 def _load_sf():
@@ -387,7 +387,7 @@ def test_watch_operator_chat_posts_to_board_and_routes_mentions(tmp_path: Path):
 
 
 def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path):
-    """The dashboard can fetch the initial prompt; the board feed never carries it."""
+    """The dashboard can fetch the initial prompt (password-gated); the board feed never carries it."""
     store = SwarmStore(tmp_path / "swarm")
     mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
     sid = mgr.active_swarm_id
@@ -397,16 +397,38 @@ def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path
         role="The Monster",
         model="tarka/deepseek-v4.1-flash:low",
     )
-    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    server = create_watch_server(
+        store,
+        host="127.0.0.1",
+        port=0,
+        manager=mgr,
+        prompt_password_hash=hash_prompt_password("test-pass-123", iterations=1000),
+    )
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{port}"
+
+    def get_prompt(worker: str, password: str | None) -> tuple[int, dict]:
+        headers = {}
+        if password is not None:
+            headers["X-Swarm-Prompt-Password"] = password
+        req = urllib.request.Request(
+            f"{base}/api/prompt?swarm={sid}&worker={worker}", headers=headers
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
     try:
         with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
             html = resp.read().decode("utf-8")
             assert "prompt-toggle" in html and "prompt-body" in html
             assert "/api/prompt" in html and "only you can see this" in html
+            assert "prompt-key" in html and "prompt-unlock" in html
+            assert "X-Swarm-Prompt-Password" in html
 
         with urllib.request.urlopen(f"{base}/api/swarm?id={sid}", timeout=5) as resp:
             snap = json.loads(resp.read())
@@ -416,18 +438,22 @@ def test_watch_operator_prompt_endpoint_and_welcome_toggle_markup(tmp_path: Path
             # Prompt text is not in the dashboard's board snapshot either.
             assert "TOP-SECRET WELCOME PROMPT BODY" not in json.dumps(snap)
 
-        with urllib.request.urlopen(f"{base}/api/prompt?swarm={sid}&worker=guest", timeout=5) as resp:
-            data = json.loads(resp.read())
-            assert data["operatorOnly"] is True
-            assert data["worker"] == "guest"
-            assert "TOP-SECRET WELCOME PROMPT BODY" in data["prompt"]
-            assert "<swarm_worker_protocol>" in data["prompt"]
+        # No password / wrong password: 403 and no prompt text leaked.
+        status, data = get_prompt("guest", None)
+        assert status == 403 and "prompt" not in data
+        status, data = get_prompt("guest", "wrong-password")
+        assert status == 403 and "prompt" not in data
 
-        try:
-            urllib.request.urlopen(f"{base}/api/prompt?swarm={sid}&worker=nobody", timeout=5)
-            raise AssertionError("expected 404 for unknown worker prompt")
-        except urllib.error.HTTPError as exc:
-            assert exc.code == 404
+        # Correct operator password: prompt is returned.
+        status, data = get_prompt("guest", "test-pass-123")
+        assert status == 200
+        assert data["operatorOnly"] is True
+        assert data["worker"] == "guest"
+        assert "TOP-SECRET WELCOME PROMPT BODY" in data["prompt"]
+        assert "<swarm_worker_protocol>" in data["prompt"]
+
+        status, _ = get_prompt("nobody", "test-pass-123")
+        assert status == 404
     finally:
         server.shutdown()
         server.server_close()
