@@ -3,12 +3,15 @@
 // argus's docMarkdown, or line-numbered raw text). Preserves viewer scroll on
 // silent auto-reload and shows a removed/unavailable banner when needed.
 
-import { memo, useLayoutEffect, useMemo, useRef } from "react";
+import { memo, useMemo } from "react";
 import type { FileReadResponse } from "../../types";
 import { escapeHtml, renderDocMarkdown } from "../../lib/docMarkdown";
 import { bytes, fmtTime } from "../../lib/format";
 
 export type CopyState = "idle" | "copied" | "failed";
+
+/** Markdown files above this size default to the fast Raw view (argus #1530). */
+export const LARGE_DOC_CHARS = 120_000;
 
 export interface FileViewerProps {
   file: FileReadResponse | null;
@@ -17,8 +20,6 @@ export interface FileViewerProps {
   unavailable: string | null;
   loading: boolean;
   copyState: CopyState;
-  /** True when the incoming `file` change came from a silent auto-reload. */
-  preserveScroll: boolean;
   updatedSeq: number;
   onToggleRendered: () => void;
   onToggleRaw: () => void;
@@ -53,7 +54,6 @@ export const FileViewer = memo(function FileViewer({
   unavailable,
   loading,
   copyState,
-  preserveScroll,
   updatedSeq,
   onToggleRendered,
   onToggleRaw,
@@ -61,10 +61,6 @@ export const FileViewer = memo(function FileViewer({
   onToggleAuto,
   onCopy,
 }: FileViewerProps) {
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const scrollRef = useRef(0);
-  const prevFileRef = useRef<FileReadResponse | null>(null);
-
   const markdown = !!file?.markdown;
   const showRendered = markdown && rendered;
   const mdHtml = useMemo(() => {
@@ -81,22 +77,11 @@ export const FileViewer = memo(function FileViewer({
     return buildRawHtml(file.content);
   }, [file, showRendered]);
 
-  // Restore/keep scroll only when the file content changes: silent reloads keep
-  // the previous scroll offset; opening a new file starts at the top. Toggling
-  // Rendered/Raw leaves the scroll position untouched.
-  useLayoutEffect(() => {
-    const el = bodyRef.current;
-    if (!el) return;
-    if (file !== prevFileRef.current) {
-      if (preserveScroll) {
-        el.scrollTop = scrollRef.current;
-      } else {
-        el.scrollTop = 0;
-        scrollRef.current = 0;
-      }
-      prevFileRef.current = file;
-    }
-  }, [file, preserveScroll]);
+  // Scroll behavior is handled natively by keying the scroll body on the file
+  // path: opening a different file mounts a fresh scroll container at top
+  // (no forced sync layout via scrollTop writes), while a silent auto-reload
+  // of the same path keeps the same container and its scroll offset. Toggling
+  // Rendered/Raw also keeps the same container.
 
   const metaText = file
     ? `${bytes(file.size)} · ${fmtTime(file.mtime)}${updatedSeq > 0 ? " · updated" : ""}${unavailable ? " · removed/unavailable" : ""}`
@@ -165,14 +150,7 @@ export const FileViewer = memo(function FileViewer({
         </div>
       </div>
 
-      <div
-        id="filesBody"
-        ref={bodyRef}
-        className="files-view-body"
-        onScroll={(e) => {
-          scrollRef.current = e.currentTarget.scrollTop;
-        }}
-      >
+      <div id="filesBody" key={file ? file.path : "__empty__"} className="files-view-body">
         {loading && !file ? (
           <div className="files-empty">Loading…</div>
         ) : unavailable ? (
@@ -186,7 +164,14 @@ export const FileViewer = memo(function FileViewer({
             {file.binary ? (
               <div className="files-empty">Binary file ({bytes(file.size)}) — preview unavailable.</div>
             ) : showRendered ? (
-              <div className="files-md" dangerouslySetInnerHTML={{ __html: mdHtml }} />
+              <>
+                {file.content.length > LARGE_DOC_CHARS && (
+                  <div className="files-hint" role="note">
+                    Large document ({bytes(file.content.length)}) — Raw view is faster; click Raw to switch.
+                  </div>
+                )}
+                <div className="files-md" dangerouslySetInnerHTML={{ __html: mdHtml }} />
+              </>
             ) : (
               <div className="files-raw" dangerouslySetInnerHTML={{ __html: rawHtml }} />
             )}

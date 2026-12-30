@@ -30,33 +30,38 @@ export const FileTree = memo(function FileTree({
   onOpenFile,
 }: FileTreeProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
-  const lastScrolledRef = useRef<string | null>(null);
+  const prevSelectedRef = useRef<string | null>(null);
+  const pendingRef = useRef<string | null>(null);
   const derivedSelected =
     selectedPath !== undefined
       ? selectedPath
       : rows.find((r) => r.active)?.entry.path ?? null;
 
   // Keep the selected / active row visible when revealed from breadcrumb,
-  // path bar, Master List or a root shortcut. Only runs when the selection
-  // changes (or rows arrive for a pending selection); filter keystrokes with
-  // an unchanged selection do not touch the DOM.
+  // path bar, Master List or a root shortcut. Scrolling is deferred to a rAF
+  // and only attempted when the selection changes (retrying while the target
+  // row is still pending). Filter keystrokes with an unchanged selection do
+  // zero DOM queries.
   useEffect(() => {
-    if (!derivedSelected) {
-      lastScrolledRef.current = null;
-      return;
+    if (derivedSelected !== prevSelectedRef.current) {
+      prevSelectedRef.current = derivedSelected;
+      pendingRef.current = derivedSelected;
     }
-    if (lastScrolledRef.current === derivedSelected) return;
+    const target = pendingRef.current;
+    if (!target) return;
     const el = listRef.current;
     if (!el) return;
-    const rowsEls = el.querySelectorAll<HTMLElement>(".files-row");
-    for (const row of rowsEls) {
-      if (row.dataset.path === derivedSelected) {
+    const raf = requestAnimationFrame(() => {
+      const row = Array.from(el.querySelectorAll<HTMLElement>(".files-row")).find(
+        (candidate) => candidate.dataset.path === target,
+      );
+      if (row) {
         row.scrollIntoView({ block: "nearest" });
-        lastScrolledRef.current = derivedSelected;
-        break;
+        pendingRef.current = null;
       }
-    }
-  }, [derivedSelected, rows]);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [derivedSelected, rows.length]);
 
   const trimmedFilter = (filter || "").trim().toLowerCase();
   const nodes: ReactNode[] = [];

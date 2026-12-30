@@ -566,6 +566,14 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     }
     draft.postsDirty = true;
     draft.channels = Array.isArray(swarm.channels) ? swarm.channels : [];
+    if (
+      draft.ui.activeChannel !== "*" &&
+      draft.ui.activeChannel !== "" &&
+      !draft.channels.some((channel) => channel && channel.name === draft.ui.activeChannel)
+    ) {
+      // Swarm switch: don't strand the board on a channel the new swarm lacks.
+      draft.ui = { ...draft.ui, activeChannel: "*" };
+    }
     draft.resources = Array.isArray(swarm.resources) ? swarm.resources : [];
     draft.activity = Array.isArray(swarm.activity) ? swarm.activity : [];
     draft.timers = Array.isArray(swarm.timers) ? swarm.timers : [];
@@ -679,11 +687,30 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     const all = normalizeEvents(payload.events);
     const existing = draft.workerDrafts.get(worker);
     const capped = all.length > maxEvents ? all.slice(-maxEvents) : all.slice();
+    if (existing) {
+      const nextTotal = Math.max(existing.total, all.length);
+      if (jsonEqual(capped, existing.events)) {
+        if (nextTotal === existing.total) return; // identical reconnect: no version bump / no flush
+        existing.total = nextTotal;
+        existing.dirty = true;
+        draft.workerStreamsDirty = true;
+        markDirty();
+        scheduleFlush();
+        return;
+      }
+      existing.events = capped;
+      existing.total = nextTotal;
+      existing.dirty = true;
+      draft.workerStreamsDirty = true;
+      markDirty();
+      scheduleFlush();
+      return;
+    }
     draft.workerDrafts.set(worker, {
       events: capped,
-      publishedEvents: existing?.publishedEvents ?? null,
+      publishedEvents: null,
       total: all.length,
-      version: existing?.version ?? 0,
+      version: 0,
       dirty: true,
     });
     draft.workerStreamsDirty = true;
@@ -837,6 +864,9 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     draft.counts = {};
     draft.postsDirty = true;
     draft.selectedWorker = "";
+    if (draft.ui.activeChannel !== "*") {
+      draft.ui = { ...draft.ui, activeChannel: "*" };
+    }
     draft.workerDrafts.clear();
     draft.workerStreamsDirty = true;
     draft.workerStreamsRebuild = true;
@@ -1073,61 +1103,68 @@ export function selectStreamEvents(state: WatchState): readonly WorkerEvent[] {
   return state.workerStreams[state.selectedWorker]?.events ?? EMPTY_EVENTS;
 }
 
-// Live / killed workers (memoized by workers array reference).
-let liveWorkersRef: WorkerInfo[] | null = null;
-let liveWorkersCache: WorkerInfo[] = [];
-let killedWorkersCache: WorkerInfo[] = [];
+// Live / killed workers: memoized per workers-array identity via WeakMap, so
+// multiple store instances never thrash each other's caches.
+const workerSplitCache = new WeakMap<
+  WorkerInfo[],
+  { live: WorkerInfo[]; killed: WorkerInfo[] }
+>();
+
+function workerSplit(workers: WorkerInfo[]): { live: WorkerInfo[]; killed: WorkerInfo[] } {
+  let entry = workerSplitCache.get(workers);
+  if (!entry) {
+    entry = {
+      live: workers.filter((w) => w.state !== "killed"),
+      killed: workers.filter((w) => w.state === "killed"),
+    };
+    workerSplitCache.set(workers, entry);
+  }
+  return entry;
+}
 
 export function selectLiveWorkers(state: WatchState): WorkerInfo[] {
-  if (state.workers !== liveWorkersRef) {
-    liveWorkersRef = state.workers;
-    liveWorkersCache = state.workers.filter((w) => w.state !== "killed");
-    killedWorkersCache = state.workers.filter((w) => w.state === "killed");
-  }
-  return liveWorkersCache;
+  return workerSplit(state.workers).live;
 }
 
 export function selectKilledWorkers(state: WatchState): WorkerInfo[] {
-  if (state.workers !== liveWorkersRef) {
-    liveWorkersRef = state.workers;
-    liveWorkersCache = state.workers.filter((w) => w.state !== "killed");
-    killedWorkersCache = state.workers.filter((w) => w.state === "killed");
-  }
-  return killedWorkersCache;
+  return workerSplit(state.workers).killed;
 }
 
-// Selected worker info (memoized by workers reference + selected name).
-let selectedInfoWorkersRef: WorkerInfo[] | null = null;
-let selectedInfoName = "";
-let selectedInfoCache: WorkerInfo | null = null;
+// Selected worker info: per workers-array WeakMap + per-name Map.
+const selectedInfoCache = new WeakMap<WorkerInfo[], Map<string, WorkerInfo | null>>();
 
 export function selectSelectedWorkerInfo(state: WatchState): WorkerInfo | null {
-  if (
-    state.workers === selectedInfoWorkersRef &&
-    state.selectedWorker === selectedInfoName
-  ) {
-    return selectedInfoCache;
+  let byName = selectedInfoCache.get(state.workers);
+  if (!byName) {
+    byName = new Map<string, WorkerInfo | null>();
+    selectedInfoCache.set(state.workers, byName);
   }
-  selectedInfoWorkersRef = state.workers;
-  selectedInfoName = state.selectedWorker;
-  selectedInfoCache = state.workers.find((w) => w.name === state.selectedWorker) ?? null;
-  return selectedInfoCache;
+  const name = state.selectedWorker;
+  if (byName.has(name)) return byName.get(name) ?? null;
+  const found = state.workers.find((w) => w.name === name) ?? null;
+  byName.set(name, found);
+  return found;
 }
 
-// Visible posts for the active channel (memoized by PostList wrapper + channel).
-let visiblePostsRef: PostList | null = null;
-let visibleChannel = "";
-let visiblePostsCache: Post[] = [];
+// Visible posts for the active channel: WeakMap keyed by PostList wrapper so
+// distinct store instances / old snapshots keep independent memo slots.
+const visiblePostsCache = new WeakMap<PostList, Map<string, Post[]>>();
 
 export function selectVisiblePosts(state: WatchState): Post[] {
   const channel = state.ui.activeChannel;
   const posts = state.posts;
   if (channel === "*" || channel === "") return posts.items;
-  if (visiblePostsRef === posts && visibleChannel === channel) return visiblePostsCache;
-  visiblePostsRef = posts;
-  visibleChannel = channel;
-  visiblePostsCache = posts.items.filter((post) => post.channel === channel);
-  return visiblePostsCache;
+  let byChannel = visiblePostsCache.get(posts);
+  if (!byChannel) {
+    byChannel = new Map<string, Post[]>();
+    visiblePostsCache.set(posts, byChannel);
+  }
+  let filtered = byChannel.get(channel);
+  if (!filtered) {
+    filtered = posts.items.filter((post) => post.channel === channel);
+    byChannel.set(channel, filtered);
+  }
+  return filtered;
 }
 
 // ---------------------------------------------------------------------------

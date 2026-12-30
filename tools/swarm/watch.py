@@ -917,11 +917,24 @@ def create_watch_server(
         def _handle_stream(self, qs: dict[str, list[str]]) -> None:
             swarm_id = (qs.get("swarm") or qs.get("id") or [None])[0] or watch_state.get_active_swarm_id() or ""
             worker = (qs.get("worker") or [""])[0]
-            try:
-                limit = max(20, min(300, int((qs.get("limit") or ["180"])[0])))
-            except ValueError:
-                limit = 180
             skip_snapshot = str((qs.get("snapshot") or [""])[0]).strip().lower() in {"0", "false", "no", "off"}
+            events_only_raw = (qs.get("events_only") or qs.get("worker_only") or [""])[0]
+            events_only = str(events_only_raw).strip().lower() in {"1", "true", "yes", "on"}
+            if events_only:
+                # Worker-only stream used by split-stream clients: never send
+                # board snapshot/posts/meta and do not poll swarm JSON at all.
+                skip_snapshot = True
+            raw_limit = (qs.get("limit") or [""])[0]
+            if raw_limit == "":
+                # Worker-only snapshot=0 reconnects are frequent (worker clicks):
+                # keep the initial event tail compact unless the client asks
+                # for more via ?limit=N.  Full-snapshot streams keep 180.
+                limit = 50 if skip_snapshot else 180
+            else:
+                try:
+                    limit = max(20, min(300, int(raw_limit)))
+                except ValueError:
+                    limit = 180
 
             if not swarm_id:
                 swarm_id = "empty"
@@ -956,12 +969,14 @@ def create_watch_server(
             # post-load stat, last_sig would point at the newer file while the
             # loaded snapshot/headSeq is older, permanently hiding that post.
             # Keeping the pre-load sig guarantees the next poll re-checks.
-            try:
-                st = swarm_file.stat()
-                last_sig = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                pass
-            initial = watch_state.get_swarm(swarm_id)
+            initial = None
+            if not events_only:
+                try:
+                    st = swarm_file.stat()
+                    last_sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    pass
+                initial = watch_state.get_swarm(swarm_id)
             if initial:
                 last_head_seq = int(initial["headSeq"])
                 last_meta_json = json.dumps(
@@ -1002,13 +1017,16 @@ def create_watch_server(
             last_ping = time.monotonic()
             while True:
                 time.sleep(0.25)
-                # Check swarm JSON updates
-                try:
-                    st = swarm_file.stat()
-                    cur_sig = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    cur_sig = (0, 0)
-                if cur_sig != last_sig:
+                # Check swarm JSON updates (skipped for events_only worker streams)
+                if events_only:
+                    cur_sig = last_sig
+                else:
+                    try:
+                        st = swarm_file.stat()
+                        cur_sig = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        cur_sig = (0, 0)
+                if not events_only and cur_sig != last_sig:
                     last_sig = cur_sig
                     snap = watch_state.get_swarm(swarm_id)
                     if snap:

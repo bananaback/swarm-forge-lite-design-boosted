@@ -1670,3 +1670,73 @@ def test_watch_file_roots_cache_refreshes_on_swarm_and_cwd_change(tmp_path: Path
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_watch_snapshot_zero_worker_init_tail_limit(tmp_path: Path, monkeypatch):
+    """#1551: snapshot=0 defaults worker_init tail to 50; full stays 180; explicit limit wins."""
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Tail Limit Test", cwd=str(ws))
+    mgr.add(name="w1", brief="tail limit task")
+    sid = mgr.active_swarm_id
+    log_file = store.worker_log_path(sid, "w1")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_text(
+        "\n".join(
+            json.dumps({"type": "status", "phase": "step_start", "seq": i, "ts": now_iso()})
+            for i in range(1, 71)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def worker_init_events(path: str) -> list[dict]:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as sse:
+            assert sse.status == 200
+            ev = sse.readline().decode("utf-8").strip()
+            data = sse.readline().decode("utf-8").strip()
+            _ = sse.readline()
+            if ev == "event: snapshot":
+                assert data.startswith("data: ")
+                ev = sse.readline().decode("utf-8").strip()
+                data = sse.readline().decode("utf-8").strip()
+                _ = sse.readline()
+            assert ev == "event: worker_init", f"unexpected first event {ev!r}"
+            assert data.startswith("data: ")
+            payload = json.loads(data[len("data: "):])
+            assert payload["worker"] == "w1"
+            return payload["events"]
+
+    try:
+        # Full-snapshot stream: default 180 cap -> all 70 events.
+        events = worker_init_events(f"/api/stream?swarm={sid}&worker=w1")
+        assert len(events) == 70
+        assert [e["seq"] for e in events] == list(range(1, 71))
+
+        # snapshot=0 default: compact 50-event tail (seq 21..70).
+        events = worker_init_events(f"/api/stream?swarm={sid}&worker=w1&snapshot=0")
+        assert len(events) == 50
+        assert [e["seq"] for e in events] == list(range(21, 71))
+
+        # Explicit ?limit= overrides both defaults, clamped to 20..300.
+        events = worker_init_events(f"/api/stream?swarm={sid}&worker=w1&snapshot=0&limit=60")
+        assert len(events) == 60
+        assert [e["seq"] for e in events] == list(range(11, 71))
+        events = worker_init_events(f"/api/stream?swarm={sid}&worker=w1&snapshot=0&limit=300")
+        assert len(events) == 70
+        assert [e["seq"] for e in events] == list(range(1, 71))
+        events = worker_init_events(f"/api/stream?swarm={sid}&worker=w1&limit=20")
+        assert len(events) == 20
+        assert [e["seq"] for e in events] == list(range(51, 71))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

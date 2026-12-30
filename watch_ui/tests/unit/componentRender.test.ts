@@ -142,7 +142,7 @@ describe("component SSR render (hooks + props sanity)", () => {
     expect(html).toContain("post #301 message");
     expect(html).not.toContain("post #300 message");
     expect(html).not.toContain("post #1 message");
-    expect(html).toMatch(/Load older/i);
+    expect(html).toMatch(/Load \d+ older/i);
     expect(html).toContain("300 hidden");
     expect(html).toContain("Load 200 older");
   });
@@ -175,7 +175,7 @@ describe("component SSR render (hooks + props sanity)", () => {
     expect(html).toContain("post #202 message");
     expect(html).not.toContain("post #200 message");
     expect(html).not.toContain("post #2 message");
-    expect(html).toMatch(/Load older/i);
+    expect(html).toMatch(/Load \d+ older/i);
     expect(html).toContain("100 hidden");
     expect(html).toContain("Load 100 older");
   });
@@ -200,7 +200,7 @@ describe("component SSR render (hooks + props sanity)", () => {
       }),
     );
     expect((html.match(/class="post"/g) ?? []).length).toBe(12);
-    expect(html).not.toMatch(/Load older/i);
+    expect(html).not.toMatch(/Load \d+ older/i);
     expect(html).not.toContain("hidden");
   });
 

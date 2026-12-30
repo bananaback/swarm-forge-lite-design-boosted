@@ -191,7 +191,9 @@ export function App() {
       openStreams(activeSwarm, worker);
       return;
     }
-    boardStreamRef.current?.setTarget({ swarm: activeSwarm });
+    // Board stream stays on its swarm connection; swarm switches go through
+    // resetSwarm() + openStreams() (fresh epoch). Only the worker stream is
+    // retargeted on selection change (snapshot=0, no board snapshot).
     workerStreamRef.current?.setTarget({ swarm: activeSwarm, worker });
   }, [selectedWorker, swarmId, openStreams]);
 

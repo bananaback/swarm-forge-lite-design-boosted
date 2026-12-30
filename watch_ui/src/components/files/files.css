@@ -343,6 +343,16 @@
   position: relative;
 }
 
+.files-hint {
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm, 5px);
+  border: 1px solid var(--border-hi, #2e313d);
+  background: var(--muted-soft, rgba(255, 255, 255, 0.04));
+  color: var(--text-2, #a1a1aa);
+  font-size: var(--fs-xs, 11px);
+}
+
 .files-removed {
   margin-bottom: 8px;
   padding: 6px 8px;

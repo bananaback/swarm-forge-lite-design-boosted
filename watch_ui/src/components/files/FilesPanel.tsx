@@ -38,7 +38,7 @@ import {
   type FileTreeState,
 } from "../../lib/fileTree";
 import { FileTree } from "./FileTree";
-import { FileViewer, type CopyState } from "./FileViewer";
+import { FileViewer, LARGE_DOC_CHARS, type CopyState } from "./FileViewer";
 import "./files.css";
 
 export interface FilesPanelProps {
@@ -87,11 +87,11 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
   const unavailableRef = useRef(unavailable);
   const bootstrappedRef = useRef(initial?.bootstrapped ?? false);
   const dirSigsRef = useRef<Map<string, string>>(initial?.dirSigs ?? new Map());
-  const preserveScrollRef = useRef(false);
   const mountedRef = useRef(true);
   const tickCountRef = useRef(0);
   const toggleDirRef = useRef<(p: string) => Promise<void>>(async () => {});
   const openFileRef = useRef<(p: string, silent?: boolean) => Promise<unknown>>(async () => "none");
+  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
   const autoTickRef = useRef<() => Promise<void>>(async () => {});
 
   // Keep refs in sync with the latest rendered state.
@@ -289,10 +289,13 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
       if (wasUnavailable) setUnavail(null);
       return wasUnavailable ? "changed" : "unchanged";
     }
-    preserveScrollRef.current = silent || !!opts.preserveScroll;
     if (!silent) {
       if (!opts.preserveRendered) {
-        const nextRendered = data.markdown ? !rawPrefRef.current : false;
+        // Large Markdown docs (e.g. 346 KB / 824-row Master List) default to
+        // the fast Raw view; Rendered stays one click away as an override.
+        const nextRendered = data.markdown
+          ? !rawPrefRef.current && (data.content?.length ?? 0) <= LARGE_DOC_CHARS
+          : false;
         renderedRef.current = nextRendered;
         if (mountedRef.current) setRendered(nextRendered);
       }
@@ -425,6 +428,7 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
     }
   }
   autoTickRef.current = autoTick;
+  refreshAllRef.current = refreshAll;
 
   // ---- effects -----------------------------------------------------------
   useEffect(() => {
@@ -457,30 +461,30 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
   }, [active, auto]);
 
   // ---- handlers ----------------------------------------------------------
-  function toggleAuto(): void {
+  const toggleAuto = useCallback((): void => {
     const next = !autoRef.current;
     autoRef.current = next;
     setAuto(next);
     if (next && activeRef.current) void autoTickRef.current();
-  }
+  }, []);
 
-  function toggleRendered(): void {
+  const toggleRendered = useCallback((): void => {
     if (!fileRef.current?.markdown) return;
     rawPrefRef.current = false;
     renderedRef.current = true;
     setRawPref(false);
     setRendered(true);
-  }
+  }, []);
 
-  function toggleRaw(): void {
+  const toggleRaw = useCallback((): void => {
     if (!fileRef.current) return;
     rawPrefRef.current = true;
     renderedRef.current = false;
     setRawPref(true);
     setRendered(false);
-  }
+  }, []);
 
-  async function handleCopy(): Promise<void> {
+  const handleCopy = useCallback(async (): Promise<void> => {
     const content = fileRef.current?.content ?? "";
     if (!content) return;
     let ok = false;
@@ -514,7 +518,11 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
     window.setTimeout(() => {
       if (mountedRef.current) setCopyState("idle");
     }, 1200);
-  }
+  }, []);
+
+  const handleRefresh = useCallback((): void => {
+    void refreshAllRef.current();
+  }, []);
 
   // Stable handlers so FileTree's memo is effective when FilesPanel re-renders
   // for unrelated reasons (path input typing, viewer updates, auto ticks).
@@ -651,11 +659,10 @@ export function FilesPanel({ active = true }: FilesPanelProps) {
           unavailable={unavailable}
           loading={loadingFile}
           copyState={copyState}
-          preserveScroll={preserveScrollRef.current}
           updatedSeq={updatedSeq}
           onToggleRendered={toggleRendered}
           onToggleRaw={toggleRaw}
-          onRefresh={() => void refreshAll()}
+          onRefresh={handleRefresh}
           onToggleAuto={toggleAuto}
           onCopy={() => void handleCopy()}
         />
