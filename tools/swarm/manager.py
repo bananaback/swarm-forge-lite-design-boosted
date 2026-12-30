@@ -67,7 +67,18 @@ from swarm.workspace import cleanup_workspace, prepare_workspace
 
 WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 RESERVED_NAMES = frozenset({"all", "coordinator", "system"})
-DEFAULT_MAX_HOPS = 12
+DEFAULT_MAX_HOPS = 50
+
+
+def _default_max_hops() -> int:
+    """Hop-limit safety cap; override with SWARM_MAX_HOPS (>= 1)."""
+    raw = os.environ.get("SWARM_MAX_HOPS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_HOPS
 AGENT_CALLSIGNS = (
     "knox",
     "vera",
@@ -192,7 +203,7 @@ class SwarmManager:
         *,
         swarm_id: str | None = None,
         dsh_home: str | Path | None = None,
-        max_hops: int = DEFAULT_MAX_HOPS,
+        max_hops: int | None = None,
         launcher: LauncherFn | None = None,
         turn_timeout_s: float | None = None,
         idle_timeout_s: float | None = None,
@@ -200,7 +211,7 @@ class SwarmManager:
     ) -> None:
         self.store = store
         self.dsh_home = Path(dsh_home) if dsh_home is not None else default_dsh_home()
-        self.max_hops = int(max_hops)
+        self.max_hops = int(max_hops) if max_hops is not None else _default_max_hops()
         self.create_if_missing = bool(create_if_missing)
         if turn_timeout_s is None:
             turn_timeout_s = float(os.environ.get("SWARM_TURN_TIMEOUT_S", DEFAULT_TURN_TIMEOUT_S))

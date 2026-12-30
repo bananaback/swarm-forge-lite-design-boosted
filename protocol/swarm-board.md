@@ -185,7 +185,7 @@ worktree on `dsh-swarm/<swarmId>/<workerName>`.
    posts are ambient and land in each worker's next wake digest (item 9). See
    §3.1.1 for the full anti-loop design.
 7. **Hop-limit safety:** peer-to-peer auto-wakes stop once `hop >= max_hops`
-   (default `12`) **only when worker targets would be woken**. Pure
+   (default `50`, override with `SWARM_MAX_HOPS`) **only when worker targets would be woken**. Pure
    `@coordinator` reports never trigger `[hop-limit]`.
 8. **Stale PID normalization:** if a runner process exits unexpectedly, `status`
    and `watch` detect the dead PID and reset `working` -> `stopped` cleanly so
