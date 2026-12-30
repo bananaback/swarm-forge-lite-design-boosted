@@ -1935,3 +1935,97 @@ def test_watch_sse_client_close_releases_handler_thread(tmp_path: Path, monkeypa
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_watch_meta_signature_quiet_during_holds_and_timers(tmp_path: Path, monkeypatch):
+    """#1706 P1-5: post-only updates while GPU held/timer armed emit posts but no meta."""
+    import http.client
+    import select
+    import socket
+
+    monkeypatch.delenv("SWARM_FILES_ROOTS", raising=False)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    store = SwarmStore(ws / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Meta Signature Test", cwd=str(ws))
+    mgr.add(name="w1", brief="meta signature task")
+    sid = mgr.active_swarm_id
+    mgr.resource("grant", slot="gpu", name="w1", task="hold during post")
+    mgr.schedule_wake("w1", 120, message="timer during post", channel="main")
+
+    server = create_watch_server(store, host="127.0.0.1", port=0, manager=mgr)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", f"/api/stream?swarm={sid}&worker=w1")
+    resp = conn.getresponse()
+    sock = getattr(getattr(resp.fp, "raw", None), "_sock", None) or conn.sock
+    assert sock is not None
+
+    # Drain the buffered response on a reader thread so frames already pulled
+    # into http.client's BufferedReader are never missed by select() on the
+    # raw socket (which caused an intermittent miss of worker_init/meta).
+    import queue as _queue
+
+    frame_queue: "_queue.Queue[tuple[str, str]]" = _queue.Queue()
+
+    def _reader() -> None:
+        try:
+            while True:
+                ev = resp.readline().decode("utf-8").strip()
+                if not ev:
+                    return
+                data = resp.readline().decode("utf-8").strip()
+                _ = resp.readline()
+                frame_queue.put((ev, data))
+        except Exception:
+            return
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+    def read_frame(timeout: float):
+        try:
+            return frame_queue.get(timeout=timeout)
+        except _queue.Empty:
+            return None
+
+    def collect_frames(seconds: float) -> list[tuple[str, str]]:
+        frames: list[tuple[str, str]] = []
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            frame = read_frame(max(0.0, min(0.5, deadline - time.monotonic())))
+            if frame is not None:
+                frames.append(frame)
+        return frames
+
+    try:
+        assert resp.status == 200
+        assert "text/event-stream" in (resp.getheader("Content-Type") or "")
+        assert read_frame(5.0)[0] == "event: snapshot"
+        assert read_frame(5.0)[0] == "event: worker_init"
+
+        # Post-only write while GPU is held + timer armed: posts delta, NO meta frame.
+        mgr.post_message(text="post while resources held")
+        frames = collect_frames(1.2)
+        posts = [d for e, d in frames if e == "event: posts"]
+        assert posts, f"expected posts frame, got {[e for e, _ in frames]}"
+        assert "post while resources held" in posts[-1]
+        assert all(e != "event: meta" for e, _ in frames), f"volatile meta leaked: {[e for e, _ in frames]}"
+
+        # A real metadata change (title) still emits meta with unchanged payload shape.
+        mgr.set_title("Meta Signature Title Changed")
+        frames = collect_frames(1.5)
+        metas = [d for e, d in frames if e == "event: meta"]
+        assert metas, f"expected meta frame on title change, got {[e for e, _ in frames]}"
+        meta = json.loads(metas[-1][len("data: "):])
+        assert meta["title"] == "Meta Signature Title Changed"
+        for key in ("workers", "channels", "resources", "activity", "timers", "title", "headSeq"):
+            assert key in meta, f"meta payload missing {key}"
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
