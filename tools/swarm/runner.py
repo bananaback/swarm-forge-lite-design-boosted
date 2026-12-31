@@ -777,11 +777,17 @@ def _classify_failure(
         failure["category"] = "context_overflow"
     elif code_upper == "QUOTA" or "quota" in text:
         failure["category"] = "quota"
-    elif status in (400, 413) or code_upper == "INVALID_REQUEST":
-        failure["category"] = "invalid_request"
-    elif status == 429 or code_upper == "RATE_LIMIT" or "rate limit" in text or "too many requests" in text:
+    elif status == 429 or code_upper == "RATE_LIMIT" or any(
+        phrase in text
+        for phrase in (
+            "rate limit", "rate_limit", "too many requests", "seat limit", "seat_limit",
+            "seat rate", "overloaded", "capacity exceeded", "concurrent limit",
+        )
+    ):
         failure["category"] = "rate_limit"
         failure["retryable"] = True
+    elif status in (400, 413) or code_upper == "INVALID_REQUEST":
+        failure["category"] = "invalid_request"
     elif (isinstance(status, int) and 500 <= status < 600) or code_upper == "SERVER":
         failure["category"] = "server_5xx"
         failure["retryable"] = True
