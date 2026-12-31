@@ -14,6 +14,31 @@ function rgba(c: RGB, a: number): string {
   return `rgba(${c[0]},${c[1]},${c[2]},${a})`;
 }
 
+function lastTextNode(root: Node): Text | null {
+  for (let n = root.lastChild; n; n = n.previousSibling) {
+    if (n.nodeType === 3) {
+      if ((n.textContent || "").trim()) return n as Text;
+    } else {
+      const found = lastTextNode(n);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function cursorPoint(el: HTMLElement, paneBox: DOMRect): { x: number; y: number } | null {
+  const node = lastTextNode(el.querySelector(".ev-md") || el);
+  if (!node) return null;
+  const len = (node.textContent || "").length;
+  if (!len) return null;
+  const range = document.createRange();
+  range.setStart(node, len - 1);
+  range.setEnd(node, len);
+  const r = range.getBoundingClientRect();
+  if (!r.width && !r.height) return null;
+  return { x: r.right - paneBox.left, y: r.top + r.height / 2 - paneBox.top };
+}
+
 export function attachStreamFx(pane: HTMLElement): StreamFxHandle {
   if (typeof window === "undefined" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
     return { pulse() {}, destroy() {} };
@@ -34,6 +59,8 @@ export function attachStreamFx(pane: HTMLElement): StreamFxHandle {
   let last = performance.now();
   let pulse = 0;
   let dead = false;
+  let trail: Array<{ x: number; y: number; t: number }> = [];
+  let trailTarget: HTMLElement | null = null;
 
   const fit = (): void => {
     const w = pane.clientWidth;
@@ -123,6 +150,49 @@ export function attachStreamFx(pane: HTMLElement): StreamFxHandle {
       g.lineWidth = 1.3;
       g.stroke();
       g.restore();
+    }
+    // Cursor-anchored light/fire trail from the last streamed token.
+    const lastEl = drafts[drafts.length - 1] as HTMLElement;
+    if (lastEl !== trailTarget) {
+      trail = [];
+      trailTarget = lastEl;
+    }
+    const cp = cursorPoint(lastEl, pb);
+    if (cp && cp.x >= vx - 24 && cp.x <= vx + sb.width + 24 && cp.y >= vy - 24 && cp.y <= vy + sb.height + 24) {
+      const tip = trail[trail.length - 1];
+      if (!tip || Math.hypot(cp.x - tip.x, cp.y - tip.y) > 0.6) trail.push({ x: cp.x, y: cp.y, t: now });
+      if (trail.length > 24) trail.shift();
+      trail = trail.filter((p) => now - p.t <= 340);
+      const pal: Pal = lastEl.classList.contains("reasoning_delta") ? COOL : FIRE;
+      g.lineCap = "round";
+      g.lineJoin = "round";
+      for (let i = 1; i < trail.length; i += 1) {
+        const a = trail[i - 1]!;
+        const b = trail[i]!;
+        const k = i / trail.length;
+        g.strokeStyle = rgba(pal[1], 0.14 * k);
+        g.lineWidth = 9 * k + 2;
+        g.beginPath();
+        g.moveTo(a.x, a.y);
+        g.lineTo(b.x, b.y);
+        g.stroke();
+        g.strokeStyle = rgba(pal[3], 0.68 * k);
+        g.lineWidth = 1.4 + 2.2 * k;
+        g.beginPath();
+        g.moveTo(a.x, a.y);
+        g.lineTo(b.x, b.y);
+        g.stroke();
+      }
+      const rad = 9 + 4 * pulse;
+      const head = g.createRadialGradient(cp.x, cp.y, 0, cp.x, cp.y, rad);
+      head.addColorStop(0, "rgba(255,255,255,.95)");
+      head.addColorStop(0.25, rgba(pal[3], 0.85));
+      head.addColorStop(0.55, rgba(pal[0], 0.45));
+      head.addColorStop(1, rgba(pal[1], 0));
+      g.fillStyle = head;
+      g.beginPath();
+      g.arc(cp.x, cp.y, rad, 0, Math.PI * 2);
+      g.fill();
     }
     g.restore();
     g.globalCompositeOperation = "source-over";
