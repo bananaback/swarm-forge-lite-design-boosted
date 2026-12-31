@@ -146,7 +146,10 @@ export const StreamPanel = memo(function StreamPanel({
   }, [workers.length, selectedRaw, effectiveSelected, onSelectWorker]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
+  const autoScrollRef = useRef(autoScroll);
+  autoScrollRef.current = autoScroll;
 
   const worker = useMemo(
     () =>
@@ -168,11 +171,27 @@ export const StreamPanel = memo(function StreamPanel({
     setAutoScroll(true);
   }, [effectiveSelected]);
 
-  useLayoutEffect(() => {
-    if (!autoScroll) return;
+  const scrollToLatest = () => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  useLayoutEffect(() => {
+    if (autoScroll) scrollToLatest();
   }, [visible.length, streamVersion, streamTotal, autoScroll, effectiveSelected]);
+
+  // Streaming cards grow in place (and content-visibility may settle their
+  // height after paint), so content growth alone must re-pin to bottom. The
+  // observer catches every layout change without polling or extra renders.
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (autoScrollRef.current) scrollToLatest();
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -183,8 +202,7 @@ export const StreamPanel = memo(function StreamPanel({
 
   const jumpToLatest = () => {
     setAutoScroll(true);
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    scrollToLatest();
   };
 
   const isWorking = Boolean(worker && worker.state === "working" && worker.currentRunStartedAt);
@@ -265,7 +283,7 @@ export const StreamPanel = memo(function StreamPanel({
         ) : null}
       </div>
       <div className="stream-scroll" ref={scrollRef} onScroll={onScroll}>
-        <div className="stream-list">
+        <div className="stream-list" ref={listRef}>
           {!effectiveSelected ? (
             <div className="empty">Select a worker to stream.</div>
           ) : visible.length === 0 ? (

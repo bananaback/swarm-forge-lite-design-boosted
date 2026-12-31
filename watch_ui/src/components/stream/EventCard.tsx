@@ -1,17 +1,6 @@
 import { memo } from "react";
 import type { WorkerEvent } from "../../types";
-
-function fmtTime(iso: string | undefined): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString([], {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
+import { fmtTime } from "../../lib/format";
 
 /** Legacy stream filter: status/session/usage lines are bookkeeping, not stream cards. */
 export function shouldShowEvent(event: WorkerEvent | null | undefined): boolean {
