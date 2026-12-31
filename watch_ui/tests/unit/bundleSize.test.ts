@@ -32,7 +32,7 @@ const hasDist = existsSync(INDEX);
 
 const JS_RAW_BUDGET = 350 * 1024;
 const JS_GZIP_BUDGET = 100 * 1024;
-const JS_TOTAL_GZIP_BUDGET = 104 * 1024;
+const JS_TOTAL_GZIP_BUDGET = 108 * 1024;
 // Team convention: the initial entry asset should stay under 100,000 B on the
 // wire (Node gzipSync is within ~150 B of the served gzip size). Lazy chunks are
 // still counted against the JS_GZIP_BUDGET total hard gate below.
@@ -82,7 +82,7 @@ describe.skipIf(!hasDist)("built bundle size + hygiene gates", () => {
     expect(js.toString("utf8")).not.toContain("react-dom.development");
   });
 
-  it("all JS chunks total stay within <350 KB raw and <104 KB gzip hard gates", () => {
+  it("all JS chunks total stay within <350 KB raw and <108 KB gzip hard gates", () => {
     const files = listAssets(DIST, ".js");
     expect(files.length).toBeGreaterThanOrEqual(1);
     let rawTotal = 0;

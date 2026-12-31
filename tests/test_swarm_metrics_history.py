@@ -113,7 +113,8 @@ def test_manager_progress_records_history_and_metrics_endpoint(tmp_path: Path) -
         assert status == 200 and data["ok"] is True
         assert data["swarmId"] == mgr.active_swarm_id
         samples = data["workers"]["w1"]
-        assert len(samples) == 2 and all(x == [250.0, 800.0, 75.0] for x in samples)
+        assert len(samples) == 2 and all(x[1:] == [250.0, 800.0, 75.0] for x in samples)
+        assert all(isinstance(x[0], int) and x[0] > 0 for x in samples)
         status, _bad = _get(port, "/api/metrics?swarm=missing")
         assert status == 404
     finally:

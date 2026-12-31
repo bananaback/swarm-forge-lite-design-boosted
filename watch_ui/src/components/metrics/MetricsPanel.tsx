@@ -6,12 +6,41 @@ export interface MetricsPanelProps {
   workers: WorkerInfo[];
 }
 
-type Sample = [number | null, number | null, number | null];
+type Sample = [number, number | null, number | null, number | null];
 
-export function smoothPath(values: readonly (number | null)[]): string {
-  let hi = 0;
-  for (const v of values) hi = Math.max(hi, v ?? 0);
-  const top = hi || 1;
+function scale(values: readonly (number | null)[], max = 0): [number, number] {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of values) {
+    if (v === null) continue;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (lo === Infinity) return [0, max || 1];
+  if (lo === hi) {
+    const d = Math.abs(lo) * 0.1 || 1;
+    lo -= d;
+    hi += d;
+  } else {
+    const d = (hi - lo) * 0.12;
+    lo -= d;
+    hi += d;
+  }
+  lo = Math.max(0, lo);
+  if (max) {
+    hi = Math.min(max, hi);
+    if (hi <= lo) lo = Math.max(0, hi - 10);
+  }
+  return [lo, hi];
+}
+
+export function smoothPath(
+  values: readonly (number | null)[],
+  lo?: number,
+  hi?: number,
+): string {
+  if (lo === undefined || hi === undefined) [lo, hi] = scale(values);
+  const span = hi - lo || 1;
   const n = values.length - 1 || 1;
   let d = "";
   let px = 0;
@@ -19,8 +48,8 @@ export function smoothPath(values: readonly (number | null)[]): string {
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
     if (v == null) continue;
-    const x = Math.round((i / n) * 100);
-    const y = Math.round(24 - (v / top) * 22);
+    const x = Math.round(36 + (i / n) * 260);
+    const y = Math.round(46 - ((v - lo) / span) * 42);
     if (!d) d = `M${x},${y}`;
     else {
       const mx = Math.round((px + x) / 2);
@@ -30,6 +59,20 @@ export function smoothPath(values: readonly (number | null)[]): string {
     py = y;
   }
   return d;
+}
+
+function fmt(k: 0 | 1 | 2, v: number | null): string {
+  if (v === null) return "—";
+  if (k === 1) {
+    const s = v / 1000;
+    return `${s.toFixed(s >= 10 ? 1 : 2)}s`;
+  }
+  return `${Math.round(v)}${k === 2 ? "%" : ""}`;
+}
+
+function age(ts: number): string {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  return s < 60 ? `-${s}s` : s < 3600 ? `-${Math.round(s / 60)}m` : `-${Math.round(s / 3600)}h`;
 }
 
 export function MetricsPanel({ workers }: MetricsPanelProps) {
@@ -71,13 +114,27 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
                 <span>{w.role || w.model}</span>
               </div>
               {rows.map((unit, k) => {
-                const v = last ? last[k as 0 | 1 | 2] : null;
-                const pts = s.length ? s.map((x) => x[k as 0 | 1 | 2]) : [v, v];
+                const kk = k as 0 | 1 | 2;
+                const v = last ? last[kk + 1] ?? null : null;
+                const pts = s.length ? s.map((x) => x[kk + 1] ?? null) : [null, null];
+                const [lo, hi] = scale(pts, kk === 2 ? 100 : 0);
                 return (
                   <div className="mr" key={k}>
-                    <span>{v === null ? "—" : `${Math.round(v)}${unit}`}</span>
-                    <svg viewBox="0 0 100 26">
-                      <path d={smoothPath(pts)} />
+                    <span>{fmt(kk, v)}</span>
+                    <svg viewBox="0 0 300 66" preserveAspectRatio="none">
+                      <line x1="34" y1="4" x2="34" y2="48" />
+                      <line x1="34" y1="4" x2="297" y2="4" />
+                      <line x1="34" y1="26" x2="297" y2="26" />
+                      <line x1="34" y1="48" x2="297" y2="48" />
+                      <text x="30" y="8" textAnchor="end">{fmt(kk, hi)}</text>
+                      <text x="30" y="30" textAnchor="end">{fmt(kk, (lo + hi) / 2)}</text>
+                      <text x="30" y="52" textAnchor="end">{fmt(kk, lo)}</text>
+                      <text x="34" y="64">{s.length ? age(s[0]![0]) : ""}</text>
+                      <text x="165" y="64" textAnchor="middle">
+                        {s.length ? age(s[Math.floor((s.length - 1) / 2)]![0]) : ""}
+                      </text>
+                      <text x="297" y="64" textAnchor="end">{s.length ? age(s[s.length - 1]![0]) : ""}</text>
+                      <path d={smoothPath(pts, lo, hi)} />
                     </svg>
                   </div>
                 );

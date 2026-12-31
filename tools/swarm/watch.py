@@ -252,7 +252,7 @@ class _WatchState:
             if isinstance(hist, list):
                 for sample in hist[-120:]:
                     if isinstance(sample, list) and len(sample) >= 5:
-                        out.append([sample[2], sample[3], sample[4]])
+                        out.append([sample[0], sample[2], sample[3], sample[4]])
             workers[str(name)] = out
         return {"ok": True, "swarmId": sid, "workers": workers}
 
