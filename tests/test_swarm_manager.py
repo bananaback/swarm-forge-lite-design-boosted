@@ -584,12 +584,13 @@ def test_telemetry_and_idle_timeout(tmp_path: Path):
         cwd=tmp_path,
         prompt="hi",
         log_path=tmp_path / "sleep.jsonl",
-        turn_timeout_s=5.0,
+        turn_timeout_s=1.0,
         idle_timeout_s=0.35,
     )
     assert res["ok"] is False
     assert res["timedOut"] is True
-    assert "idle timeout" in (res["error"] or "")
+    # JSON mode ignores no-output idle kills; the turn timeout remains bounded.
+    assert "turn timeout" in (res["error"] or "")
 
 
 def test_end_to_end_detached_runner_peer_handoff(tmp_path: Path, monkeypatch):

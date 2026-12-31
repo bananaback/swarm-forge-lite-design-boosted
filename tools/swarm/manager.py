@@ -131,12 +131,22 @@ def _default_launcher(
     store: SwarmStore, swarm_id: str, worker_name: str, payload: dict[str, Any]
 ) -> int:
     run_id = f"run-{uuid.uuid4().hex[:12]}"
+    if isinstance(payload, dict):
+        payload["_runId"] = run_id
     store.write_run_payload(run_id, payload)
     return spawn_detached_runner(store.home_dir, swarm_id, worker_name, run_id)
 
 
-def _terminate_pid(pid: int | None) -> None:
+def _terminate_pid(pid: int | None, *, grace_s: float = 1.5) -> None:
+    """Terminate a process group (SIGTERM, bounded grace, then SIGKILL).
+
+    Guards against signalling this process or an obviously invalid pid; a
+    caller that targets dsh should pass a grace >= dsh's 5s graceful-dispose
+    bound (see runner.DEFAULT_KILL_GRACE_S) so session flushes can finish.
+    """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    if pid == os.getpid():
         return
     if not is_pid_alive(pid):
         return
@@ -147,7 +157,7 @@ def _terminate_pid(pid: int | None) -> None:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             return
-    deadline = time.monotonic() + 1.5
+    deadline = time.monotonic() + max(0.0, float(grace_s))
     while is_pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     if is_pid_alive(pid):
@@ -158,6 +168,90 @@ def _terminate_pid(pid: int | None) -> None:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        # Reap/settle briefly so callers observe a dead pid promptly.
+        settle = time.monotonic() + 0.5
+        while is_pid_alive(pid) and time.monotonic() < settle:
+            time.sleep(0.02)
+
+
+def _compact_failure(failure: Any) -> dict[str, Any] | None:
+    """Keep a bounded, JSON-safe structured failure for worker/failure ledger."""
+    if not isinstance(failure, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in (
+        "kind", "category", "code", "status", "message", "requestId", "traceId",
+        "retryable", "retryAfterMs", "reasonKind", "attempts", "exitCode", "signal",
+    ):
+        value = failure.get(key)
+        if value is None:
+            continue
+        if key in {"message"}:
+            value = str(value)[:800]
+        out[key] = value
+    return out or None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return float(default)
+    try:
+        return float(raw)
+    except ValueError:
+        return float(default)
+
+
+def _pid_started_epoch(pid: int) -> float | None:
+    """Best-effort process start time (epoch seconds) from /proc/<pid>/stat."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        fields = raw.rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])  # field 22 starttime (field 3 = state)
+        clk = float(os.sysconf("SC_CLK_TCK"))
+        btime = None
+        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return None
+        return float(btime) + start_ticks / clk
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _pidfile_matches_pid(pid: int, pid_file: Path) -> bool:
+    """Reject a stale pidfile whose PID was recycled by a newer process."""
+    try:
+        mtime = pid_file.stat().st_mtime
+    except OSError:
+        return False
+    started = _pid_started_epoch(pid)
+    if started is None:
+        return True  # cannot verify (non-Linux / restricted proc): trust alive pid
+    # The process must have existed when the pidfile was written (allow small
+    # clock/rounding tolerance). A process started well after the pidfile was
+    # written is a recycled PID, not the dsh we recorded.
+    return started <= mtime + 2.0
+
+
+def _compact_retries(retries: Any, limit: int = 10) -> list[dict[str, Any]]:
+    if not isinstance(retries, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in retries[-max(1, int(limit)):]:
+        if not isinstance(item, dict):
+            continue
+        row: dict[str, Any] = {}
+        for key in ("type", "attempt", "maxAttempts", "delayMs", "category", "code", "status", "retryAfterMs", "exitCode"):
+            if item.get(key) is not None:
+                row[key] = item.get(key)
+        if item.get("message") is not None:
+            row["message"] = str(item.get("message"))[:300]
+        if row:
+            out.append(row)
+    return out
 
 
 def _proc_children(ppid: int) -> list[int]:
@@ -208,6 +302,10 @@ class SwarmManager:
         turn_timeout_s: float | None = None,
         idle_timeout_s: float | None = None,
         create_if_missing: bool = True,
+        runner_max_retries: int | None = None,
+        retry_base_delay_s: float | None = None,
+        retry_max_delay_s: float | None = None,
+        kill_grace_s: float | None = None,
     ) -> None:
         self.store = store
         self.dsh_home = Path(dsh_home) if dsh_home is not None else default_dsh_home()
@@ -219,6 +317,28 @@ class SwarmManager:
             idle_timeout_s = float(os.environ.get("SWARM_IDLE_TIMEOUT_S", DEFAULT_IDLE_TIMEOUT_S))
         self.turn_timeout_s = float(turn_timeout_s)
         self.idle_timeout_s = float(idle_timeout_s)
+        if runner_max_retries is None:
+            raw_retries = os.environ.get("SWARM_RUNNER_MAX_RETRIES", "").strip()
+            try:
+                runner_max_retries = int(raw_retries) if raw_retries else 3
+            except ValueError:
+                runner_max_retries = 3
+        self.runner_max_retries = max(0, int(runner_max_retries))
+        self.retry_base_delay_s = (
+            float(retry_base_delay_s)
+            if retry_base_delay_s is not None
+            else _env_float("SWARM_RUNNER_RETRY_BASE_DELAY_S", 0.5)
+        )
+        self.retry_max_delay_s = (
+            float(retry_max_delay_s)
+            if retry_max_delay_s is not None
+            else _env_float("SWARM_RUNNER_RETRY_MAX_DELAY_S", 30.0)
+        )
+        self.kill_grace_s = (
+            float(kill_grace_s)
+            if kill_grace_s is not None
+            else _env_float("SWARM_RUNNER_KILL_GRACE_S", 6.0)
+        )
         self._custom_launcher = launcher
         self.active_swarm_id: str | None = None
         self._init(swarm_id=swarm_id)
@@ -607,6 +727,10 @@ class SwarmManager:
             "dshBin": os.environ.get("DSH_BIN") or "dsh",
             "turnTimeoutS": self.turn_timeout_s,
             "idleTimeoutS": self.idle_timeout_s,
+            "maxRetries": self.runner_max_retries,
+            "retryBaseDelayS": self.retry_base_delay_s,
+            "retryMaxDelayS": self.retry_max_delay_s,
+            "killGraceS": self.kill_grace_s,
         }
         if extra_env:
             payload["extraEnv"] = dict(extra_env)
@@ -636,6 +760,9 @@ class SwarmManager:
         # logs/failures.jsonl for diagnosis.
         worker["lastError"] = None
         worker["lastStderr"] = ""
+        worker["lastFailure"] = None
+        worker["lastRetries"] = []
+        worker["lastAttempts"] = None
         worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
         worker["pendingWake"] = None
         worker["standby"] = None
@@ -659,9 +786,11 @@ class SwarmManager:
             queue.append({"worker": worker["name"], "runId": run_id, "enqueuedAt": now_iso()})
             worker["runnerPid"] = None
             worker["launchQueuedAt"] = now_iso()
+            worker["currentRunId"] = run_id
             return
         try:
             pid = self._launch(swarm["id"], worker["name"], payload)
+            worker["currentRunId"] = payload.get("_runId")
         except Exception as exc:
             try:
                 record_failure(
@@ -676,6 +805,122 @@ class SwarmManager:
             raise
         worker["runnerPid"] = pid
 
+    def recover_orphaned_runs(self) -> dict[str, Any]:
+        """Requeue (at most once) run payloads orphaned by a crashed runner.
+
+        The runner keeps its run payload until the turn finishes and clears
+        ``worker["currentRunId"]`` in ``finish_worker_turn``. A payload that
+        still exists for a non-killed worker whose runner is gone (SIGKILL /
+        scope teardown) is an orphaned turn. Requeue it once through the
+        ticker's launchQueue with the original prompt/hop (so no board post or
+        hop count is duplicated); if a recovered attempt crashes again, stop
+        the worker with a recorded failure and remove the payload instead of
+        looping forever. Safe to call from the ticker on every tick.
+        """
+        recovered: list[dict[str, Any]] = []
+        abandoned: list[str] = []
+        abandoned_records: list[dict[str, Any]] = []
+        swarm_id_for_ledger: str | None = None
+        with self.store.locked():
+            swarm = self._load_locked()
+            swarm_id_for_ledger = str(swarm.get("id") or self.active_swarm_id or "")
+            queue = swarm.setdefault("launchQueue", [])
+            if not isinstance(queue, list):
+                queue = []
+                swarm["launchQueue"] = queue
+            queued_ids = {
+                str(item.get("runId"))
+                for item in queue
+                if isinstance(item, dict) and item.get("runId")
+            }
+            changed = False
+            for worker in swarm.get("workers", {}).values():
+                if not isinstance(worker, dict):
+                    continue
+                if worker.get("state") == "killed":
+                    continue
+                run_id = worker.get("currentRunId")
+                if not run_id or str(run_id) in queued_ids:
+                    continue
+                runner_pid = worker.get("runnerPid")
+                if worker.get("state") == "working" and isinstance(runner_pid, int) and runner_pid > 0 and is_pid_alive(runner_pid):
+                    continue
+                payload = self.store.read_run_payload(str(run_id))
+                if not payload:
+                    worker["currentRunId"] = None
+                    changed = True
+                    continue
+                recovery_count = int(payload.get("_recoveryCount") or 0)
+                if recovery_count >= 1:
+                    wname = str(worker.get("name") or "")
+                    err_text = "runner crashed before turn completion; recovery limit reached"
+                    worker["currentRunId"] = None
+                    worker["runnerPid"] = None
+                    worker["currentRunStartedAt"] = None
+                    worker["launchQueuedAt"] = None
+                    worker["pendingWake"] = None
+                    worker["state"] = "stopped"
+                    worker["lastError"] = err_text
+                    abandoned.append(wname)
+                    abandoned_records.append({
+                        "worker": wname,
+                        "runId": str(run_id),
+                        "recoveryCount": recovery_count,
+                        "error": err_text,
+                        "turn": int(worker.get("turnCount") or 0),
+                        "incomingHop": payload.get("incomingHop"),
+                    })
+                    try:
+                        self.store.remove_run_payload(str(run_id))
+                    except OSError:
+                        pass
+                    changed = True
+                    continue
+                payload["_recoveryCount"] = recovery_count + 1
+                try:
+                    self.store.write_run_payload(str(run_id), payload)
+                except OSError:
+                    continue
+                worker["runnerPid"] = None
+                worker["currentRunStartedAt"] = None
+                worker["pendingWake"] = None
+                worker["steerRequested"] = False
+                worker["state"] = "working"
+                worker["launchQueuedAt"] = now_iso()
+                queue.append({
+                    "worker": worker.get("name"),
+                    "runId": str(run_id),
+                    "enqueuedAt": now_iso(),
+                    "recovered": True,
+                })
+                queued_ids.add(str(run_id))
+                recovered.append({"worker": worker.get("name"), "runId": str(run_id)})
+                changed = True
+            if changed:
+                self.store.save_swarm(swarm)
+        # Record an audit row for every abandoned recovered run (outside the
+        # board lock so the failures ledger write cannot stall board access).
+        if swarm_id_for_ledger:
+            for rec in abandoned_records:
+                try:
+                    record_failure(
+                        self.store,
+                        swarm_id_for_ledger,
+                        worker=rec["worker"],
+                        kind="runner_crash",
+                        error=rec["error"],
+                        turn=rec.get("turn"),
+                        incoming_hop=rec.get("incomingHop"),
+                        extra={
+                            "runId": rec["runId"],
+                            "recoveryCount": rec["recoveryCount"],
+                            "category": "recovery_limit",
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        return {"recovered": recovered, "abandoned": abandoned}
+
     def dispatch_pending_launches(self) -> dict[str, Any]:
         """Spawn peer wakes deferred by worker-turn callers (run by the ticker).
 
@@ -687,6 +932,7 @@ class SwarmManager:
             return {"launched": [], "failures": []}
         if _wakes_deferred():
             return {"launched": [], "failures": [], "deferred": True}
+        recovered = self.recover_orphaned_runs().get("recovered") or []
         launched: list[dict[str, Any]] = []
         failures: list[dict[str, Any]] = []
         while True:
@@ -697,7 +943,7 @@ class SwarmManager:
                 swarm = self._load_locked()
                 queue = swarm.get("launchQueue") or []
                 if not queue:
-                    return {"launched": launched, "failures": failures}
+                    return {"launched": launched, "failures": failures, **({"recovered": recovered} if recovered else {})}
                 raw = queue.pop(0)
                 item = raw if isinstance(raw, dict) else {}
                 swarm_id = str(swarm.get("id") or self.active_swarm_id)
@@ -728,6 +974,7 @@ class SwarmManager:
                     if worker:
                         worker["runnerPid"] = None
                         worker["launchQueuedAt"] = None
+                        worker["currentRunId"] = None
                         worker["state"] = "waiting"
                         worker["lastError"] = f"runner_spawn_failed: {exc}"
                     self.store.save_swarm(swarm)
@@ -738,6 +985,7 @@ class SwarmManager:
                 if worker:
                     worker["runnerPid"] = pid
                     worker["launchQueuedAt"] = None
+                    worker["currentRunId"] = run_id
                 self.store.save_swarm(swarm)
             launched.append({"worker": worker_name, "runId": run_id, "pid": pid})
 
@@ -1390,9 +1638,22 @@ class SwarmManager:
             worker = swarm.get("workers", {}).get(worker_name)
             if not worker:
                 return {"ok": False, "selfNextRunId": None}
+            previous_run_id = worker.get("currentRunId")
             steered = bool(worker.pop("steerRequested", False))
 
             tel = result.get("telemetry") or {}
+            raw_failure = result.get("failure")
+            if not isinstance(raw_failure, dict):
+                raw_failure = tel.get("failure") if isinstance(tel.get("failure"), dict) else None
+            failure = _compact_failure(raw_failure)
+            raw_retries = result.get("retries")
+            if not isinstance(raw_retries, list):
+                raw_retries = tel.get("retries") if isinstance(tel.get("retries"), list) else []
+            retries = _compact_retries(raw_retries)
+            attempts = result.get("attempts")
+            if not isinstance(attempts, int) or isinstance(attempts, bool):
+                tel_attempts = tel.get("attempts")
+                attempts = tel_attempts if isinstance(tel_attempts, int) and not isinstance(tel_attempts, bool) else 1
             if tel.get("sessionId"):
                 worker["sessionId"] = tel["sessionId"]
             if result.get("ok") or tel.get("sessionId"):
@@ -1416,17 +1677,46 @@ class SwarmManager:
                 worker["recentEvents"] = list(tel["events"])[-50:]
             if tel.get("stderr"):
                 worker["lastStderr"] = tel["stderr"]
+            succeeded = bool(result.get("ok")) or steered
             worker["lastError"] = None if steered else result.get("error")
+            worker["lastAttempts"] = attempts
+            worker["lastRetries"] = retries
+            worker["lastFailure"] = None if succeeded else failure
             worker["lastActivityAt"] = now_iso()
             self._sync_worker_activity(swarm, worker, {}, finalize=True)
+            # Always reset run/launch bookkeeping on every exit path (ok, error,
+            # timeout, signal, steered, killed) so a worker cannot stay "working"
+            # with a stale runnerPid after the runner has returned.
             worker["runnerPid"] = None
             worker["currentRunStartedAt"] = None
+            worker["launchQueuedAt"] = None
+            worker["currentRunId"] = None
+            worker.pop("steerRequested", None)
 
             if worker.get("state") == "killed":
+                if previous_run_id:
+                    try:
+                        self.store.remove_run_payload(str(previous_run_id))
+                    except OSError:
+                        pass
                 self.store.save_swarm(swarm)
                 return {"ok": False, "killed": True, "selfNextRunId": None}
 
             if not result.get("ok") and worker.get("state") != "killed" and not steered:
+                extra: dict[str, Any] = {
+                    "exitCode": result.get("exitCode"),
+                    "timedOut": bool(result.get("timedOut")),
+                    "aborted": bool(result.get("aborted")),
+                    "attempts": attempts,
+                    "retries": retries,
+                }
+                if failure:
+                    extra["failure"] = failure
+                    for key in ("code", "status", "category", "retryable", "requestId", "retryAfterMs", "signal"):
+                        if failure.get(key) is not None:
+                            extra[key] = failure.get(key)
+                if tel.get("signal") is not None:
+                    extra["signal"] = tel.get("signal")
                 try:
                     record_failure(
                         self.store,
@@ -1436,6 +1726,7 @@ class SwarmManager:
                         error=str(result.get("error") or "turn failed"),
                         turn=int(worker.get("turnCount") or 0),
                         incoming_hop=incoming_hop,
+                        extra=extra,
                     )
                 except Exception:  # noqa: BLE001
                     pass
@@ -1585,30 +1876,37 @@ class SwarmManager:
                     worker["runnerPid"] = os.getpid()
                     if self._custom_launcher is None:
                         self_next_run_id = f"run-{uuid.uuid4().hex[:12]}"
-                        self.store.write_run_payload(
-                            self_next_run_id,
-                            self._build_launch_payload(
-                                prompt=next_prompt,
-                                incoming_hop=int(pending.get("hop") or incoming_hop + 1),
-                                post_channel=target_ch,
-                                extra_env=worker.get("extraEnv"),
-                                extra_paths=worker.get("extraPaths"),
-                            ),
+                        next_payload = self._build_launch_payload(
+                            prompt=next_prompt,
+                            incoming_hop=int(pending.get("hop") or incoming_hop + 1),
+                            post_channel=target_ch,
+                            extra_env=worker.get("extraEnv"),
+                            extra_paths=worker.get("extraPaths"),
                         )
+                        next_payload["_runId"] = self_next_run_id
+                        self.store.write_run_payload(self_next_run_id, next_payload)
+                        worker["currentRunId"] = self_next_run_id
                     else:
-                        pid = self._launch(
-                            swarm["id"],
-                            worker_name,
-                            self._build_launch_payload(
-                                prompt=next_prompt,
-                                incoming_hop=int(pending.get("hop") or incoming_hop + 1),
-                                post_channel=target_ch,
-                                extra_env=worker.get("extraEnv"),
-                                extra_paths=worker.get("extraPaths"),
-                            ),
+                        next_payload = self._build_launch_payload(
+                            prompt=next_prompt,
+                            incoming_hop=int(pending.get("hop") or incoming_hop + 1),
+                            post_channel=target_ch,
+                            extra_env=worker.get("extraEnv"),
+                            extra_paths=worker.get("extraPaths"),
                         )
+                        pid = self._launch(swarm["id"], worker_name, next_payload)
                         worker["runnerPid"] = pid
+                        worker["currentRunId"] = next_payload.get("_runId")
 
+            # The previous run payload is no longer needed once this turn has
+            # produced its outcome (or a selfNext payload has been written).
+            # Removing it here closes the crash-window leak where the runner
+            # dies between finish_worker_turn and its own payload cleanup.
+            if previous_run_id and str(previous_run_id) != str(self_next_run_id or ""):
+                try:
+                    self.store.remove_run_payload(str(previous_run_id))
+                except OSError:
+                    pass
             self.store.save_swarm(swarm)
             return {
                 "ok": bool(result.get("ok")),
@@ -1715,6 +2013,9 @@ class SwarmManager:
                         "usage": w.get("usage"),
                         "lastSeenSeq": int(w.get("lastSeenSeq") or 0),
                         "lastError": w.get("lastError"),
+                        "lastFailure": w.get("lastFailure"),
+                        "lastRetries": w.get("lastRetries") or [],
+                        "lastAttempts": w.get("lastAttempts"),
                         "currentRunStartedAt": w.get("currentRunStartedAt"),
                         "lastActivityAt": w.get("lastActivityAt"),
                         "pendingWake": w.get("pendingWake"),
@@ -1788,14 +2089,25 @@ class SwarmManager:
         try:
             if pid_file.is_file():
                 pid = int(pid_file.read_text(encoding="utf-8").strip())
-                if is_pid_alive(pid):
+                if (
+                    pid > 0
+                    and pid != os.getpid()
+                    and is_pid_alive(pid)
+                    and _pidfile_matches_pid(pid, pid_file)
+                ):
                     return pid
+                # Stale pid file (dead/recycled/invalid): remove it so it cannot
+                # misdirect a later kill/steer at an unrelated process.
+                try:
+                    pid_file.unlink()
+                except OSError:
+                    pass
         except (OSError, ValueError):
             pass
         runner_pid = worker.get("runnerPid")
         if isinstance(runner_pid, int) and runner_pid > 0:
             for child in _proc_children(runner_pid):
-                if is_pid_alive(child):
+                if child != runner_pid and is_pid_alive(child):
                     return child
         return None
 
@@ -1968,7 +2280,9 @@ class SwarmManager:
             text = f"@{name} {text}"
         res = self.post_message(text=text, from_name=from_name, channel=channel, hop=0)
         if dsh_pid is not None:
-            _terminate_pid(dsh_pid)
+            # Give dsh its full 5s graceful-dispose window before SIGKILL so a
+            # steer does not truncate the session flush.
+            _terminate_pid(dsh_pid, grace_s=max(6.0, self.kill_grace_s))
             interrupted = True
             deadline = time.monotonic() + max(0.0, float(wait_s))
             while time.monotonic() < deadline:
@@ -2294,11 +2608,50 @@ class SwarmManager:
             for worker in targets:
                 if worker.get("state") == "killed":
                     continue
-                _terminate_pid(worker.get("runnerPid"))
+                wname = worker.get("name")
+                runner_pid = worker.get("runnerPid")
+                # dsh runs in its own session/process group (runner spawns it
+                # with start_new_session=True), so killing only runnerPid leaves
+                # dsh orphaned. Resolve the dsh pid first (pidfile / child of
+                # runner), terminate it with dsh's graceful-dispose grace, then
+                # terminate the runner itself.
+                dsh_pid = self._dsh_pid_for(swarm["id"], worker)
+                if dsh_pid is not None and dsh_pid != runner_pid:
+                    _terminate_pid(dsh_pid, grace_s=6.0)
+                _terminate_pid(runner_pid, grace_s=2.0)
+                current_run_id = worker.get("currentRunId")
+                if current_run_id:
+                    try:
+                        self.store.remove_run_payload(str(current_run_id))
+                    except OSError:
+                        pass
+                try:
+                    (self.store.logs_dir / swarm["id"] / f"{wname}.dsh.pid").unlink()
+                except OSError:
+                    pass
                 worker["runnerPid"] = None
                 worker["currentRunStartedAt"] = None
+                worker["currentRunId"] = None
                 worker["pendingWake"] = None
+                worker["launchQueuedAt"] = None
+                worker["steerRequested"] = False
                 worker["state"] = "killed"
+                # Drop any queued launch for this worker and its run payload so
+                # a killed worker cannot be relaunched by the ticker later.
+                queue = swarm.get("launchQueue")
+                if isinstance(queue, list):
+                    kept = []
+                    for item in queue:
+                        if isinstance(item, dict) and item.get("worker") == wname:
+                            rid = item.get("runId")
+                            if rid:
+                                try:
+                                    self.store.remove_run_payload(str(rid))
+                                except OSError:
+                                    pass
+                            continue
+                        kept.append(item)
+                    swarm["launchQueue"] = kept
                 released = release_all_for_worker(ensure_resource_state(swarm), worker["name"])
                 clear_worker_activity(ensure_resource_state(swarm), worker["name"])
                 cleanup = cleanup_workspace(worker)
