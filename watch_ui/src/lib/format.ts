@@ -66,10 +66,10 @@ export function fmtElapsed(iso?: string | null, nowMs: number = Date.now()): str
 
 /**
  * Cache-hit percentage from a worker usage object.
- * dsh parity formula: cacheReadTokens / (inputTokens + cacheReadTokens).
- * Retried steps intentionally omit cacheReadTokens (null/undefined); when
- * totalTokens is present derive cached tokens as total-input-output, otherwise
- * show "—" (unknown) instead of a misleading 0%. Returns "" when no denominator.
+ * dsh parity formula: cacheReadTokens / (inputTokens + cacheReadTokens + cacheWriteTokens).
+ * Retried steps intentionally omit cacheReadTokens/cacheWriteTokens; when
+ * totalTokens is present derive cached read as total-input-output-cacheWrite,
+ * otherwise show "—" (unknown) instead of a misleading 0%. Returns "" when no denominator.
  */
 export function fmtCacheHit(u?: UsageLike | null): string {
   if (!u) return "";
@@ -79,16 +79,18 @@ export function fmtCacheHit(u?: UsageLike | null): string {
     return Number.isFinite(n) ? n : null;
   };
   const input = Math.max(0, num(u.inputTokens) ?? 0);
+  const cacheWrite = Math.max(0, num(u.cacheWriteTokens) ?? 0);
   let cacheRead = num(u.cacheReadTokens);
-  if (cacheRead === null) {
-    const total = num(u.totalTokens);
-    if (total !== null && total > 0) {
-      const derived = total - input - Math.max(0, num(u.outputTokens) ?? 0);
-      if (derived >= 0) cacheRead = derived;
-    }
+  const total = num(u.totalTokens);
+  if (total !== null && total > 0) {
+    // Retried steps may zero out omitted cache buckets while totalTokens still
+    // includes cached prompt tokens; trust the larger derived cached count.
+    const derived = total - input - Math.max(0, num(u.outputTokens) ?? 0) - cacheWrite;
+    if (derived >= 0 && (cacheRead === null || derived > cacheRead)) cacheRead = derived;
   }
-  if (cacheRead === null) return input > 0 ? "—" : "";
-  const denom = input + cacheRead;
+  if (cacheRead !== null) cacheRead = Math.max(0, cacheRead);
+  if (cacheRead === null) return input > 0 || cacheWrite > 0 ? "—" : "";
+  const denom = input + cacheRead + cacheWrite;
   if (denom <= 0) return "";
   return `${Math.round((cacheRead / denom) * 100)}%`;
 }

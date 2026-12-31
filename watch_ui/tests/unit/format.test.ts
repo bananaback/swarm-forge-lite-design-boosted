@@ -65,7 +65,7 @@ describe("format helpers", () => {
     expect(fmtElapsed("bad-date", now)).toBe("");
   });
 
-  it("fmtCacheHit uses cacheRead/(input+cacheRead) and blanks missing denominators", () => {
+  it("fmtCacheHit uses cacheRead/(input+cacheRead+cacheWrite) and blanks missing denominators", () => {
     expect(fmtCacheHit({ inputTokens: 100, cacheReadTokens: 50 })).toBe("33%");
     expect(fmtCacheHit({ inputTokens: 100, cacheReadTokens: 100 })).toBe("50%");
     expect(fmtCacheHit({ inputTokens: 0, cacheReadTokens: 100 })).toBe("100%");
@@ -82,6 +82,15 @@ describe("format helpers", () => {
     expect(fmtCacheHit({ inputTokens: 100, cacheReadTokens: null })).toBe("—");
     expect(fmtCacheHit({ inputTokens: 0, cacheReadTokens: null })).toBe("");
     expect(fmtCacheHit({ inputTokens: 100, totalTokens: 80 })).toBe("—");
+    // dsh parity: cacheWriteTokens is part of the prompt denominator; derive read net of write.
+    expect(fmtCacheHit({ inputTokens: 100, cacheReadTokens: 100, cacheWriteTokens: 100 })).toBe("33%");
+    expect(fmtCacheHit({ inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 100 })).toBe("0%");
+    expect(fmtCacheHit({ inputTokens: 100, cacheWriteTokens: 100 })).toBe("—");
+    expect(fmtCacheHit({ inputTokens: 100, outputTokens: 20, totalTokens: 320, cacheWriteTokens: 100 })).toBe("33%");
+    // Retried steps zero dropped cache buckets while totalTokens still includes cached tokens.
+    expect(fmtCacheHit({ inputTokens: 4452, outputTokens: 1383, totalTokens: 397643, cacheReadTokens: 0, cacheWriteTokens: 0 })).toBe("99%");
+    expect(fmtCacheHit({ inputTokens: 100, outputTokens: 20, totalTokens: 120, cacheReadTokens: 0, cacheWriteTokens: 0 })).toBe("0%");
+    expect(fmtCacheHit({ inputTokens: 100, cacheReadTokens: 50, outputTokens: 10, totalTokens: 160 })).toBe("33%");
   });
 
   it("bytes formats B/KB/MB and blanks invalid input", () => {
