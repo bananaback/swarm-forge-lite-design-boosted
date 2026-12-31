@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -114,3 +115,58 @@ def test_finish_worker_turn_removes_previous_payload(tmp_path: Path) -> None:
     assert worker["currentRunId"] is None
     assert worker["runnerPid"] is None
     assert worker["lastFailure"] is None
+
+
+def test_record_worker_progress_ignores_settled_or_stale_run(tmp_path: Path) -> None:
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda *a: _dead_pid())
+    sid = mgr.active_swarm_id
+    mgr.add(name="w1", brief="own")
+    swarm = mgr._load_locked()
+    worker = swarm["workers"]["w1"]
+    worker.update({
+        "state": "waiting",
+        "runnerPid": None,
+        "currentRunId": None,
+        "stepCount": 7,
+        "lastTool": "read",
+        "lastActivityAt": "2026-01-01T00:00:00Z",
+    })
+    swarm["launchQueue"] = []
+    store.save_swarm(swarm)
+
+    # Late progress after the turn settled (waiting/stopped/killed) is ignored.
+    mgr.record_worker_progress(
+        swarm_id=sid,
+        worker_name="w1",
+        telemetry={"sessionId": "late-session", "step": 99, "lastTool": "bash",
+                   "usage": {"totalTokens": 999}, "events": [{"type": "thinking"}]},
+    )
+    worker = mgr._load_locked()["workers"]["w1"]
+    assert worker["stepCount"] == 7
+    assert worker["lastTool"] == "read"
+    assert worker["lastActivityAt"] == "2026-01-01T00:00:00Z"
+    assert worker.get("usage") is None
+
+    # Progress carrying a different runId than the worker's active run is ignored.
+    swarm = mgr._load_locked()
+    worker = swarm["workers"]["w1"]
+    worker.update({"state": "working", "runnerPid": os.getpid(), "currentRunId": "run-new",
+                   "stepCount": 7, "lastTool": "read"})
+    store.save_swarm(swarm)
+    mgr.record_worker_progress(
+        swarm_id=sid,
+        worker_name="w1",
+        telemetry={"runId": "run-old", "step": 42, "lastTool": "bash"},
+    )
+    worker = mgr._load_locked()["workers"]["w1"]
+    assert worker["stepCount"] == 7 and worker["lastTool"] == "read"
+
+    # Matching runId (or no runId) on a working worker still records progress.
+    mgr.record_worker_progress(
+        swarm_id=sid,
+        worker_name="w1",
+        telemetry={"runId": "run-new", "step": 12, "lastTool": "bash"},
+    )
+    worker = mgr._load_locked()["workers"]["w1"]
+    assert worker["stepCount"] == 12 and worker["lastTool"] == "bash"

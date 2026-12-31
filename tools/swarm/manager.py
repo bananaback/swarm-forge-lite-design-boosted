@@ -1595,7 +1595,16 @@ class SwarmManager:
             if not swarm:
                 return
             worker = swarm.get("workers", {}).get(worker_name)
-            if not worker or worker.get("state") == "killed":
+            # Defense-in-depth against late/stale progress callbacks: a progress
+            # snapshot may only update a worker that is still actively working.
+            # A callback that lands after finish_worker_turn settled the turn
+            # (state waiting/stopped/killed) or after a new run took over the
+            # worker (currentRunId mismatch) must never overwrite settled state.
+            if not worker or worker.get("state") != "working":
+                return
+            telemetry_run_id = telemetry.get("runId") if isinstance(telemetry, dict) else None
+            active_run_id = worker.get("currentRunId")
+            if telemetry_run_id is not None and active_run_id is not None and str(telemetry_run_id) != str(active_run_id):
                 return
             if telemetry.get("sessionId"):
                 worker["sessionId"] = telemetry["sessionId"]

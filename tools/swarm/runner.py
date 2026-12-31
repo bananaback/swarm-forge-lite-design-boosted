@@ -856,26 +856,63 @@ def run_dsh_turn(
             timeout_reason: list[str] = []
             last_activity = [time.monotonic()]
             started_at = last_activity[0]
-            last_progress_at = [0.0]
             attempt_stop = threading.Event()
+            progress_event = threading.Event()
+            progress_stop = threading.Event()
+            progress_lock = threading.Lock()
+            latest_progress: list[dict[str, Any] | None] = [None]
+            progress_force = [False]
             proc: subprocess.Popen[Any] | None = None
 
+            def _snapshot_for_progress() -> dict[str, Any]:
+                with state_lock:
+                    snapshot = dict(telemetry)
+                    snapshot["events"] = list(telemetry.get("events", []))
+                    snapshot["retries"] = list(retries_out)
+                    snapshot["attempts"] = attempts
+                return snapshot
+
             def _maybe_progress(force: bool = False) -> None:
+                # Reader threads only coalesce a snapshot + wake the dedicated
+                # progress worker. Slow on_progress work (dshstats/zstd scan,
+                # store lock, save_swarm) must never delay reading final/tail
+                # events from dsh stdout.
                 if on_progress is None or not attempt_active.is_set():
                     return
-                now_m = time.monotonic()
-                if not force and (now_m - last_progress_at[0]) < PROGRESS_THROTTLE_S:
-                    return
-                last_progress_at[0] = now_m
-                try:
-                    with state_lock:
-                        snapshot = dict(telemetry)
-                        snapshot["events"] = list(telemetry.get("events", []))
-                        snapshot["retries"] = list(retries_out)
-                        snapshot["attempts"] = attempts
-                    on_progress(snapshot)
-                except Exception:  # noqa: BLE001
-                    pass
+                with progress_lock:
+                    latest_progress[0] = _snapshot_for_progress()
+                    if force:
+                        progress_force[0] = True
+                progress_event.set()
+
+            def _progress_worker() -> None:
+                last_sent = 0.0
+                while not progress_stop.is_set():
+                    progress_event.wait(0.05)
+                    progress_event.clear()
+                    with progress_lock:
+                        snap = latest_progress[0]
+                        force = progress_force[0]
+                        progress_force[0] = False
+                    if snap is None:
+                        continue
+                    now_m = time.monotonic()
+                    wait_for = 0.0 if force else max(0.0, PROGRESS_THROTTLE_S - (now_m - last_sent))
+                    if wait_for > 0 and progress_stop.wait(wait_for):
+                        break
+                    with progress_lock:
+                        snap = latest_progress[0]
+                        force = progress_force[0]
+                        progress_force[0] = False
+                    if snap is None or not attempt_active.is_set():
+                        continue
+                    last_sent = time.monotonic()
+                    if not attempt_active.is_set():
+                        break
+                    try:
+                        on_progress(snap)
+                    except Exception:  # noqa: BLE001
+                        pass
 
             try:
                 try:
@@ -989,8 +1026,6 @@ def run_dsh_turn(
                                 str(event.get("message") or event.get("error") or "")
                             ):
                                 continue
-                            if not attempt_active.is_set():
-                                continue
                             with state_lock:
                                 apply_json_event(telemetry, event)
                             if attempt_active.is_set():
@@ -1036,10 +1071,12 @@ def run_dsh_turn(
                 out_t = threading.Thread(target=_read_stdout, daemon=True)
                 err_t = threading.Thread(target=_read_stderr, daemon=True)
                 in_t = threading.Thread(target=_write_stdin, daemon=True)
+                prog_t = threading.Thread(target=_progress_worker, daemon=True)
                 watcher.start()
                 out_t.start()
                 err_t.start()
                 in_t.start()
+                prog_t.start()
 
                 exit_code: int | None = None
                 while exit_code is None:
@@ -1058,15 +1095,18 @@ def run_dsh_turn(
                                 _kill_process_tree(proc, grace_s=0.0)
                                 exit_code = proc.poll()
                 attempt_stop.set()
-                out_t.join(timeout=2.0)
-                err_t.join(timeout=2.0)
+                out_t.join(timeout=3.0)
+                err_t.join(timeout=3.0)
                 watcher.join(timeout=1.0)
                 in_t.join(timeout=1.0)
+                _maybe_progress(force=True)
+                progress_stop.set()
+                progress_event.set()
+                prog_t.join(timeout=0.5)
                 attempt_active.clear()
                 _close_pipe(proc.stdin)
                 _close_pipe(proc.stdout)
                 _close_pipe(proc.stderr)
-                _maybe_progress(force=True)
 
                 telemetry["attempts"] = attempts
                 telemetry["signal"] = signal_state["signal"]
@@ -1126,6 +1166,12 @@ def run_dsh_turn(
                     }
             finally:
                 attempt_stop.set()
+                try:
+                    progress_stop.set()
+                    progress_event.set()
+                    prog_t.join(timeout=0.3)
+                except (NameError, UnboundLocalError):
+                    pass
                 try:
                     attempt_active.clear()
                 except NameError:
@@ -1433,12 +1479,33 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
 
             log_path = store.worker_log_path(args.swarm, args.worker)
 
-            def _on_progress(snapshot: dict[str, Any]) -> None:
+            def _on_progress(snapshot: dict[str, Any], _run_id: str = current_run_id) -> None:
                 _attach_dsh_stats(snapshot)
+                # Progress callbacks run on a daemon worker thread and can
+                # finish after this turn (or a fast selfNext turn) has already
+                # settled. Only record while this exact runner/run still owns
+                # the worker in the working state.
+                try:
+                    with store.locked():
+                        current_swarm = store.load_swarm(args.swarm, normalize=False)
+                        current_worker = (current_swarm or {}).get("workers", {}).get(args.worker)
+                        if (
+                            not current_worker
+                            or current_worker.get("state") != "working"
+                            or current_worker.get("runnerPid") != os.getpid()
+                        ):
+                            return
+                        active_run = current_worker.get("currentRunId")
+                        if active_run is not None and active_run != _run_id:
+                            return
+                except Exception:  # noqa: BLE001
+                    return
+                progress_payload = dict(snapshot)
+                progress_payload["runId"] = _run_id
                 mgr.record_worker_progress(
                     swarm_id=args.swarm,
                     worker_name=args.worker,
-                    telemetry=snapshot,
+                    telemetry=progress_payload,
                 )
 
             result = run_dsh_turn(

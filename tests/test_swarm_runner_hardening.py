@@ -784,3 +784,122 @@ def test_inherited_pipe_grandchild_does_not_stall_runner(tmp_path: Path) -> None
     elapsed = time.monotonic() - t0
     assert res["ok"] is True
     assert elapsed < 3.0, f"runner stalled on inherited pipe for {elapsed:.2f}s"
+
+
+def test_fast_exit_final_line_is_not_lost_by_reader_stop(tmp_path: Path) -> None:
+    """Fast child writes session+final and exits immediately; drain must not drop final."""
+    fake = _fake_dsh(tmp_path, "fast_final.py", """
+        import json, sys
+        sys.stdin.read()
+        print(json.dumps({"type": "session", "sessionId": "ses-fast"}), flush=True)
+        print(json.dumps({"type": "final", "sessionId": "ses-fast",
+                          "reason": {"kind": "completed"}, "text": "x" * 2000}), flush=True)
+        sys.exit(0)
+    """)
+    for i in range(15):
+        res = _run(tmp_path, fake, max_retries=0, turn_timeout_s=5.0)
+        assert res["ok"] is True, (i, res.get("error"))
+        assert res["telemetry"]["finalSeen"] is True
+        assert res["telemetry"]["finalText"] == "x" * 2000
+        assert res["exitCode"] == 0
+
+
+def test_slow_progress_callback_does_not_drop_final_events(tmp_path: Path) -> None:
+    fake = _fake_dsh(tmp_path, "slow_progress_dsh.py", """
+        import json, sys, time
+        sys.stdin.read()
+        def emit(obj):
+            print(json.dumps(obj), flush=True)
+        emit({"type": "session", "sessionId": "ses-slow"})
+        emit({"type": "status", "phase": "turn_start", "turn": 1})
+        emit({"type": "status", "phase": "step_start", "turn": 1, "step": 1})
+        emit({"type": "tool_call", "callId": "c1", "tool": "bash", "input": {"command": "true"}})
+        emit({"type": "tool_result", "callId": "c1", "status": "completed", "result": "ok"})
+        time.sleep(1.7)
+        emit({"type": "thinking", "text": "late reasoning"})
+        emit({"type": "status", "phase": "step_end", "turn": 1, "step": 1})
+        emit({"type": "text", "text": "slow-progress-done"})
+        emit({"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}})
+        emit({"type": "final", "sessionId": "ses-slow", "reason": {"kind": "completed"}, "text": "slow-progress-done"})
+    """)
+    calls: list[dict] = []
+
+    def slow_progress(snapshot: dict) -> None:
+        calls.append(snapshot)
+        time.sleep(3.0)
+
+    t0 = time.monotonic()
+    res = _run(tmp_path, fake, on_progress=slow_progress, turn_timeout_s=12.0, max_retries=0)
+    elapsed = time.monotonic() - t0
+    assert res["ok"] is True, res
+    assert res["telemetry"]["finalSeen"] is True
+    assert res["telemetry"]["finalText"] == "slow-progress-done"
+    assert calls, "progress callback should have been scheduled"
+    assert elapsed < 4.0, f"runner waited on slow progress callback ({elapsed:.2f}s)"
+
+
+def test_manager_record_progress_ignores_stale_callbacks(tmp_path: Path) -> None:
+    """Late progress snapshots must not overwrite settled/next-run worker state."""
+    store = SwarmStore(tmp_path / "swarm")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Stale Progress Test", cwd=str(tmp_path))
+    mgr.add(name="w1", brief="stale progress test")
+    sid = mgr.active_swarm_id
+    with store.locked():
+        swarm = store.load_swarm(sid, normalize=False)
+        worker = swarm["workers"]["w1"]
+        worker.update({
+            "state": "working", "runnerPid": os.getpid(), "currentRunId": "run-2",
+            "sessionId": "ses-current", "recentEvents": [{"type": "text", "text": "current"}],
+            "dshStats": {"ttftMs": 10}, "ttftMs": 10, "tokPerSec": 20,
+            "usage": {"inputTokens": 5}, "lastTool": "read",
+        })
+        store.save_swarm(swarm)
+
+    # Matching run id while working is accepted (positive control).
+    mgr.record_worker_progress(
+        swarm_id=sid, worker_name="w1",
+        telemetry={"runId": "run-2", "sessionId": "ses-current", "events": [{"type": "text", "text": "ok"}],
+                   "dshStats": {"ttftMs": 11}, "ttftMs": 11, "tokPerSec": 21,
+                   "usage": {"inputTokens": 6}, "lastTool": "edit"},
+    )
+    worker = store.load_swarm(sid, normalize=False)["workers"]["w1"]
+    assert worker["recentEvents"] == [{"type": "text", "text": "ok"}]
+    assert worker["ttftMs"] == 11 and worker["tokPerSec"] == 21
+
+    # Stale run id (previous run callback) is ignored while a new run owns the worker.
+    mgr.record_worker_progress(
+        swarm_id=sid, worker_name="w1",
+        telemetry={"runId": "run-1", "sessionId": "ses-stale", "events": [{"type": "final", "text": "stale"}],
+                   "dshStats": {"ttftMs": 999}, "ttftMs": 999, "tokPerSec": 777,
+                   "usage": {"inputTokens": 999}, "lastTool": "stale-tool"},
+    )
+    worker = store.load_swarm(sid, normalize=False)["workers"]["w1"]
+    assert worker["sessionId"] == "ses-current"
+    assert worker["recentEvents"] == [{"type": "text", "text": "ok"}]
+    assert worker["dshStats"] == {"ttftMs": 11} and worker["ttftMs"] == 11
+    assert worker["tokPerSec"] == 21 and worker["usage"] == {"inputTokens": 6}
+    assert worker["lastTool"] == "edit"
+
+    # After finish_worker_turn settles the worker, a late callback (even with the
+    # last run id) must not overwrite settled fields.
+    mgr.finish_worker_turn(
+        swarm_id=sid, worker_name="w1",
+        result={"ok": True, "telemetry": {"sessionId": "ses-current", "finalText": "done"}},
+        incoming_hop=0, post_channel="main",
+    )
+    worker = store.load_swarm(sid, normalize=False)["workers"]["w1"]
+    assert worker["state"] == "waiting" and worker["runnerPid"] is None
+    before = dict(worker)
+    mgr.record_worker_progress(
+        swarm_id=sid, worker_name="w1",
+        telemetry={"runId": "run-2", "sessionId": "ses-late", "events": [{"type": "final", "text": "late"}],
+                   "dshStats": {"ttftMs": 888}, "ttftMs": 888, "tokPerSec": 666,
+                   "usage": {"inputTokens": 888}, "lastTool": "late-tool"},
+    )
+    worker = store.load_swarm(sid, normalize=False)["workers"]["w1"]
+    assert worker["sessionId"] == before["sessionId"] == "ses-current"
+    assert worker["recentEvents"] == before["recentEvents"]
+    assert worker["dshStats"] == before["dshStats"]
+    assert worker["ttftMs"] == before["ttftMs"] and worker["tokPerSec"] == before["tokPerSec"]
+    assert worker["usage"] == before["usage"] and worker["lastTool"] == before["lastTool"]
