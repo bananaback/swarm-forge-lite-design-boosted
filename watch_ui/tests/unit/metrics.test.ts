@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MetricsPanel, smoothPath } from "../../src/components/metrics/MetricsPanel";
+import { MetricsPanel, orderWorkers, smoothPath } from "../../src/components/metrics/MetricsPanel";
 import { makeWorker } from "./helpers";
 
 describe("MetricsPanel", () => {
@@ -34,5 +34,20 @@ describe("MetricsPanel", () => {
     expect((html.match(/class="mc"/g) ?? []).length).toBe(1);
     expect((html.match(/class="mr"/g) ?? []).length).toBe(3);
     expect((html.match(/<svg/g) ?? []).length).toBe(3);
+  });
+});
+
+describe("metrics ordering", () => {
+  it("starts active first by recency and keeps existing slots stable", () => {
+    const w = (name: string, state: string, lastSeenSeq = 0) =>
+      makeWorker(name, { state, lastSeenSeq, currentRunStartedAt: lastSeenSeq ? new Date(lastSeenSeq * 1000).toISOString() : null });
+    const initial = [w("zed", "waiting", 1), w("amy", "waiting", 9), w("bob", "working", 5)];
+    expect(orderWorkers(initial, [])).toEqual(["bob", "amy", "zed"]);
+    // Metric/recency updates do not reorder existing slots.
+    const tick = [w("bob", "working", 99), w("zed", "waiting", 50), w("amy", "waiting", 2)];
+    expect(orderWorkers(tick, ["bob", "amy", "zed"])).toEqual(["bob", "amy", "zed"]);
+    // Newly active worker joins active block without disturbing existing active order.
+    const cActive = [w("bob", "working", 99), w("zed", "working", 50), w("amy", "waiting", 2)];
+    expect(orderWorkers(cActive, ["bob", "amy", "zed"])).toEqual(["bob", "zed", "amy"]);
   });
 });

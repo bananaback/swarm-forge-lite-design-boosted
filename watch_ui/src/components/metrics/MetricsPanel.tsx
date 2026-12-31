@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { WorkerInfo } from "../../types";
 import "./metrics.css";
 
@@ -82,8 +82,39 @@ function age(ts: number): string {
   return s < 60 ? `-${s}s` : s < 3600 ? `-${Math.round(s / 60)}m` : `-${Math.round(s / 3600)}h`;
 }
 
+export function orderWorkers(workers: WorkerInfo[], prev: string[]): string[] {
+  const byName = new Map(workers.map((w) => [w.name, w]));
+  const active = new Set(workers.filter((w) => w.state === "working").map((w) => w.name));
+  const known = prev.filter((n) => byName.has(n));
+  if (!known.length) {
+    const rec = (w: WorkerInfo): number =>
+      (Date.parse(w.currentRunStartedAt || "") || 0) + (Number(w.lastSeenSeq) || 0) * 1000;
+    return [...workers]
+      .sort((a, b) => {
+        const aa = active.has(a.name) ? 0 : 1;
+        const bb = active.has(b.name) ? 0 : 1;
+        return aa - bb || rec(b) - rec(a) || a.name.localeCompare(b.name);
+      })
+      .map((w) => w.name);
+  }
+  const knownSet = new Set(known);
+  const fresh = workers.filter((w) => !knownSet.has(w.name));
+  const freshActive = fresh.filter((w) => active.has(w.name)).map((w) => w.name);
+  const freshInactive = fresh
+    .filter((w) => !active.has(w.name))
+    .map((w) => w.name)
+    .sort();
+  return [
+    ...known.filter((n) => active.has(n)),
+    ...freshActive,
+    ...known.filter((n) => !active.has(n)),
+    ...freshInactive,
+  ];
+}
+
 export function MetricsPanel({ workers }: MetricsPanelProps) {
   const [hist, setHist] = useState<Record<string, Sample[]>>({});
+  const order = useRef<string[]>([]);
   useEffect(() => {
     let alive = 1;
     const load = (): void => {
@@ -103,6 +134,10 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
   }, []);
 
   const list = workers.filter((w) => w.state !== "killed");
+  const byName = new Map(list.map((w) => [w.name, w]));
+  const names = orderWorkers(list, order.current);
+  order.current = names;
+  const sorted = names.map((n) => byName.get(n)).filter((w): w is WorkerInfo => !!w);
   const rows = ["", "ms", "%"];
 
   return (
@@ -111,7 +146,7 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
         <b>Metrics</b>
       </div>
       <div className="mg">
-        {list.map((w) => {
+        {sorted.map((w) => {
           const s = hist[w.name] ?? [];
           const last = s[s.length - 1];
           return (

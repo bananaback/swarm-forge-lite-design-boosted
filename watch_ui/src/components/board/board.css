@@ -320,7 +320,7 @@
 }
 .compose-row {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 6px;
 }
 .compose-input-wrap {
@@ -397,12 +397,12 @@
   display: flex;
   align-items: center;
   flex-shrink: 0;
-  padding-bottom: 1px;
 }
 .compose-input-shell .emoji-btn {
   position: absolute;
   right: 4px;
-  bottom: 3px;
+  top: 50%;
+  transform: translateY(-50%);
   z-index: 2;
   width: 28px;
   height: 28px;
