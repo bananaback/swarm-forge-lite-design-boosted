@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useLayoutEffect, useRef } from "react";
 import type { WorkerEvent } from "../../types";
 import { fmtTime } from "../../lib/format";
 
@@ -90,6 +90,18 @@ export const EventCard = memo(
     const type = e.type || "event";
     const kind = eventKind(e);
     const txt = eventText(e);
+    const preRef = useRef<HTMLPreElement | null>(null);
+    const autoBottom =
+      type === "assistant_delta" ||
+      type === "reasoning_delta" ||
+      type === "thinking" ||
+      type === "text" ||
+      type === "final";
+    useLayoutEffect(() => {
+      if (!autoBottom) return;
+      const el = preRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }, [autoBottom, txt]);
     const borderColor =
       type === "final" || type === "tool_result"
         ? "var(--done-green, #22c55e)"
@@ -103,7 +115,7 @@ export const EventCard = memo(
           <span className="ev-kind">{kind}</span>
           <span className="mono">{stamp}</span>
         </div>
-        {txt ? <pre>{txt}</pre> : null}
+        {txt ? <pre ref={preRef}>{txt}</pre> : null}
       </div>
     );
   },
