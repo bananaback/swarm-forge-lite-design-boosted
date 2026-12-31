@@ -144,12 +144,8 @@ hr {
 }
 
 /* ---- shared utility classes ---- */
-.muted { color: var(--text-2); }
-.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
-.col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .spacer { flex: 1 1 auto; min-width: 0; }
-.hidden { display: none !important; }
 
 /* ---- shared buttons ---- */
 .btn {
@@ -205,19 +201,9 @@ hr {
   font-size: var(--fs-xs);
   border-radius: var(--radius-sm);
 }
-.btn.icon {
-  padding: 4px 6px;
-  min-width: 26px;
-}
-.btn.active {
-  color: var(--text);
-  background: var(--surface-hover);
-  border-color: var(--border-hi);
-}
 
-/* ---- shared badge / pill / empty state ---- */
-.badge,
-.pill {
+/* ---- shared badge / empty state ---- */
+.badge {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -230,26 +216,22 @@ hr {
   line-height: 1.5;
   white-space: nowrap;
 }
-.badge.ok,
-.pill.ok {
+.badge.ok {
   color: var(--done-green);
   background: var(--ok-soft);
   border-color: var(--ok-border);
 }
-.badge.warn,
-.pill.warn {
+.badge.warn {
   color: var(--warn);
   background: var(--warn-soft);
   border-color: var(--warn-border);
 }
-.badge.err,
-.pill.err {
+.badge.err {
   color: var(--err-red);
   background: var(--err-soft);
   border-color: var(--err-border);
 }
-.badge.accent,
-.pill.accent {
+.badge.accent {
   color: var(--accent);
   background: var(--accent-soft);
   border-color: var(--accent-border);

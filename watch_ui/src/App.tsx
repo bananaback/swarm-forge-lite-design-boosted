@@ -36,6 +36,9 @@ import type { PostAttachment, PostResponse, PromptResponse } from "./types";
 const ProvidersModelsPanel = lazy(() =>
   import("./components/models/ProvidersModelsPanel").then((m) => ({ default: m.ProvidersModelsPanel })),
 );
+const MetricsPanel = lazy(() =>
+  import("./components/metrics/MetricsPanel").then((m) => ({ default: m.MetricsPanel })),
+);
 
 
 const RIGHT_WIDTH_KEY = "swarm-right-pane-width";
@@ -89,6 +92,7 @@ export function App() {
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => readStoredBool(SIDEBAR_KEY, false));
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
   const [rightWidth, setRightWidth] = useState(() =>
     clampRightWidth(readStoredNumber(RIGHT_WIDTH_KEY, DEFAULT_RIGHT_WIDTH)),
   );
@@ -282,6 +286,10 @@ export function App() {
     setModelsOpen(false);
   }, []);
 
+  const handleOpenMetrics = useCallback(() => {
+    setMetricsOpen((v) => !v);
+  }, []);
+
   const handleWidthChange = useCallback((width: number) => {
     setRightWidth(clampRightWidth(width));
   }, []);
@@ -406,9 +414,17 @@ export function App() {
         files: filesNode,
       }}
       />
+      <button className="metrics-fab board-tool-btn" onClick={handleOpenMetrics}>
+        📈 Metrics
+      </button>
       {modelsOpen ? (
         <Suspense fallback={null}>
           <ProvidersModelsPanel open={modelsOpen} onClose={handleCloseModels} />
+        </Suspense>
+      ) : null}
+      {metricsOpen ? (
+        <Suspense fallback={null}>
+          <MetricsPanel workers={workers} onClose={handleOpenMetrics} />
         </Suspense>
       ) : null}
     </>

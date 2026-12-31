@@ -367,3 +367,4 @@
     max-height: 8vh;
   }
 }
+.metrics-fab{position:fixed;right:12px;bottom:12px;z-index:210;height:30px;border-radius:999px;box-shadow:0 4px 14px #0007}
