@@ -365,7 +365,32 @@ def _iter_fd_lines(fd: int, stop_event: threading.Event) -> Iterable[str]:
         while b"\n" in buffer:
             line_bytes, buffer = buffer.split(b"\n", 1)
             yield line_bytes.decode("utf-8", errors="replace")
-    if buffer and not stop_event.is_set():
+    # Child exited / stop requested: drain any already-buffered readable data
+    # (e.g. a fast final line still in the pipe) without blocking on descendants
+    # that inherited the write end.
+    if stop_event.is_set():
+        drained = 0
+        while drained < 1_048_576:
+            try:
+                readable, _, _ = select.select([fd], [], [], 0)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                break
+            try:
+                chunk = os.read(fd, 65536)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            drained += len(chunk)
+            buffer += chunk
+            while b"\n" in buffer:
+                line_bytes, buffer = buffer.split(b"\n", 1)
+                yield line_bytes.decode("utf-8", errors="replace")
+    if buffer:
         yield buffer.decode("utf-8", errors="replace")
 
 
