@@ -1,6 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ATTACHMENT_MEDIA_TYPES,
   uploadAttachment,
   validateAttachmentBatch,
 } from "../../api/client";
@@ -78,7 +77,6 @@ export const Composer = memo(function Composer({
   onSend,
 }: ComposerProps) {
   const [text, setText] = useState("");
-  const [channel, setChannel] = useState(defaultChannel);
   const [hint, setHint] = useState("");
   const [hintErr, setHintErr] = useState(false);
   const [sending, setSending] = useState(false);
@@ -94,7 +92,6 @@ export const Composer = memo(function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
   const emojiBtnRef = useRef<HTMLButtonElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mentionCtxRef = useRef<MentionContext | null>(null);
@@ -109,18 +106,6 @@ export const Composer = memo(function Composer({
   attachmentsRef.current = attachments;
 
   const channelNames = useMemo(() => (channels || []).map((c) => c.name), [channels]);
-
-  useEffect(() => {
-    setChannel((prev) => {
-      if (activeChannel && activeChannel !== "*" && channelNames.includes(activeChannel)) {
-        return activeChannel;
-      }
-      if (channelNames.includes(prev)) return prev;
-      return channelNames.includes(defaultChannel)
-        ? defaultChannel
-        : channelNames[0] || defaultChannel || "main";
-    });
-  }, [activeChannel, channelNames, defaultChannel]);
 
   useEffect(() => {
     const ta = textareaRef.current;
@@ -439,7 +424,12 @@ export const Composer = memo(function Composer({
       );
       return;
     }
-    const ch = channel || defaultChannel || channelNames[0] || "main";
+    const ch =
+      activeChannel && activeChannel !== "*" && channelNames.includes(activeChannel)
+        ? activeChannel
+        : channelNames.includes(defaultChannel)
+          ? defaultChannel
+          : channelNames[0] || defaultChannel || "main";
     const outgoing = neutralizeUnconfirmedMentions(value, confirmedTagsRef.current);
     setSending(true);
     setComposeHint("sending…", false, 0);
@@ -457,7 +447,6 @@ export const Composer = memo(function Composer({
       }
       attachmentsRef.current = [];
       setAttachments([]);
-      if (fileInputRef.current) fileInputRef.current.value = "";
       confirmedTagsRef.current = [];
       setConfirmedTags([]);
       closeMention();
@@ -477,7 +466,7 @@ export const Composer = memo(function Composer({
     } finally {
       setSending(false);
     }
-  }, [attachments, channel, channelNames, closeMention, defaultChannel, onSend, sending, setComposeHint, text]);
+  }, [activeChannel, attachments, channelNames, closeMention, defaultChannel, onSend, sending, setComposeHint, text]);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.nativeEvent.isComposing) return;
@@ -668,54 +657,21 @@ export const Composer = memo(function Composer({
                 }, 120);
               }}
             />
+            <button
+              ref={emojiBtnRef}
+              className="emoji-btn"
+              type="button"
+              title="Insert emoji"
+              aria-label="Insert emoji"
+              aria-expanded={emojiOpen}
+              onClick={() => setEmojiOpen((v) => !v)}
+            >
+              😀
+            </button>
           </div>
           {hint ? <div className={`compose-hint${hintErr ? " err" : ""}`}>{hint}</div> : null}
         </div>
         <div className="compose-actions">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept={ATTACHMENT_MEDIA_TYPES.join(",")}
-            multiple
-            hidden
-            onChange={(e) => {
-              const picked = e.target.files ? Array.from(e.target.files) : [];
-              e.target.value = "";
-              addFiles(picked);
-            }}
-          />
-          <select
-            className="compose-channel"
-            aria-label="Channel"
-            value={channel}
-            onChange={(e) => setChannel(e.target.value)}
-          >
-            {channelNames.map((name) => (
-              <option key={name} value={name}>
-                #{name}
-              </option>
-            ))}
-          </select>
-          <button
-            className="attach-btn"
-            type="button"
-            title="Attach images"
-            aria-label="Attach images"
-            disabled={sending}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            📎
-          </button>
-          <button
-            ref={emojiBtnRef}
-            className="emoji-btn"
-            type="button"
-            title="Insert emoji"
-            aria-expanded={emojiOpen}
-            onClick={() => setEmojiOpen((v) => !v)}
-          >
-            😀
-          </button>
           <button
             className="compose-send"
             type="submit"

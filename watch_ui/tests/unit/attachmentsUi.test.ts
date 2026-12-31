@@ -129,8 +129,8 @@ describe("uploadAttachment", () => {
   });
 });
 
-describe("Composer attachment controls", () => {
-  it("renders the hidden image picker and attach button without disturbing existing controls", () => {
+describe("Composer compact controls", () => {
+  it("has no channel select or attach picker; emoji sits inside the input shell", () => {
     const html = renderToStaticMarkup(
       createElement(Composer, {
         channels: [makeChannel("main")],
@@ -141,13 +141,17 @@ describe("Composer attachment controls", () => {
         onSend: async () => ({ ok: true }),
       }),
     );
-    expect(html).toContain('type="file"');
-    expect(html).toContain('accept="image/png,image/jpeg,image/webp,image/gif"');
-    expect(html).toContain("multiple");
-    expect(html).toContain("hidden");
-    expect(html).toContain('aria-label="Attach images"');
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain('type="file"');
+    expect(html).not.toContain("Attach images");
+    expect(html).not.toContain("compose-channel");
     expect(html).toContain("textarea");
-    expect(html).toMatch(/emoji/i);
+    const shell = html.indexOf('class="compose-input-shell"');
+    const emoji = html.indexOf('aria-label="Insert emoji"');
+    const actions = html.indexOf('class="compose-actions"');
+    expect(shell).toBeGreaterThanOrEqual(0);
+    expect(emoji).toBeGreaterThan(shell);
+    expect(emoji).toBeLessThan(actions);
     expect(html).toMatch(/send/i);
   });
 });

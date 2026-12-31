@@ -66,7 +66,7 @@ describe("component SSR render (hooks + props sanity)", () => {
     expect(after).toContain("SSR-STREAM-EVENT-77");
   });
 
-  it("Composer renders channel select, textarea, send and emoji controls", () => {
+  it("Composer renders compact chat box with embedded emoji and send only", () => {
     const channels: ChannelInfo[] = [makeChannel("main"), makeChannel("wave15")];
     const workers = [makeWorker("vera"), makeWorker("orion")];
     const html = renderToStaticMarkup(
@@ -80,9 +80,16 @@ describe("component SSR render (hooks + props sanity)", () => {
       }),
     );
     expect(html).toContain("textarea");
-    expect(html).toContain("main");
-    expect(html).toContain("wave15");
-    expect(html).toMatch(/emoji/i);
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain("compose-channel");
+    expect(html).not.toContain("Attach images");
+    expect(html).toContain('aria-label="Insert emoji"');
+    const shell = html.indexOf('class="compose-input-shell"');
+    const emoji = html.indexOf('aria-label="Insert emoji"');
+    const actions = html.indexOf('class="compose-actions"');
+    expect(shell).toBeGreaterThanOrEqual(0);
+    expect(emoji).toBeGreaterThan(shell);
+    expect(emoji).toBeLessThan(actions);
     expect(html).toMatch(/send/i);
   });
 
