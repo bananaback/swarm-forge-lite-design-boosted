@@ -2,6 +2,7 @@
 // No secrets are ever handled here: only apiKeyEnv reference names.
 
 import type {
+  ModelInputModality,
   ModelsCatalogResponse,
   OverlayProviderConfig,
   ProviderCatalogEntry,
@@ -14,6 +15,8 @@ export interface DraftModel {
   contextWindow: string;
   maxTokens: string;
   efforts: string;
+  /** Optional dsh input modalities; omitted preserves profile inheritance. */
+  input?: ModelInputModality[];
 }
 
 export interface ProviderDraft {
@@ -37,6 +40,38 @@ export const MAX_PROVIDERS = 64;
 export const MAX_MODELS_PER_PROVIDER = 128;
 export const MAX_MODEL_ID_LEN = 128;
 export const MAX_URL_LEN = 500;
+export const MODEL_INPUT_MODALITIES: readonly ModelInputModality[] = ["text", "image"];
+
+/** Normalize a dsh `input` modalities list; returns undefined when absent/invalid. */
+export function normalizeModelInput(raw: unknown): ModelInputModality[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ModelInputModality[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const normalized = item.trim().toLowerCase();
+    if ((normalized === "text" || normalized === "image") && !out.includes(normalized)) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+/** True when a model explicitly declares image/vision input. */
+export function modelHasVision(input: unknown): boolean {
+  return Array.isArray(input) && input.includes("image");
+}
+
+/** Toggle vision support using dsh pi-ai semantics: `[text]` <-> `[text,image]`. */
+export function toggleVisionInput(input: unknown, enabled: boolean): ModelInputModality[] {
+  const current = normalizeModelInput(input) ?? [];
+  const rest: ModelInputModality[] = current.filter((m) => m !== "image");
+  if (enabled) {
+    if (rest.length === 0) rest.push("text");
+    rest.push("image");
+    return rest;
+  }
+  return rest.length > 0 ? rest : ["text"];
+}
 
 export function emptyProviderDraft(id = ""): ProviderDraft {
   return {
@@ -46,7 +81,7 @@ export function emptyProviderDraft(id = ""): ProviderDraft {
     baseURL: "",
     apiKeyEnv: "",
     reasoning: "",
-    models: [{ id: "", name: "", contextWindow: "", maxTokens: "", efforts: "low,high" }],
+    models: [{ id: "", name: "", contextWindow: "", maxTokens: "", efforts: "low,high", input: ["text"] }],
   };
 }
 
@@ -76,6 +111,10 @@ export function providerToDraft(
           ? ""
           : String(model.maxTokens),
       efforts: Array.isArray(model.efforts) ? model.efforts.join(",") : "",
+      ...(() => {
+        const input = normalizeModelInput((model as ProviderModelEntry).input);
+        return input !== undefined && input.length > 0 ? { input } : {};
+      })(),
     })),
   };
 }
@@ -171,6 +210,22 @@ export function validateProviderDraft(
         errors.push(`Model ${mid}: invalid effort "${effort.slice(0, 32)}"`);
       }
     }
+    if (model.input !== undefined) {
+      if (!Array.isArray(model.input) || model.input.length === 0) {
+        errors.push(`Model ${mid}: input must list at least one of text/image`);
+      } else {
+        for (const item of model.input) {
+          if (typeof item !== "string" || !item.trim()) {
+            errors.push(`Model ${mid}: input entries must be text or image`);
+            continue;
+          }
+          const normalized = item.trim().toLowerCase();
+          if (normalized !== "text" && normalized !== "image") {
+            errors.push(`Model ${mid}: unsupported input modality "${item.slice(0, 32)}"`);
+          }
+        }
+      }
+    }
   }
   return errors;
 }
@@ -197,6 +252,10 @@ export function draftToOverlay(draft: ProviderDraft): OverlayProviderConfig {
     if (typeof maxTokens === "number") entry.maxTokens = maxTokens;
     const efforts = parseEfforts(model.efforts);
     if (efforts.length > 0) entry.efforts = efforts;
+    if (model.input !== undefined) {
+      const input = normalizeModelInput(model.input);
+      if (input !== undefined && input.length > 0) entry.input = input;
+    }
     return entry;
   });
   return out;

@@ -13,6 +13,7 @@ import type {
   ChannelInfo,
   OperatorInfo,
   Post,
+  PostAttachment,
   PostResponse,
   PromptResponse,
   WorkerInfo,
@@ -36,7 +37,7 @@ export interface TaskboardProps {
   rightOpen: boolean;
   rightTab: "stream" | "files";
   onOpenTab: (tab: "stream" | "files") => void;
-  onSendPost: (channel: string, text: string) => Promise<PostResponse>;
+  onSendPost: (channel: string, text: string, attachments?: PostAttachment[]) => Promise<PostResponse>;
   onFetchPrompt: (worker: string, password: string) => Promise<PromptResponse>;
 }
 

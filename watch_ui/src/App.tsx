@@ -31,7 +31,7 @@ import {
   selectWorkers,
   watchStore,
 } from "./state/watchStore";
-import type { PostResponse, PromptResponse } from "./types";
+import type { PostAttachment, PostResponse, PromptResponse } from "./types";
 
 const ProvidersModelsPanel = lazy(() =>
   import("./components/models/ProvidersModelsPanel").then((m) => ({ default: m.ProvidersModelsPanel })),
@@ -286,11 +286,19 @@ export function App() {
     setRightWidth(clampRightWidth(width));
   }, []);
 
-  const handleSendPost = useCallback(async (channel: string, text: string): Promise<PostResponse> => {
+  const handleSendPost = useCallback(
+    async (channel: string, text: string, attachments?: PostAttachment[]): Promise<PostResponse> => {
     const state = watchStore.getState();
     const epoch = state.epoch;
     const swarm = state.swarms?.activeSwarmId ?? state.swarmId ?? undefined;
-    const res = await sendPost({ swarm, channel, text });
+    const res = await sendPost({
+      swarm,
+      channel,
+      text,
+      ...(attachments?.length
+        ? { attachments: attachments.map((a) => ({ id: a.id, filename: a.filename })) }
+        : {}),
+    });
     // Drop a send response that lands after a swarm switch/reset: its seq
     // belongs to the old swarm and must not be appended into the new board.
     if (res && res.ok && res.post && watchStore.getEpoch() === epoch) {
@@ -304,7 +312,9 @@ export function App() {
       );
     }
     return res;
-  }, []);
+  },
+    [],
+  );
 
   const handleFetchPrompt = useCallback(
     async (worker: string, password: string): Promise<PromptResponse> => {

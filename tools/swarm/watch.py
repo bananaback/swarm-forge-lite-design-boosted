@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import select
 import signal
 import socket
@@ -330,6 +331,124 @@ _GZIP_ASSET_EXTS = {".js", ".mjs", ".css", ".html", ".json", ".map", ".svg", ".t
 # (resolved path, mtime_ns, size) -> gzip bytes; bounded so hot reloads do not grow memory.
 _ASSET_GZIP_CACHE: dict[tuple[str, int, int], bytes] = {}
 _ASSET_GZIP_LOCK = threading.Lock()
+
+# Image attachments: raster-only allowlist, magic-byte sniffed, stored 0600
+# under the board home. IDs are random hex so serving never needs path input.
+_ATTACHMENT_MIME_EXT: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
+_ATTACHMENT_MAX_TOTAL_BYTES = 20 * 1024 * 1024
+_ATTACHMENT_MAX_PER_POST = 4
+_ATTACHMENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_ATTACHMENT_DIR_NAME = "attachments"
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """Return the canonical image MIME only when bytes match a raster magic header."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        return None
+    raw = bytes(data)
+    # Lightweight structural checks reject truncated magic-only payloads and
+    # obvious polyglots without adding an image-decoder dependency.
+    if (
+        raw[:8] == b"\x89PNG\r\n\x1a\n"
+        and len(raw) >= 33
+        and raw[12:16] == b"IHDR"
+        and int.from_bytes(raw[16:20], "big") > 0
+        and int.from_bytes(raw[20:24], "big") > 0
+    ):
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff" and len(raw) >= 16:
+        return "image/jpeg"
+    if raw[:6] in {b"GIF87a", b"GIF89a"} and len(raw) >= 14:
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP" and len(raw) >= 16:
+        return "image/webp"
+    return None
+
+
+def _attachment_dir(store: SwarmStore) -> Path:
+    return store.home_dir / _ATTACHMENT_DIR_NAME
+
+
+def _sanitize_attachment_filename(raw: Any, *, fallback_ext: str) -> str:
+    name = str(raw or "").strip()
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch for ch in name if ch >= " " and ch != "\x7f")
+    name = name.strip(" .")
+    if len(name) > 128:
+        name = name[:128]
+    if not name:
+        name = f"image.{fallback_ext}"
+    return name
+
+
+def _attachment_public(att_id: str, *, mime: str, size: int, filename: Any = None) -> dict[str, Any]:
+    ext = _ATTACHMENT_MIME_EXT.get(mime, "bin")
+    return {
+        "id": att_id,
+        "filename": _sanitize_attachment_filename(filename, fallback_ext=ext),
+        "mediaType": mime,
+        "size": int(size),
+        "url": f"/api/attachments/{att_id}",
+    }
+
+
+def _store_attachment(store: SwarmStore, data: bytes, mime: str, filename: Any = None) -> dict[str, Any]:
+    att_id = secrets.token_hex(16)
+    adir = _attachment_dir(store)
+    adir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(adir, 0o700)
+    except OSError:
+        pass
+    final_path = adir / att_id
+    tmp_path = adir / f".{att_id}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, final_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return _attachment_public(att_id, mime=mime, size=len(data), filename=filename)
+
+
+def _load_attachment_record(store: SwarmStore, att_id: str) -> tuple[dict[str, Any], Path, bytes] | None:
+    if not isinstance(att_id, str) or not _ATTACHMENT_ID_RE.match(att_id):
+        return None
+    adir = _attachment_dir(store).resolve()
+    try:
+        path = (adir / att_id).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    try:
+        path.relative_to(adir)
+    except ValueError:
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > _ATTACHMENT_MAX_BYTES:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    mime = _sniff_image_mime(data)
+    if mime is None:
+        return None
+    return _attachment_public(att_id, mime=mime, size=len(data)), path, data
 
 
 def _watch_ui_dist() -> Path:
@@ -726,7 +845,7 @@ _PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL_ID_RE = re.compile(r"^[^\s:\x00-\x1f\x7f]{1,128}$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _PROVIDER_ALLOWED_FIELDS = frozenset({"displayName", "api", "baseURL", "apiKeyEnv", "reasoning", "models"})
-_MODEL_ALLOWED_FIELDS = frozenset({"id", "name", "contextWindow", "maxTokens", "efforts", "reasoningEfforts"})
+_MODEL_ALLOWED_FIELDS = frozenset({"id", "name", "contextWindow", "maxTokens", "efforts", "reasoningEfforts", "input"})
 _SECRET_KEY_HINTS = (
     "apikey", "api_key", "api-key", "secret", "password", "passwd", "token",
     "authorization", "auth", "credential", "headers", "header", "private_key", "privatekey", "cookie",
@@ -841,6 +960,7 @@ def _public_overlay_provider(pid: str, cfg: dict[str, Any], *, base_exists: bool
         "models": [
             {
                 **{k: m[k] for k in ("id", "name", "contextWindow", "maxTokens") if k in m},
+                **({"input": [str(x) for x in m["input"]]} if isinstance(m.get("input"), list) else {}),
                 "efforts": (
                     list(m["efforts"])
                     if isinstance(m.get("efforts"), list)
@@ -899,6 +1019,7 @@ def _public_base_provider(pid: str, cfg: dict[str, Any], flat_models: list[dict[
                     "contextWindow": m.get("contextWindow"),
                     "maxTokens": m.get("maxTokens"),
                     "efforts": efforts,
+                    **({"input": [str(x) for x in m["input"]]} if isinstance(m.get("input"), list) else {}),
                 }
             )
     if not models:
@@ -909,6 +1030,7 @@ def _public_base_provider(pid: str, cfg: dict[str, Any], flat_models: list[dict[
                 "contextWindow": m.get("contextWindow"),
                 "maxTokens": m.get("maxTokens"),
                 "efforts": list(m.get("efforts") or []),
+                **({"input": [str(x) for x in m["input"]]} if isinstance(m.get("input"), list) else {}),
             }
             for m in flat_models
             if isinstance(m, dict) and m.get("provider") == pid
@@ -998,6 +1120,7 @@ def _build_models_payload(
                     "contextWindow": m.get("contextWindow"),
                     "maxTokens": m.get("maxTokens"),
                     "efforts": list(m.get("efforts") or []),
+                    **({"input": [str(x) for x in m["input"]]} if isinstance(m.get("input"), list) else {}),
                     "sourceProfile": "overlay" if prov.get("source") in {"overlay", "custom"} else "profile",
                 }
             )
@@ -1065,7 +1188,7 @@ def _build_models_payload(
                     if k in cfg
                 },
                 "models": [
-                    {k: m[k] for k in ("id", "name", "contextWindow", "maxTokens", "efforts") if k in m}
+                    {k: m[k] for k in ("id", "name", "contextWindow", "maxTokens", "efforts", "input") if k in m}
                     for m in (cfg.get("models") or [])
                     if isinstance(m, dict)
                 ],
@@ -1706,6 +1829,112 @@ def create_watch_server(
                     pass
             self.send_response(204)
             self.end_headers()
+
+        def _serve_attachment(self, att_id: str, *, head: bool = False) -> None:
+            rec = _load_attachment_record(store, att_id)
+            if rec is None:
+                self._send_json(404, {"error": "Not found"}, head=head)
+                return
+            meta, _path, data = rec
+            mime = str(meta.get("mediaType") or "application/octet-stream")
+            ext = _ATTACHMENT_MIME_EXT.get(mime, "bin")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header(
+                    "Content-Disposition",
+                    f'inline; filename="attachment-{att_id}.{ext}"',
+                )
+                self.end_headers()
+                if head:
+                    return
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def _handle_attachment_upload(self) -> None:
+            raw_ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if raw_ctype not in _ATTACHMENT_MIME_EXT:
+                self._send_json(
+                    415,
+                    {
+                        "ok": False,
+                        "error": "unsupported image media type",
+                        "code": "unsupported_media_type",
+                        "allowed": sorted(_ATTACHMENT_MIME_EXT),
+                    },
+                )
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0:
+                self._send_json(400, {"ok": False, "error": "image body required", "code": "invalid_request"})
+                return
+            if length > _ATTACHMENT_MAX_BYTES:
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "error": f"image too large (max {_ATTACHMENT_MAX_BYTES} bytes)",
+                        "code": "attachment_too_large",
+                        "maxBytes": _ATTACHMENT_MAX_BYTES,
+                    },
+                )
+                return
+            try:
+                data = self.rfile.read(length)
+            except OSError:
+                self._send_json(400, {"ok": False, "error": "could not read image body", "code": "invalid_request"})
+                return
+            if len(data) != length:
+                self._send_json(400, {"ok": False, "error": "incomplete image body", "code": "invalid_request"})
+                return
+            detected = _sniff_image_mime(data)
+            if detected is None:
+                self._send_json(
+                    415,
+                    {
+                        "ok": False,
+                        "error": "body is not a valid PNG/JPEG/WebP/GIF image",
+                        "code": "invalid_image",
+                        "allowed": sorted(_ATTACHMENT_MIME_EXT),
+                    },
+                )
+                return
+            if detected != raw_ctype:
+                self._send_json(
+                    415,
+                    {
+                        "ok": False,
+                        "error": "declared Content-Type does not match image bytes",
+                        "code": "media_type_mismatch",
+                        "declared": raw_ctype,
+                        "detected": detected,
+                    },
+                )
+                return
+            qs = parse_qs(urlparse(self.path or "/").query)
+            raw_header_name = self.headers.get("X-Attachment-Name") or self.headers.get("X-Filename")
+            filename = (qs.get("filename") or [None])[0]
+            if filename is None and raw_header_name:
+                filename = unquote(raw_header_name)
+            try:
+                attachment = _store_attachment(store, data, detected, filename)
+            except OSError:
+                self._send_json(500, {"ok": False, "error": "could not store attachment", "code": "storage_error"})
+                return
+            self._send_json(
+                200,
+                {"ok": True, "attachment": attachment},
+                headers={"Location": attachment["url"]},
+            )
 
         def _sse_emit_bytes(self, chunk: bytes) -> bool:
             comp = getattr(self, "_sse_comp", None)
@@ -2502,6 +2731,9 @@ def create_watch_server(
             if not self._guard_request(mutation=True):
                 return
             parsed = urlparse(self.path or "/")
+            if parsed.path == "/api/attachments":
+                self._handle_attachment_upload()
+                return
             if parsed.path in {"/api/models/config", "/api/models/switch", "/api/models/validate"}:
                 self._handle_models_post(parsed.path)
                 return
@@ -2523,6 +2755,84 @@ def create_watch_server(
             if not isinstance(payload, dict):
                 self._send_json(400, {"error": "JSON object expected"})
                 return
+            raw_attachments = payload.get("attachments")
+            attachments: list[dict[str, Any]] = []
+            if raw_attachments is not None:
+                if not isinstance(raw_attachments, list):
+                    self._send_json(400, {"ok": False, "error": "attachments must be a list", "code": "invalid_request"})
+                    return
+                if len(raw_attachments) > _ATTACHMENT_MAX_PER_POST:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": f"too many attachments (max {_ATTACHMENT_MAX_PER_POST})",
+                            "code": "too_many_attachments",
+                            "max": _ATTACHMENT_MAX_PER_POST,
+                        },
+                    )
+                    return
+                seen_att_ids: set[str] = set()
+                total_att_bytes = 0
+                for item in raw_attachments:
+                    if isinstance(item, str):
+                        raw_id = item
+                        requested_filename = None
+                    elif isinstance(item, dict):
+                        raw_id = item.get("id")
+                        requested_filename = item.get("filename")
+                    else:
+                        raw_id = None
+                        requested_filename = None
+                    att_id = str(raw_id or "").strip()
+                    if not _ATTACHMENT_ID_RE.match(att_id):
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "unknown attachment id",
+                                "code": "unknown_attachment",
+                                "id": att_id[:80],
+                            },
+                        )
+                        return
+                    if att_id in seen_att_ids:
+                        continue
+                    rec = _load_attachment_record(store, att_id)
+                    if rec is None:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": "unknown attachment id",
+                                "code": "unknown_attachment",
+                                "id": att_id,
+                            },
+                        )
+                        return
+                    meta = dict(rec[0])
+                    if requested_filename:
+                        meta["filename"] = _sanitize_attachment_filename(
+                            requested_filename,
+                            fallback_ext=_ATTACHMENT_MIME_EXT.get(str(meta.get("mediaType") or ""), "bin"),
+                        )
+                    attachments.append(meta)
+                    seen_att_ids.add(att_id)
+                    total_att_bytes += int(meta.get("size") or 0)
+                    if total_att_bytes > _ATTACHMENT_MAX_TOTAL_BYTES:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": (
+                                    f"attachments exceed total size cap "
+                                    f"({_ATTACHMENT_MAX_TOTAL_BYTES} bytes)"
+                                ),
+                                "code": "total_too_large",
+                                "maxTotalBytes": _ATTACHMENT_MAX_TOTAL_BYTES,
+                            },
+                        )
+                        return
             text = str(payload.get("text") or "").strip()
             if not text:
                 self._send_json(400, {"error": "Message text is required"})
@@ -2571,6 +2881,7 @@ def create_watch_server(
                     from_name=watch_state.operator_name,
                     channel=channel,
                     hop=0,
+                    attachments=attachments or None,
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -2619,6 +2930,9 @@ def create_watch_server(
             if route == "/favicon.ico":
                 self._serve_favicon(head=True)
                 return
+            if route.startswith("/api/attachments/"):
+                self._serve_attachment(unquote(route[len("/api/attachments/"):]), head=True)
+                return
             if route == "/api/health":
                 self._send_json(200, {"ok": True, "home": str(store.home_dir), "version": WATCH_UI_VERSION}, head=True)
                 return
@@ -2648,6 +2962,10 @@ def create_watch_server(
 
             if route == "/favicon.ico":
                 self._serve_favicon()
+                return
+
+            if route.startswith("/api/attachments/"):
+                self._serve_attachment(unquote(route[len("/api/attachments/"):]))
                 return
 
             if route == "/api/health":

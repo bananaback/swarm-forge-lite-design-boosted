@@ -227,7 +227,7 @@ export const StreamPanel = memo(function StreamPanel({
     if (hit) {
       metrics.push({
         key: "cache",
-        text: `${hit} cache`,
+        text: hit === "—" ? "—" : `${hit} cache`,
         title: "cacheRead/(input+cacheRead)",
       });
     }

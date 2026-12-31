@@ -13,10 +13,13 @@ import {
   emptyProviderDraft,
   extractErrorMessages,
   isAllowedBaseURL,
+  modelHasVision,
+  normalizeModelInput,
   overlayProvidersOf,
   parseEfforts,
   providerToDraft,
   switchSpec,
+  toggleVisionInput,
   validateProviderDraft,
   workerModelChoices,
   type ProviderDraft,
@@ -70,6 +73,7 @@ const catalogFixture: ModelsCatalogResponse = {
           contextWindow: 128000,
           maxTokens: 4096,
           efforts: ["low", "high"],
+          input: ["text", "image"],
         },
       ],
     },
@@ -141,6 +145,92 @@ describe("providers/models draft helpers", () => {
     expect(JSON.stringify(overlay)).not.toContain("headers");
     const defaulted = draftToOverlay(draft({ api: "" }));
     expect(defaulted.api).toBe("openai-completions");
+  });
+
+  it("round-trips per-model dsh input modalities and vision checkbox toggles", () => {
+    const source = catalogFixture.providers?.[0];
+    const converted = providerToDraft(source!);
+    expect(converted.models[0]?.input).toEqual(["text", "image"]);
+    expect(converted.models[0] && modelHasVision(converted.models[0].input)).toBe(true);
+
+    const visionOverlay = draftToOverlay({
+      ...converted,
+      models: [
+        {
+          id: "m1",
+          name: "Model One",
+          contextWindow: "128000",
+          maxTokens: "4096",
+          efforts: "low, high",
+          input: ["text", "image"],
+        },
+      ],
+    });
+    expect(visionOverlay.models[0]?.input).toEqual(["text", "image"]);
+
+    const off = toggleVisionInput(["text", "image"], false);
+    expect(off).toEqual(["text"]);
+    expect(modelHasVision(off)).toBe(false);
+    const on = toggleVisionInput(off, true);
+    expect(on).toEqual(["text", "image"]);
+    expect(toggleVisionInput(undefined, true)).toEqual(["text", "image"]);
+    expect(toggleVisionInput([], false)).toEqual(["text"]);
+    expect(normalizeModelInput(["image", "text", "image", "audio"])).toEqual(["image", "text"]);
+    expect(normalizeModelInput("image")).toBeUndefined();
+
+    const fresh = emptyProviderDraft("p");
+    expect(fresh.models[0]?.input).toEqual(["text"]);
+    expect(draftToOverlay(fresh).models[0]?.input).toEqual(["text"]);
+
+    // Existing profile input values are preserved through draft -> overlay.
+    const textOnly = providerToDraft({ id: "p", models: [{ id: "t1", input: ["text"] }] });
+    expect(textOnly.models[0]?.input).toEqual(["text"]);
+    expect(
+      draftToOverlay({
+        ...textOnly,
+        models: [{ ...textOnly.models[0]!, input: ["text"] }],
+      }).models[0]?.input,
+    ).toEqual(["text"]);
+
+    expect(normalizeModelInput(["text", "text"])).toEqual(["text"]);
+    expect(
+      draftToOverlay({
+        ...converted,
+        models: [{ ...converted.models[0]!, input: ["text", "text" as never] }],
+      }).models[0]?.input,
+    ).toEqual(["text"]);
+    expect(
+      validateProviderDraft(
+        draft({
+          models: [
+            {
+              id: "m1",
+              name: "Model One",
+              contextWindow: "128000",
+              maxTokens: "4096",
+              efforts: "low",
+              input: [],
+            },
+          ],
+        }),
+      ).join(" "),
+    ).toMatch(/at least one/);
+    expect(
+      validateProviderDraft(
+        draft({
+          models: [
+            {
+              id: "m1",
+              name: "Model One",
+              contextWindow: "128000",
+              maxTokens: "4096",
+              efforts: "low",
+              input: ["audio" as never],
+            },
+          ],
+        }),
+      ).join(" "),
+    ).toMatch(/unsupported input modality/);
   });
 
   it("validates ids, env refs, URLs, models and efforts", () => {
@@ -285,6 +375,8 @@ describe("ProvidersModelsPanel SSR render", () => {
     expect(html).toContain('role="dialog"');
     expect(html).toContain("Providers &amp; Models");
     expect(html).toContain("env: ACME_API_KEY");
+    expect(html).toContain("acme");
+    expect(html).toContain("vision");
     expect(html).toContain("acme/m1:low");
     expect(html).toContain("Switch all");
     expect(html).toContain("Add provider");

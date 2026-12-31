@@ -692,6 +692,55 @@ class SwarmManager:
         )["posts"]
 
     _AMBIENT_WAKE_LIMIT = 25
+    _ATTACHMENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+    _ATTACHMENT_MAX_PER_TURN = 8
+    _ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
+    _ATTACHMENT_MAX_TOTAL_BYTES = 20 * 1024 * 1024
+
+    def _resolve_post_attachments(self, posts: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """Resolve board post attachment refs to absolute files for the native runner.
+
+        Returns None when there are no valid attachments so text-only launches keep
+        the exact legacy payload shape. Files are read from the board home
+        attachments/ store (never a caller-supplied path).
+        """
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        total = 0
+        adir = (self.store.home_dir / "attachments").resolve()
+        for post in posts:
+            raw_atts = post.get("attachments") if isinstance(post, dict) else None
+            if not isinstance(raw_atts, list):
+                continue
+            for att in raw_atts:
+                if not isinstance(att, dict):
+                    continue
+                att_id = str(att.get("id") or "")
+                if not self._ATTACHMENT_ID_RE.match(att_id) or att_id in seen:
+                    continue
+                try:
+                    path = (adir / att_id).resolve()
+                    path.relative_to(adir)
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                except (OSError, ValueError):
+                    continue
+                if size <= 0 or size > self._ATTACHMENT_MAX_BYTES:
+                    continue
+                if len(out) >= self._ATTACHMENT_MAX_PER_TURN or total + size > self._ATTACHMENT_MAX_TOTAL_BYTES:
+                    break
+                seen.add(att_id)
+                total += size
+                out.append(
+                    {
+                        "id": att_id,
+                        "filename": str(att.get("filename") or f"{att_id}"),
+                        "mediaType": str(att.get("mediaType") or ""),
+                        "path": str(path),
+                    }
+                )
+        return out or None
 
     @staticmethod
     def _is_wake_control_post(post: dict[str, Any]) -> bool:
@@ -842,6 +891,7 @@ class SwarmManager:
         post_channel: str | None = None,
         extra_env: dict[str, str] | None = None,
         extra_paths: list[str] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "prompt": prompt,
@@ -859,6 +909,8 @@ class SwarmManager:
             payload["extraEnv"] = dict(extra_env)
         if extra_paths:
             payload["extraPaths"] = list(extra_paths)
+        if attachments:
+            payload["attachments"] = [dict(a) for a in attachments]
         return payload
 
     def _wake_worker_locked(
@@ -869,6 +921,7 @@ class SwarmManager:
         prompt: str,
         incoming_hop: int,
         post_channel: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> None:
         resources = ensure_resource_state(swarm)
         clear_worker_activity(resources, worker["name"])
@@ -898,6 +951,7 @@ class SwarmManager:
             post_channel=post_channel,
             extra_env=worker.get("extraEnv"),
             extra_paths=worker.get("extraPaths"),
+            attachments=attachments,
         )
         if _wakes_deferred():
             # Defer the spawn to the ticker process: writing the run payload and
@@ -1601,9 +1655,10 @@ class SwarmManager:
         from_name: str = "coordinator",
         channel: str = DEFAULT_CHANNEL,
         hop: int = 0,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         clean = (text or "").strip()
-        if not clean:
+        if not clean and not attachments:
             raise ValueError("post text is required")
         with self.store.locked():
             swarm = self._load_locked()
@@ -1628,6 +1683,7 @@ class SwarmManager:
                 text=clean,
                 worker_names=list(swarm["workers"].keys()),
                 hop=hop,
+                attachments=attachments,
             )
             if sender is not None:
                 sender["standby"] = None
@@ -1697,6 +1753,7 @@ class SwarmManager:
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
                         room_history=self._room_history(swarm, exclude_name=worker["name"]),
                     )
+                    attachments = self._resolve_post_attachments([post])
                 else:
                     unread, ambient, ambient_truncated = self._wake_prompt_data(
                         swarm, worker, trigger_post=post
@@ -1709,12 +1766,14 @@ class SwarmManager:
                         roster=self._active_roster(swarm, exclude_name=worker["name"]),
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
+                    attachments = self._resolve_post_attachments([*unread, *ambient])
                 self._wake_worker_locked(
                     swarm,
                     worker,
                     prompt=prompt,
                     incoming_hop=next_hop,
                     post_channel=post["channel"],
+                    attachments=attachments,
                 )
                 result["woken"].append(target_name)
 
@@ -1974,6 +2033,7 @@ class SwarmManager:
                             resource_summary=format_resource_board(ensure_resource_state(swarm)),
                             room_history=self._room_history(swarm, exclude_name=peer["name"]),
                         )
+                        attachments = self._resolve_post_attachments([post])
                     else:
                         unread, ambient, ambient_truncated = self._wake_prompt_data(
                             swarm, peer, trigger_post=post
@@ -1986,12 +2046,14 @@ class SwarmManager:
                             roster=self._active_roster(swarm, exclude_name=peer["name"]),
                             resource_summary=format_resource_board(ensure_resource_state(swarm)),
                         )
+                        attachments = self._resolve_post_attachments([*unread, *ambient])
                     self._wake_worker_locked(
                         swarm,
                         peer,
                         prompt=prompt,
                         incoming_hop=next_hop,
                         post_channel=post["channel"],
+                        attachments=attachments,
                     )
                     woken.append(tname)
 
@@ -2017,6 +2079,7 @@ class SwarmManager:
                         roster=self._active_roster(swarm, exclude_name=worker_name),
                         resource_summary=format_resource_board(ensure_resource_state(swarm)),
                     )
+                    next_attachments = self._resolve_post_attachments([*unread, *ambient])
                     worker["lastSeenSeq"] = int(swarm["board"].get("headSeq", 0))
                     worker["state"] = "working"
                     worker["currentRunStartedAt"] = now_iso()
@@ -2029,6 +2092,7 @@ class SwarmManager:
                             post_channel=target_ch,
                             extra_env=worker.get("extraEnv"),
                             extra_paths=worker.get("extraPaths"),
+                            attachments=next_attachments,
                         )
                         next_payload["_runId"] = self_next_run_id
                         self.store.write_run_payload(self_next_run_id, next_payload)
@@ -2040,6 +2104,7 @@ class SwarmManager:
                             post_channel=target_ch,
                             extra_env=worker.get("extraEnv"),
                             extra_paths=worker.get("extraPaths"),
+                            attachments=next_attachments,
                         )
                         pid = self._launch(swarm["id"], worker_name, next_payload)
                         worker["runnerPid"] = pid
@@ -2714,6 +2779,7 @@ class SwarmManager:
                 switched.append({"name": worker["name"], "model": clean_model})
 
                 if resume and worker.get("state") != "working":
+                    attachments = None
                     if not worker.get("initialized"):
                         prompt = build_worker_initial_prompt(
                             worker_name=worker["name"],
@@ -2737,6 +2803,7 @@ class SwarmManager:
                                 ambient_posts=ambient,
                                 ambient_truncated=ambient_truncated,
                             )
+                            attachments = self._resolve_post_attachments([*unread, *ambient])
                         else:
                             prompt = (
                                 f"Model switched to {clean_model}. Resume any unfinished work "
@@ -2748,6 +2815,7 @@ class SwarmManager:
                         prompt=prompt,
                         incoming_hop=0,
                         post_channel=worker.get("postChannel") or DEFAULT_CHANNEL,
+                        attachments=attachments,
                     )
                     resumed.append(worker["name"])
 

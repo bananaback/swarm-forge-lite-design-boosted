@@ -899,6 +899,7 @@ def run_dsh_turn(
     worker: str | None = None,
     board_home: str | Path | None = None,
     backend: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one ``dsh --profile headless --json ... -`` turn synchronously.
 
@@ -1120,6 +1121,21 @@ def run_dsh_turn(
                         for k, v in extra_env.items():
                             if v is not None:
                                 proc_env[str(k)] = str(v)
+                    proc_env.pop("DSH_RUNNER_ATTACHMENTS", None)
+                    if selected_backend == "native" and attachments:
+                        proc_env["DSH_RUNNER_ATTACHMENTS"] = json.dumps(
+                            [
+                                {
+                                    "id": str(a.get("id") or ""),
+                                    "filename": str(a.get("filename") or ""),
+                                    "mediaType": str(a.get("mediaType") or ""),
+                                    "path": str(a.get("path") or ""),
+                                }
+                                for a in attachments
+                                if isinstance(a, dict)
+                            ],
+                            separators=(",", ":"),
+                        )
                     clean_paths = [str(p) for p in extra_paths if p]
                     if clean_paths:
                         existing_path = proc_env.get("PATH", "")
@@ -1630,6 +1646,11 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
             post_channel = payload.get("postChannel")
             extra_env = payload.get("extraEnv") if isinstance(payload.get("extraEnv"), dict) else None
             extra_paths = payload.get("extraPaths") if isinstance(payload.get("extraPaths"), list) else ()
+            payload_attachments = (
+                [a for a in payload.get("attachments", []) if isinstance(a, dict)]
+                if isinstance(payload.get("attachments"), list)
+                else None
+            )
             _append_prompt_log(store, args.swarm, args.worker, current_run_id, payload)
             try:
                 start_backend = resolve_runner_backend(args.worker, board_home=store.home_dir)
@@ -1745,6 +1766,7 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
                 kill_grace_s=kill_grace_s,
                 worker=args.worker,
                 board_home=store.home_dir,
+                attachments=payload_attachments,
             )
 
             _attach_dsh_stats(result.get("telemetry"))

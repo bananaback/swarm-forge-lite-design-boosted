@@ -79,7 +79,7 @@ const WorkerCard = memo(function WorkerCard({
   if (hit) {
     metrics.push({
       key: "cache",
-      text: `${hit} hit`,
+      text: hit === "—" ? "—" : `${hit} hit`,
       title: "cacheRead/(input+cacheRead)",
     });
   }

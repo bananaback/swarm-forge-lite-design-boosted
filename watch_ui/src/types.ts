@@ -37,6 +37,14 @@ export interface Mentions {
   channels?: string[];
 }
 
+export interface PostAttachment {
+  id: string;
+  filename: string;
+  mediaType: string;
+  size: number;
+  url: string;
+}
+
 export interface Post {
   seq: number;
   timestamp: string;
@@ -45,16 +53,17 @@ export interface Post {
   text: string;
   hop?: number;
   mentions?: Mentions;
+  attachments?: PostAttachment[];
   [key: string]: unknown;
 }
 
 export interface UsageInfo {
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-  reasoningTokens?: number;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  reasoningTokens?: number | null;
 }
 
 export interface DshStats {
@@ -229,12 +238,16 @@ export interface FileReadResponse extends FileStat {
 
 // ---- Providers & Models (watch board overlay API) --------------------------
 
+export type ModelInputModality = "text" | "image";
+
 export interface ProviderModelEntry {
   id: string;
   name?: string | null;
   contextWindow?: number | null;
   maxTokens?: number | null;
   efforts?: string[];
+  /** dsh pi-ai model input modalities (["text"] | ["text","image"]). */
+  input?: ModelInputModality[] | null;
 }
 
 export interface ProviderCatalogEntry {
@@ -275,6 +288,7 @@ export interface CatalogModelEntry {
   contextWindow?: number | null;
   maxTokens?: number | null;
   efforts?: string[];
+  input?: ModelInputModality[] | null;
   sourceProfile?: string;
 }
 

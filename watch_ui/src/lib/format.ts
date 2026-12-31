@@ -6,6 +6,8 @@
 
 export interface UsageLike {
   inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
   cacheReadTokens?: number | null;
   cacheWriteTokens?: number | null;
 }
@@ -64,13 +66,28 @@ export function fmtElapsed(iso?: string | null, nowMs: number = Date.now()): str
 
 /**
  * Cache-hit percentage from a worker usage object.
- * Old dashboard formula: cacheReadTokens / (inputTokens + cacheReadTokens).
- * Returns "" when no denominator is available.
+ * dsh parity formula: cacheReadTokens / (inputTokens + cacheReadTokens).
+ * Retried steps intentionally omit cacheReadTokens (null/undefined); when
+ * totalTokens is present derive cached tokens as total-input-output, otherwise
+ * show "—" (unknown) instead of a misleading 0%. Returns "" when no denominator.
  */
 export function fmtCacheHit(u?: UsageLike | null): string {
   if (!u) return "";
-  const input = Number(u.inputTokens ?? 0) || 0;
-  const cacheRead = Number(u.cacheReadTokens ?? 0) || 0;
+  const num = (v: unknown): number | null => {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  const input = Math.max(0, num(u.inputTokens) ?? 0);
+  let cacheRead = num(u.cacheReadTokens);
+  if (cacheRead === null) {
+    const total = num(u.totalTokens);
+    if (total !== null && total > 0) {
+      const derived = total - input - Math.max(0, num(u.outputTokens) ?? 0);
+      if (derived >= 0) cacheRead = derived;
+    }
+  }
+  if (cacheRead === null) return input > 0 ? "—" : "";
   const denom = input + cacheRead;
   if (denom <= 0) return "";
   return `${Math.round((cacheRead / denom) * 100)}%`;

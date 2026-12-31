@@ -34,7 +34,7 @@ _PROVIDER_ALLOWED_FIELDS = frozenset(
     {"displayName", "api", "baseURL", "apiKeyEnv", "reasoning", "models"}
 )
 _MODEL_ALLOWED_FIELDS = frozenset(
-    {"id", "name", "contextWindow", "maxTokens", "efforts", "reasoningEfforts"}
+    {"id", "name", "contextWindow", "maxTokens", "efforts", "reasoningEfforts", "input"}
 )
 _SECRET_KEY_HINTS = (
     "apikey",
@@ -564,6 +564,7 @@ def discover_models(
                             "contextWindow": m.get("contextWindow"),
                             "maxTokens": m.get("maxTokens"),
                             "efforts": efforts,
+                            **({"input": [str(x) for x in m["input"]]} if isinstance(m.get("input"), list) else {}),
                             "sourceProfile": profile,
                         }
 
@@ -592,6 +593,7 @@ def discover_models(
                         "contextWindow": m.get("contextWindow"),
                         "maxTokens": m.get("maxTokens"),
                         "efforts": efforts,
+                        **({"input": [str(x) for x in m["input"]]} if isinstance(m.get("input"), list) else {}),
                         "sourceProfile": profile,
                     }
 
@@ -658,6 +660,8 @@ def public_models_view(catalog: dict[str, Any]) -> dict[str, Any]:
                     model_view["contextWindow"] = item.get("contextWindow")
                 if item.get("maxTokens") is not None:
                     model_view["maxTokens"] = item.get("maxTokens")
+                if isinstance(item.get("input"), list):
+                    model_view["input"] = [str(x) for x in item["input"]]
                 prov_models.append(model_view)
             prov["models"] = prov_models
             providers.append(prov)
@@ -675,6 +679,7 @@ def public_models_view(catalog: dict[str, Any]) -> dict[str, Any]:
             "maxTokens",
             "sourceProfile",
             "source",
+            "input",
         ):
             if key in model:
                 view[key] = model[key]
@@ -1123,6 +1128,62 @@ def _validate_overlay_model(
             )
         else:
             entry[int_field] = int(val)
+    if "input" in item:
+        raw_input = item.get("input")
+        if raw_input is None:
+            pass
+        elif not isinstance(raw_input, list):
+            errors.append(
+                _field_error(
+                    f"{base_path}.input",
+                    "invalid_type",
+                    "input must be a list of modalities (e.g. [\"text\", \"image\"])",
+                    allowed=["text", "image"],
+                    example=["text", "image"],
+                )
+            )
+        else:
+            modalities: list[str] = []
+            bad = False
+            for value in raw_input:
+                if not isinstance(value, str) or not value.strip():
+                    errors.append(
+                        _field_error(
+                            f"{base_path}.input",
+                            "invalid_type",
+                            "input entries must be non-empty strings (allowed: text, image)",
+                            allowed=["text", "image"],
+                            example=["text", "image"],
+                        )
+                    )
+                    bad = True
+                    continue
+                mod = value.strip().lower()
+                if mod not in {"text", "image"}:
+                    errors.append(
+                        _field_error(
+                            f"{base_path}.input",
+                            "invalid_value",
+                            f"unsupported input modality {value.strip()!r}; allowed values are text, image",
+                            allowed=["text", "image"],
+                            suggestion="text" if "text" in mod else "image",
+                        )
+                    )
+                    bad = True
+                elif mod in modalities:
+                    errors.append(
+                        _field_error(
+                            f"{base_path}.input",
+                            "invalid_value",
+                            f"duplicate input modality {mod!r}",
+                            allowed=["text", "image"],
+                        )
+                    )
+                    bad = True
+                else:
+                    modalities.append(mod)
+            if not bad and modalities:
+                entry["input"] = modalities
     efforts_raw = item.get("efforts", item.get("reasoningEfforts"))
     if "efforts" in item and "reasoningEfforts" in item and item.get("efforts") != item.get("reasoningEfforts"):
         # Accept either spelling; list form takes precedence, still validate both.
@@ -2392,6 +2453,7 @@ def model_config_schema() -> dict[str, Any]:
                     "name": "Display name (defaults to id).",
                     "contextWindow": "Positive integer token context window (<= 1e9).",
                     "maxTokens": "Positive integer max output tokens (<= 1e9).",
+                    "input": "Optional input modalities: [\"text\"] or [\"text\",\"image\"] (vision support); omitted inherits profile/default text.",
                     "efforts": "Optional ordered list of allowed reasoning efforts (max 32; unique strings).",
                 },
                 "rules": {
@@ -2399,6 +2461,7 @@ def model_config_schema() -> dict[str, Any]:
                     "name": {"maxLength": 120, "singleLine": True, "example": "My Model"},
                     "contextWindow": {"type": "positive integer", "max": 10**9, "example": 128000},
                     "maxTokens": {"type": "positive integer", "max": 10**9, "example": 32000},
+                    "input": {"type": "array of \"text\"|\"image\"", "example": ["text", "image"], "note": "Controls vision capability; omitted light text-only; UI checkbox toggles image."},
                     "efforts": {
                         "type": "array of strings",
                         "maxItems": 32,
@@ -2596,6 +2659,8 @@ def _dsh_provider_from_overlay(
                 model["contextWindow"] = overlay_model["contextWindow"]
             if "maxTokens" in overlay_model:
                 model["maxTokens"] = overlay_model["maxTokens"]
+            if isinstance(overlay_model.get("input"), list):
+                model["input"] = [str(x) for x in overlay_model["input"]]
             efforts = overlay_model.get("efforts") or []
             if efforts:
                 model["reasoningEfforts"] = {
@@ -2659,6 +2724,7 @@ def merge_overlay_catalog(catalog: dict[str, Any], overlay: Any) -> dict[str, An
                     "contextWindow": model.get("contextWindow"),
                     "maxTokens": model.get("maxTokens"),
                     "efforts": efforts,
+                    **({"input": [str(x) for x in model["input"]]} if isinstance(model.get("input"), list) else {}),
                     "sourceProfile": "overlay",
                     "source": "overlay",
                 }

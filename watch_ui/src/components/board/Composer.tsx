@@ -1,5 +1,16 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChannelInfo, OperatorInfo, PostResponse, WorkerInfo } from "../../types";
+import {
+  ATTACHMENT_MEDIA_TYPES,
+  uploadAttachment,
+  validateAttachmentBatch,
+} from "../../api/client";
+import type {
+  ChannelInfo,
+  OperatorInfo,
+  PostAttachment,
+  PostResponse,
+  WorkerInfo,
+} from "../../types";
 import {
   filterConfirmedTags,
   filteredCommands,
@@ -19,13 +30,43 @@ const EmojiPicker = lazy(() =>
   import("./EmojiPicker").then((m) => ({ default: m.EmojiPicker })),
 );
 
+interface PendingAttachment {
+  id: string;
+  file: File;
+  preview: string;
+  status: "uploading" | "ready" | "error";
+  ref?: PostAttachment;
+  error?: string;
+  abort?: AbortController;
+}
+
+function filesOf(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file) files.push(file);
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(data.files ?? [])) files.push(file);
+  }
+  return files;
+}
+
+function revokePreview(url: string): void {
+  if (url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export interface ComposerProps {
   channels: ChannelInfo[];
   workers: WorkerInfo[];
   operator?: OperatorInfo | null;
   defaultChannel: string;
   activeChannel: string;
-  onSend: (channel: string, text: string) => Promise<PostResponse>;
+  onSend: (channel: string, text: string, attachments?: PostAttachment[]) => Promise<PostResponse>;
 }
 
 export const Composer = memo(function Composer({
@@ -47,10 +88,13 @@ export const Composer = memo(function Composer({
   const [mentionItems, setMentionItems] = useState<MentionItem[]>([]);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [confirmedTags, setConfirmedTags] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
   const emojiBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mentionCtxRef = useRef<MentionContext | null>(null);
@@ -59,6 +103,10 @@ export const Composer = memo(function Composer({
   const mentionItemsRef = useRef<MentionItem[]>([]);
   const mentionIndexRef = useRef(0);
   const confirmedTagsRef = useRef<string[]>([]);
+  const attSeqRef = useRef(0);
+  const dragDepthRef = useRef(0);
+  const attachmentsRef = useRef<PendingAttachment[]>([]);
+  attachmentsRef.current = attachments;
 
   const channelNames = useMemo(() => (channels || []).map((c) => c.name), [channels]);
 
@@ -103,6 +151,15 @@ export const Composer = memo(function Composer({
     return () => {
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const item of attachmentsRef.current) {
+        item.abort?.abort();
+        revokePreview(item.preview);
+      }
     };
   }, []);
 
@@ -230,16 +287,156 @@ export const Composer = memo(function Composer({
     setText(next);
   }, []);
 
+  const removeAttachment = useCallback((id: string): void => {
+    const item = attachmentsRef.current.find((a) => a.id === id);
+    item?.abort?.abort();
+    if (item) revokePreview(item.preview);
+    attachmentsRef.current = attachmentsRef.current.filter((a) => a.id !== id);
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
+  const startUpload = useCallback(
+    (item: PendingAttachment): void => {
+      const abort = new AbortController();
+      setAttachments((prev) =>
+        prev.map((a) => (a.id === item.id ? { ...a, status: "uploading", error: undefined, abort } : a)),
+      );
+      uploadAttachment(item.file, abort.signal)
+        .then((ref) => {
+          setAttachments((prev) =>
+            prev.map((a) => (a.id === item.id ? { ...a, status: "ready", ref, abort: undefined } : a)),
+          );
+        })
+        .catch((err: unknown) => {
+          if (abort.signal.aborted) return;
+          const msg = err instanceof Error ? err.message : "Image upload failed";
+          setAttachments((prev) =>
+            prev.map((a) => (a.id === item.id ? { ...a, status: "error", abort: undefined, error: msg } : a)),
+          );
+          setComposeHint(msg || "Image upload failed — retry or remove.", true);
+        });
+    },
+    [setComposeHint],
+  );
+
+  const addFiles = useCallback(
+    (files: readonly File[]): void => {
+      if (files.length === 0) return;
+      const existing = attachmentsRef.current;
+      const error = validateAttachmentBatch(
+        files,
+        existing.length,
+        existing.reduce((sum, a) => sum + a.file.size, 0),
+      );
+      if (error) {
+        setComposeHint(error, true);
+        return;
+      }
+      const next: PendingAttachment[] = files.map((file) => {
+        const id = `att-${++attSeqRef.current}`;
+        const preview =
+          typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : "";
+        return { id, file, preview, status: "uploading" };
+      });
+      attachmentsRef.current = [...existing, ...next];
+      setAttachments((prev) => [...prev, ...next]);
+      setComposeHint("", false, 0);
+      for (const item of next) startUpload(item);
+    },
+    [setComposeHint, startUpload],
+  );
+
+  useEffect(() => {
+    const modalOpen = (): boolean => document.querySelector('[role="dialog"][aria-modal="true"]') !== null;
+    const onPaste = (e: ClipboardEvent): void => {
+      if (e.defaultPrevented || modalOpen()) return;
+      const target = e.target as HTMLElement | null;
+      const editable = target?.closest?.("input, textarea, [contenteditable='true']");
+      if (editable && target !== textareaRef.current) return;
+      const files = filesOf(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      closeMention();
+      addFiles(files);
+    };
+    const fileDrag = (e: DragEvent): DataTransfer | null => {
+      const dt = e.dataTransfer;
+      return dt && Array.from(dt.types ?? []).includes("Files") ? dt : null;
+    };
+    const resetDrag = (): void => {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+    };
+    const onEnter = (e: DragEvent): void => {
+      const dt = fileDrag(e);
+      if (!dt) return;
+      if (modalOpen()) {
+        resetDrag();
+        return;
+      }
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragActive(true);
+    };
+    const onOver = (e: DragEvent): void => {
+      const dt = fileDrag(e);
+      if (!dt || modalOpen()) return;
+      e.preventDefault();
+      dt.dropEffect = "copy";
+    };
+    const onLeave = (e: DragEvent): void => {
+      if (!fileDrag(e) || modalOpen()) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) setDragActive(false);
+    };
+    const onDrop = (e: DragEvent): void => {
+      const dt = fileDrag(e);
+      if (!dt || modalOpen()) {
+        resetDrag();
+        return;
+      }
+      e.preventDefault();
+      resetDrag();
+      const files = filesOf(dt);
+      if (files.length > 0) addFiles(files);
+    };
+    document.addEventListener("paste", onPaste);
+    document.addEventListener("dragenter", onEnter);
+    document.addEventListener("dragover", onOver);
+    document.addEventListener("dragleave", onLeave);
+    document.addEventListener("drop", onDrop);
+    return () => {
+      document.removeEventListener("paste", onPaste);
+      document.removeEventListener("dragenter", onEnter);
+      document.removeEventListener("dragover", onOver);
+      document.removeEventListener("dragleave", onLeave);
+      document.removeEventListener("drop", onDrop);
+    };
+  }, [addFiles, closeMention]);
+
   const send = useCallback(async (): Promise<void> => {
     if (sending) return;
     const ta = textareaRef.current;
     const value = text.trim();
+    const ready = attachments.flatMap((a) => (a.status === "ready" && a.ref ? [a.ref] : []));
     if (!value) {
       ta?.focus();
+      if (ready.length > 0) setComposeHint("Add a message with your images.", true);
       return;
     }
     if (value.length > CHAR_LIMIT) {
       setComposeHint(`message too long (${value.length}/${CHAR_LIMIT})`, true);
+      return;
+    }
+    if (attachments.some((a) => a.status !== "ready")) {
+      setComposeHint(
+        attachments.some((a) => a.status === "error")
+          ? "Retry or remove failed image uploads before sending."
+          : "Uploading image…",
+        true,
+      );
       return;
     }
     const ch = channel || defaultChannel || channelNames[0] || "main";
@@ -247,13 +444,20 @@ export const Composer = memo(function Composer({
     setSending(true);
     setComposeHint("sending…", false, 0);
     try {
-      const res = await onSend(ch, outgoing);
+      const res = await onSend(ch, outgoing, ready);
       if (!res || !res.ok || !res.post) {
         setComposeHint((res && res.error) || "send failed", true);
         return;
       }
       const post = res.post;
       setText("");
+      for (const item of attachmentsRef.current) {
+        item.abort?.abort();
+        revokePreview(item.preview);
+      }
+      attachmentsRef.current = [];
+      setAttachments([]);
+      if (fileInputRef.current) fileInputRef.current.value = "";
       confirmedTagsRef.current = [];
       setConfirmedTags([]);
       closeMention();
@@ -273,7 +477,7 @@ export const Composer = memo(function Composer({
     } finally {
       setSending(false);
     }
-  }, [channel, channelNames, closeMention, defaultChannel, onSend, sending, setComposeHint, text]);
+  }, [attachments, channel, channelNames, closeMention, defaultChannel, onSend, sending, setComposeHint, text]);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.nativeEvent.isComposing) return;
@@ -348,6 +552,7 @@ export const Composer = memo(function Composer({
 
   return (
     <div className="compose-wrap">
+      {dragActive ? <div className="compose-drop">Drop image to attach</div> : null}
       {mentionOpen ? (
         <MentionMenu
           items={mentionItems}
@@ -361,6 +566,43 @@ export const Composer = memo(function Composer({
         <Suspense fallback={null}>
           <EmojiPicker onPick={insertEmoji} onClose={closeEmoji} anchorRef={emojiBtnRef} />
         </Suspense>
+      ) : null}
+      {attachments.length > 0 ? (
+        <div className="compose-atts" role="list" aria-label="Image attachments">
+          {attachments.map((item) => (
+            <div
+              key={item.id}
+              className={`att-chip${item.status === "error" ? " err" : ""}`}
+              role="listitem"
+              title={item.error || item.file.name || "attached image"}
+            >
+              {item.preview ? <img src={item.preview} alt={item.file.name || "attached image"} /> : null}
+              {item.status === "uploading" ? (
+                <span className="att-state" aria-busy="true" aria-label="Uploading image">
+                  …
+                </span>
+              ) : null}
+              {item.status === "error" ? (
+                <button
+                  type="button"
+                  className="att-retry"
+                  aria-label={`Retry upload ${item.file.name || "image"}`}
+                  onClick={() => startUpload(item)}
+                >
+                  ↻
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="att-remove"
+                aria-label={`Remove ${item.file.name || "image"}`}
+                onClick={() => removeAttachment(item.id)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
       ) : null}
       <form
         className="compose-row"
@@ -430,6 +672,18 @@ export const Composer = memo(function Composer({
           {hint ? <div className={`compose-hint${hintErr ? " err" : ""}`}>{hint}</div> : null}
         </div>
         <div className="compose-actions">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={ATTACHMENT_MEDIA_TYPES.join(",")}
+            multiple
+            hidden
+            onChange={(e) => {
+              const picked = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = "";
+              addFiles(picked);
+            }}
+          />
           <select
             className="compose-channel"
             aria-label="Channel"
@@ -443,6 +697,16 @@ export const Composer = memo(function Composer({
             ))}
           </select>
           <button
+            className="attach-btn"
+            type="button"
+            title="Attach images"
+            aria-label="Attach images"
+            disabled={sending}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            📎
+          </button>
+          <button
             ref={emojiBtnRef}
             className="emoji-btn"
             type="button"
@@ -452,7 +716,11 @@ export const Composer = memo(function Composer({
           >
             😀
           </button>
-          <button className="compose-send" type="submit" disabled={sending}>
+          <button
+            className="compose-send"
+            type="submit"
+            disabled={sending || attachments.some((a) => a.status !== "ready")}
+          >
             {sending ? "Sending…" : "Send"}
           </button>
         </div>

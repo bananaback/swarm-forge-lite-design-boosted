@@ -9,8 +9,10 @@ import {
   emptyProviderDraft,
   extractErrorMessages,
   overlayProvidersOf,
+  modelHasVision,
   providerToDraft,
   switchSpec,
+  toggleVisionInput,
   validateProviderDraft,
   workerModelChoices,
   MAX_PROVIDERS,
@@ -160,7 +162,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
               ...prev.draft,
               models: [
                 ...prev.draft.models,
-                { id: "", name: "", contextWindow: "", maxTokens: "", efforts: "" },
+                { id: "", name: "", contextWindow: "", maxTokens: "", efforts: "", input: ["text"] },
               ],
             },
           }
@@ -307,12 +309,12 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
           ) : null}
           {notice ? <div className="field-hint pm-notice">{notice}</div> : null}
 
-          {loading && !catalog ? <div className="empty">Loading providers…</div> : null}
+          {loading && !catalog ? <div className="empty">Loading…</div> : null}
           {catalog ? (
             <>
               <div className="pm-top">
                 <span className="field-hint">
-                  Default model: <code>{catalog.defaultModel?.spec ?? "—"}</code>
+                  Default: <code>{catalog.defaultModel?.spec ?? "—"}</code>
                 </span>
                 <span className="spacer" />
                 <button
@@ -339,21 +341,21 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                   </div>
                   <div className="pm-grid">
                     <label className="pm-field">
-                      <span>Provider id</span>
+                      <span>ID</span>
                       <input
                         type="text"
                         value={editing.draft.id}
                         readOnly={!editing.isNew}
-                        placeholder="my-provider"
+                        placeholder="id"
                         onChange={(e) => patchDraft({ id: e.target.value })}
                       />
                     </label>
                     <label className="pm-field">
-                      <span>Display name</span>
+                      <span>Name</span>
                       <input
                         type="text"
                         value={editing.draft.displayName}
-                        placeholder="My Provider"
+                        placeholder="name"
                         onChange={(e) => patchDraft({ displayName: e.target.value })}
                       />
                     </label>
@@ -362,27 +364,27 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                       <span className="badge">{SUPPORTED_PROVIDER_API}</span>
                     </label>
                     <label className="pm-field">
-                      <span>Base URL</span>
+                      <span>URL</span>
                       <input
                         type="text"
                         value={editing.draft.baseURL}
-                        placeholder="https://api.example.com/v1"
+                        placeholder="https://..."
                         onChange={(e) => patchDraft({ baseURL: e.target.value })}
                       />
                     </label>
                     <label className="pm-field">
-                      <span>API key env ref (name only)</span>
+                      <span>Env ref</span>
                       <input
                         type="text"
                         value={editing.draft.apiKeyEnv}
-                        placeholder="MY_API_KEY"
+                        placeholder="ENV_NAME"
                         autoComplete="off"
                         spellCheck={false}
                         onChange={(e) => patchDraft({ apiKeyEnv: e.target.value })}
                       />
                     </label>
                     <label className="pm-field">
-                      <span>Reasoning default (optional)</span>
+                      <span>Reasoning</span>
                       <input
                         type="text"
                         value={editing.draft.reasoning}
@@ -429,10 +431,25 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                         <input
                           type="text"
                           placeholder="efforts (low,high)"
-                          title="Reasoning efforts (comma separated)"
+                          title="Efforts (comma separated)"
                           value={model.efforts}
                           onChange={(e) => patchModel(index, { efforts: e.target.value })}
                         />
+                        <label
+                          className="pm-vision"
+                          title="Vision input (input: [text, image])"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={modelHasVision(model.input)}
+                            onChange={(e) =>
+                              patchModel(index, {
+                                input: toggleVisionInput(model.input, e.target.checked),
+                              })
+                            }
+                          />
+                          Vision
+                        </label>
                         <button
                           type="button"
                           className="btn small danger"
@@ -450,7 +467,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                   </div>
                   <div className="pm-actions">
                     <span className="field-hint">
-                      Env ref name only; never a key value. https:// (or http:// localhost/127.0.0.1).
+                      Env ref name only; https:// or localhost http://
                     </span>
                     <span className="spacer" />
                     <button type="button" className="btn small primary" disabled={busy} onClick={saveEditing}>
@@ -462,7 +479,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
 
               <div className="pm-providers">
                 {providers.length === 0 ? (
-                  <div className="empty">No providers discovered.</div>
+                  <div className="empty">No providers.</div>
                 ) : (
                   providers.map((provider) => (
                     <div className="pm-provider" key={provider.id}>
@@ -498,17 +515,20 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                           <span className="badge">reasoning: {provider.reasoning}</span>
                         ) : null}
                         <span className="pm-url" title={provider.baseURL ?? ""}>
-                          {provider.baseURL || "(base URL inherited from profile)"}
+                          {provider.baseURL || "(profile base URL)"}
                         </span>
                       </div>
                       <div className="pm-models">
                         {(provider.models ?? []).map((model) => (
                           <span
-                            className="badge"
+                            className={`badge${modelHasVision(model.input) ? " vision" : ""}`}
                             key={model.id}
                             title={[
                               model.contextWindow ? `context ${model.contextWindow}` : "",
                               model.maxTokens ? `max ${model.maxTokens}` : "",
+                              model.input && model.input.length > 0
+                                ? `input ${model.input.join("/")}`
+                                : "",
                             ]
                               .filter(Boolean)
                               .join(" · ")}
@@ -517,6 +537,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                             {model.efforts && model.efforts.length > 0
                               ? ` · ${model.efforts.join("/")}`
                               : ""}
+                            {modelHasVision(model.input) ? " · vision" : ""}
                           </span>
                         ))}
                       </div>
@@ -527,7 +548,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
 
               <div className="pm-section">
                 <div className="pm-editor-head">
-                  <strong>Worker assignments</strong>
+                  <strong>Workers</strong>
                 </div>
                 {workers.length === 0 ? (
                   <div className="empty">No workers.</div>
@@ -596,7 +617,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                   </button>
                 </div>
                 <div className="field-hint">
-                  Writes worker model patch/assignment only; no wake/spawn.
+                  Writes model assignment only; no wake/spawn.
                 </div>
               </div>
             </>

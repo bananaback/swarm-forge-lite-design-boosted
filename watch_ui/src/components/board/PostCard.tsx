@@ -1,7 +1,7 @@
 import { memo, useRef, useState } from "react";
 import { agentColor, operatorNameAliases, renderBoardMarkdown } from "../../lib/boardMarkdown";
 import { fmtTime } from "../../lib/format";
-import type { OperatorInfo, Post, PromptResponse } from "../../types";
+import type { OperatorInfo, Post, PostAttachment, PromptResponse } from "../../types";
 
 export interface PostCardProps {
   post: Post;
@@ -10,6 +10,33 @@ export interface PostCardProps {
   color?: string;
   knownMentions?: ReadonlySet<string>;
   onFetchPrompt?: (worker: string, password: string) => Promise<PromptResponse>;
+}
+
+function attachmentUrl(attachment: PostAttachment): string {
+  const url = String(attachment.url || "");
+  if (url.startsWith("/api/attachments/")) return url;
+  return `/api/attachments/${encodeURIComponent(String(attachment.id || ""))}`;
+}
+
+function PostThumb({ att }: { att: PostAttachment }) {
+  const [broken, setBroken] = useState(false);
+  const url = attachmentUrl(att);
+  const label = String(att.filename || "attached image");
+  return (
+    <a
+      className={`post-att${broken ? " broken" : ""}`}
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={label}
+    >
+      {broken ? (
+        <span className="post-att-fail">unavailable</span>
+      ) : (
+        <img src={url} alt={label} loading="lazy" decoding="async" onError={() => setBroken(true)} />
+      )}
+    </a>
+  );
 }
 
 interface WelcomeFields {
@@ -179,6 +206,19 @@ function PostCardImpl({ post, operator, role, color, knownMentions, onFetchPromp
       <div className="post-body">
         {renderBoardMarkdown(text, (name) => agentColor(name, operator), knownMentions)}
       </div>
+      {Array.isArray(post.attachments) && post.attachments.length > 0 ? (
+        <div className="post-atts">
+          {post.attachments
+            .filter(
+              (att): att is PostAttachment =>
+                !!att && typeof att.id === "string" && att.id.trim() !== "",
+            )
+            .slice(0, 4)
+            .map((att) => (
+              <PostThumb key={att.id} att={att} />
+            ))}
+        </div>
+      ) : null}
       {isWelcome && worker ? (
         <>
           <button className="prompt-toggle mono" type="button" onClick={togglePrompt} disabled={busy}>

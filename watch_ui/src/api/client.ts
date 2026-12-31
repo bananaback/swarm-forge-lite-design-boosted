@@ -17,6 +17,7 @@ import type {
   ModelsConfigResponse,
   ModelsSwitchResponse,
   PostResponse,
+  PostAttachment,
   PromptResponse,
   StreamHandlers,
   StreamMeta,
@@ -166,6 +167,7 @@ export interface SendPostInput {
   swarm?: string | null;
   channel?: string;
   text: string;
+  attachments?: Array<{ id: string; filename?: string }>;
 }
 
 /** POST /api/post. Accepts an object or a bare text string. */
@@ -175,12 +177,89 @@ export function sendPost(input: SendPostInput | string, opts: RequestOptions = {
   if (typeof input !== "string") {
     if (input.swarm) body.swarm = input.swarm;
     if (input.channel) body.channel = input.channel;
+    if (input.attachments && input.attachments.length > 0) body.attachments = input.attachments;
   }
   return requestJson<PostResponse>("/api/post", jsonPostInit(body, opts), opts);
 }
 
 /** Alias kept for callers that name the operation after the message. */
 export const postMessage = sendPost;
+
+// ---- image attachments -----------------------------------------------------
+
+export const ATTACHMENT_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export const ATTACHMENT_MAX_COUNT = 4;
+export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+export const ATTACHMENT_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+
+export interface AttachmentCandidate {
+  type: string;
+  size: number;
+}
+
+/**
+ * Pre-check one intake batch as a whole against the server caps. Returns a
+ * user-facing error string or null when the batch may enter the rail.
+ */
+export function validateAttachmentBatch(
+  files: readonly AttachmentCandidate[],
+  existingCount = 0,
+  existingBytes = 0,
+): string | null {
+  if (files.length === 0) return null;
+  const allowed = ATTACHMENT_MEDIA_TYPES as readonly string[];
+  if (files.some((file) => !allowed.includes(file.type))) {
+    return "Only PNG, JPEG, WebP, or GIF images are allowed.";
+  }
+  if (existingCount + files.length > ATTACHMENT_MAX_COUNT) {
+    return `Too many images (max ${ATTACHMENT_MAX_COUNT} per post).`;
+  }
+  if (files.some((file) => file.size > ATTACHMENT_MAX_BYTES)) {
+    return "Image too large (max 10 MB).";
+  }
+  if (existingBytes + files.reduce((sum, file) => sum + file.size, 0) > ATTACHMENT_MAX_TOTAL_BYTES) {
+    return "Images too large (max 20 MB total).";
+  }
+  return null;
+}
+
+/** Upload one image's raw bytes; returns the canonical stored attachment ref. */
+export async function uploadAttachment(file: File, signal?: AbortSignal): Promise<PostAttachment> {
+  let res: Response;
+  try {
+    res = await fetch("/api/attachments", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": file.type,
+        "X-Attachment-Name": encodeURIComponent(file.name || "image"),
+      },
+      body: file,
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    throw new ApiError(0, `network error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const body = await readBody(res);
+  if (!res.ok) {
+    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+    const code = typeof rec?.code === "string" ? rec.code : "";
+    const message =
+      code === "attachment_too_large"
+        ? "Image too large (max 10 MB)."
+        : code === "unsupported_media_type" || code === "invalid_image" || code === "media_type_mismatch"
+          ? "Only PNG, JPEG, WebP, or GIF images are allowed."
+          : errorMessageFromPayload(body, res.statusText || `HTTP ${res.status}`);
+    throw new ApiError(res.status, message, body);
+  }
+  const attachment =
+    body && typeof body === "object" ? (body as { attachment?: PostAttachment }).attachment : undefined;
+  if (!attachment || typeof attachment.id !== "string") {
+    throw new ApiError(0, "invalid upload response", body);
+  }
+  return attachment;
+}
 
 export interface PromptParams {
   swarm: string;

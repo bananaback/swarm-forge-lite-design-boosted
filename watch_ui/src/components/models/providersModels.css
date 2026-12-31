@@ -78,7 +78,7 @@
 }
 .pm-model-row {
   display: grid;
-  grid-template-columns: 1.4fr 1.2fr 0.7fr 0.7fr 1.2fr auto;
+  grid-template-columns: 1.4fr 1.2fr 0.7fr 0.7fr 1.2fr auto auto;
   gap: 4px;
   align-items: center;
   width: 100%;
@@ -87,6 +87,16 @@
   width: 100%;
   min-width: 0;
 }
+.pm-vision {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.pm-model-row .pm-vision input { width: auto; margin: 0; }
+.badge.vision { border-color: #60a5fa; color: #93c5fd; }
 .pm-providers {
   display: flex;
   flex-direction: column;

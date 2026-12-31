@@ -177,6 +177,7 @@ def append_post(
     channel: str = DEFAULT_CHANNEL,
     worker_names: Iterable[str] = (),
     hop: int = 0,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     target_channel = channel or DEFAULT_CHANNEL
     channels = board.setdefault("channels", {})
@@ -207,6 +208,8 @@ def append_post(
             "channels": mentions["channels"],
         },
     }
+    if attachments:
+        post["attachments"] = [dict(a) for a in attachments if isinstance(a, Mapping)]
     board.setdefault("posts", []).append(post)
     return post
 
@@ -412,4 +415,20 @@ def parse_resource_directives(text: str) -> list[dict[str, str]]:
 
 
 def format_post_line(post: Mapping[str, Any]) -> str:
-    return f"#{post['seq']} [{post['channel']}] {post['from']}: {post['text']}"
+    line = f"#{post['seq']} [{post['channel']}] {post['from']}: {post['text']}"
+    attachments = post.get("attachments")
+    if isinstance(attachments, list) and attachments:
+        refs = []
+        for att in attachments:
+            if not isinstance(att, Mapping):
+                continue
+            att_id = str(att.get("id") or "")
+            if not att_id:
+                continue
+            media = str(att.get("mediaType") or "image")
+            size = att.get("size")
+            url = str(att.get("url") or f"/api/attachments/{att_id}")
+            refs.append(f"{att_id} ({media}, {size}B, {url})")
+        if refs:
+            line += " [attachments: " + ", ".join(refs) + "]"
+    return line
