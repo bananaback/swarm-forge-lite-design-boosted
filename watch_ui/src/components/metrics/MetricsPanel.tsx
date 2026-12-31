@@ -67,7 +67,14 @@ function fmt(k: 0 | 1 | 2, v: number | null): string {
     const s = v / 1000;
     return `${s.toFixed(s >= 10 ? 1 : 2)}s`;
   }
-  return `${Math.round(v)}${k === 2 ? "%" : ""}`;
+  return k === 2 ? (v >= 100 ? "100%" : `${v.toFixed(1)}%`) : `${Math.round(v)}`;
+}
+
+function tier(k: 0 | 1 | 2, v: number | null): string {
+  if (v === null) return "";
+  if (k === 0) return v >= 500 ? "max" : v >= 300 ? "god" : v >= 200 ? "good" : v >= 100 ? "base" : v >= 50 ? "low" : "bad";
+  if (k === 1) return v <= 500 ? "max" : v <= 1000 ? "god" : v <= 2500 ? "good" : v <= 5000 ? "base" : v <= 15000 ? "low" : "bad";
+  return v >= 99.9 ? "max" : v >= 99.5 ? "god" : v >= 99 ? "good" : v >= 98 ? "base" : v >= 97 ? "low" : "bad";
 }
 
 function age(ts: number): string {
@@ -111,16 +118,21 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
             <div className="mc" key={w.name} data-state={w.state}>
               <div>
                 <b>{w.name}</b>
-                <span>{w.role || w.model}</span>
+                <span>{w.role}</span>
               </div>
+              <div className="mm">{w.model}</div>
               {rows.map((unit, k) => {
                 const kk = k as 0 | 1 | 2;
                 const v = last ? last[kk + 1] ?? null : null;
                 const pts = s.length ? s.map((x) => x[kk + 1] ?? null) : [null, null];
                 const [lo, hi] = scale(pts, kk === 2 ? 100 : 0);
+                const t = tier(kk, v);
                 return (
-                  <div className="mr" key={k}>
-                    <span>{fmt(kk, v)}</span>
+                  <div className="mr" key={k} data-tier={t}>
+                    <span>
+                      {fmt(kk, v)}
+                      {t ? <i>{t}</i> : null}
+                    </span>
                     <svg viewBox="0 0 300 66" preserveAspectRatio="none">
                       <line x1="34" y1="4" x2="34" y2="48" />
                       <line x1="34" y1="4" x2="297" y2="4" />

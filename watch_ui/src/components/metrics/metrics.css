@@ -7,16 +7,21 @@
 .mc>div:first-child::before{content:"";flex-shrink:0;width:6px;height:6px;border-radius:50%;background:#71717a}
 .mc[data-state=working]>div:first-child::before{background:#4ade80}
 .mc>div:first-child span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-align:right;font-size:9.5px;color:var(--text-3,#6a6d78)}
-.mr{display:grid;grid-template-columns:1fr auto;align-items:center;gap:0 6px;margin-top:2px}
+.mm{font-family:var(--mono,monospace);font-size:9px;color:var(--text-3,#6a6d78);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:-2px 0 2px;padding-left:12px}
+.mr{display:grid;grid-template-columns:1fr auto;align-items:center;gap:0 6px;margin-top:2px;padding-left:5px;border-left:2px solid var(--tc,transparent);border-radius:2px;background:color-mix(in srgb,var(--tc,transparent) 8%,transparent)}
+.mr[data-tier=bad]{--tc:#fb7185}
+.mr[data-tier=low]{--tc:#fb923c}
+.mr[data-tier=base]{--tc:#34d399}
+.mr[data-tier=good]{--tc:#22d3ee}
+.mr[data-tier=god]{--tc:#a78bfa}
+.mr[data-tier=max]{--tc:#fbbf24}
 .mr::before{font-size:10px;color:var(--text-3,#6a6d78)}
-.mr:nth-child(2)::before{content:"tok/s"}
-.mr:nth-child(3)::before{content:"TTFT"}
-.mr:nth-child(4)::before{content:"cache hit"}
-.mr:nth-child(2) path{stroke:#22d3ee}
-.mr:nth-child(3) path{stroke:#fbbf24}
-.mr:nth-child(4) path{stroke:#34d399}
-.mr span{font-family:var(--mono,monospace);font-size:11px;color:var(--text-2,#a1a1aa);text-align:right;white-space:nowrap}
+.mr:nth-child(3)::before{content:"tok/s"}
+.mr:nth-child(4)::before{content:"TTFT"}
+.mr:nth-child(5)::before{content:"cache hit"}
+.mr span{font-family:var(--mono,monospace);font-size:11px;color:var(--tc,var(--text-2));text-align:right;white-space:nowrap}
+.mr i{font-style:normal;font-size:8px;font-weight:700;margin-left:4px;text-transform:uppercase;color:var(--tc,#a1a1aa);background:color-mix(in srgb,var(--tc,#a1a1aa) 16%,transparent);padding:0 3px;border-radius:3px}
 .mr svg{grid-column:1/-1;width:100%;height:68px;margin-top:1px}
 .mr svg text{fill:var(--text-3,#6a6d78);font-size:8px;font-family:var(--mono,monospace)}
 .mr svg line{stroke:var(--border,#1e2028);stroke-width:1;vector-effect:non-scaling-stroke}
-.mk path{fill:none;stroke-width:1.5}
+.mr svg path{fill:none;stroke-width:1.6;vector-effect:non-scaling-stroke;stroke:var(--tc,#22d3ee)}
