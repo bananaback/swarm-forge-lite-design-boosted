@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MetricsPanel, orderWorkers, smoothPath } from "../../src/components/metrics/MetricsPanel";
+import { MetricsPanel, localUsageSummary, orderWorkers, smoothPath } from "../../src/components/metrics/MetricsPanel";
 import { makeWorker } from "./helpers";
 
 describe("MetricsPanel", () => {
@@ -34,6 +34,47 @@ describe("MetricsPanel", () => {
     expect((html.match(/class="mc"/g) ?? []).length).toBe(1);
     expect((html.match(/class="mr"/g) ?? []).length).toBe(3);
     expect((html.match(/<svg/g) ?? []).length).toBe(3);
+  });
+
+  it("shows working count, room totals, context bar, and turn usage stats", () => {
+    const workers = [
+      makeWorker("metrics-busy", {
+        state: "working",
+        usage: { inputTokens: 50_000, cacheReadTokens: 50_000, outputTokens: 250, totalTokens: 100_250 },
+      }),
+      makeWorker("metrics-idle", { state: "waiting", usage: { inputTokens: 10, cacheReadTokens: 20 } }),
+    ];
+    const html = renderToStaticMarkup(createElement(MetricsPanel, { workers }));
+    expect(html).toContain("1 working");
+    expect(html).toContain("1 idle");
+    expect(html).toContain("Σ 100.3k total");
+    expect(html).toContain('class="cb"');
+    expect(html).toContain('class="cu"');
+    expect(html).toContain("100.0k / 1.0M · 10%");
+    expect(html).toContain("<span>total</span>");
+    expect(html).toContain("<span>output</span>");
+    expect(html).toContain("<span>cached</span>");
+    expect(html).toContain("<span>turn in</span>");
+  });
+
+  it("derives usage summary from dshStats stepMetrics and turnUsage", () => {
+    const w = makeWorker("summary", {
+      dshStats: {
+        turn: 7,
+        turnUsage: { inputTokens: 100, cacheReadTokens: 300, cacheWriteTokens: 100, outputTokens: 50, totalTokens: 550 },
+        stepMetrics: [
+          { usage: { inputTokens: 40, cacheReadTokens: 80, cacheWriteTokens: 10 } },
+        ],
+      },
+    });
+    expect(localUsageSummary(w)).toEqual({
+      turn: 7,
+      totalTokens: 550,
+      outputTokens: 50,
+      cacheReadTokens: 300,
+      turnInputTokens: 500,
+      contextTokens: 130,
+    });
   });
 });
 

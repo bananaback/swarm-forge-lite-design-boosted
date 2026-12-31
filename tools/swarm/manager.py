@@ -1928,6 +1928,10 @@ class SwarmManager:
                 worker["lastTool"] = telemetry["lastTool"]
             if telemetry.get("usage"):
                 worker["usage"] = telemetry["usage"]
+            if isinstance(telemetry.get("contextTokens"), (int, float)) and not isinstance(
+                telemetry.get("contextTokens"), bool
+            ):
+                worker["contextTokens"] = max(0, int(telemetry["contextTokens"]))
             if "dshStats" in telemetry:
                 worker["dshStats"] = telemetry.get("dshStats")
             if "ttftMs" in telemetry:
@@ -1987,6 +1991,8 @@ class SwarmManager:
                 worker["lastTool"] = tel["lastTool"]
             if tel.get("usage"):
                 worker["usage"] = tel["usage"]
+            if isinstance(tel.get("contextTokens"), (int, float)) and not isinstance(tel.get("contextTokens"), bool):
+                worker["contextTokens"] = max(0, int(tel["contextTokens"]))
             if "dshStats" in tel:
                 worker["dshStats"] = tel.get("dshStats")
             if "ttftMs" in tel:

@@ -193,6 +193,7 @@ def create_dsh_telemetry(initial: dict[str, Any] | None = None) -> dict[str, Any
         "finalText": None,
         "finalReason": None,
         "usage": dict(init["usage"]) if isinstance(init.get("usage"), dict) else None,
+        "contextTokens": None,
         "ttftMs": None,
         "tokPerSec": None,
         "dshStats": None,
@@ -264,6 +265,16 @@ def apply_json_event(
         usage = event.get("usage")
         if isinstance(usage, dict):
             telemetry["usage"] = add_usage_totals(telemetry.get("usage"), usage)
+            prompt = 0
+            for camel, snake in (
+                ("inputTokens", "input_tokens"),
+                ("cacheReadTokens", "cache_read_tokens"),
+                ("cacheWriteTokens", "cache_write_tokens"),
+            ):
+                v = usage.get(camel, usage.get(snake))
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    prompt += int(v)
+            telemetry["contextTokens"] = prompt
         record["phase"] = phase
         if event.get("reason"):
             record["reason"] = event["reason"]

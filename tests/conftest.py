@@ -110,9 +110,17 @@ def _isolate_worker_turn_env(monkeypatch):
 
     A worker turn exports SWARM_IN_WORKER_TURN=1, which makes manager wakes
     defer to launchQueue instead of launching directly. Contract tests assume
-    direct launches, so drop that marker so the same suite passes in both places.
+    direct launches, and a worker turn also exports SWARM_BOARD_HOME pointing at
+    the live room (whose runner_backend.json now defaults to native); drop those
+    ambient backend selectors so fake-dsh contract tests stay hermetic.
     """
-    monkeypatch.delenv("SWARM_IN_WORKER_TURN", raising=False)
+    for key in (
+        "SWARM_IN_WORKER_TURN",
+        "SWARM_BOARD_HOME",
+        "SWARM_RUNNER_BACKEND",
+        "SWARM_RUNNER",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture(name="run_tool")

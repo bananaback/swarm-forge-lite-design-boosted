@@ -14,6 +14,7 @@ import secrets
 import select
 import signal
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -78,6 +79,71 @@ def _as_list(val: Any) -> list[Any]:
     if not val:
         return []
     return list(val) if isinstance(val, list) else list(val.values())
+
+
+def _metric_tokens(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
+def _metric_field(usage: dict[str, Any], camel: str, snake: str) -> Any:
+    return usage[camel] if camel in usage else usage.get(snake)
+
+
+def _native_events_db_path() -> Path | None:
+    home = os.environ.get("DSH_HOME")
+    base = Path(home).expanduser() if home else (Path.home() / ".dsh")
+    path = base / "native-runner" / "sessions.sqlite"
+    return path if path.is_file() else None
+
+
+def _metrics_usage_summary(worker: dict[str, Any], lifetime: dict[str, int] | None = None) -> dict[str, Any]:
+    """Compact current/latest turn + context usage summary for the Metrics overlay."""
+    stats = worker.get("dshStats") if isinstance(worker.get("dshStats"), dict) else {}
+    turn_usage = stats.get("turnUsage") if isinstance(stats.get("turnUsage"), dict) else None
+    usage = worker.get("usage") if isinstance(worker.get("usage"), dict) else (
+        turn_usage if turn_usage is not None else {}
+    )
+    input_tok = _metric_tokens(usage.get("inputTokens"))
+    cache_read = _metric_tokens(usage.get("cacheReadTokens"))
+    cache_write = _metric_tokens(usage.get("cacheWriteTokens"))
+    output_tok = _metric_tokens(usage.get("outputTokens"))
+    total_tok = _metric_tokens(usage.get("totalTokens"))
+    turn_input = input_tok + cache_read + cache_write
+    if lifetime and lifetime.get("total", 0) > 0:
+        total_tok = lifetime["total"]
+        output_tok = lifetime.get("output", 0)
+        cache_read = lifetime.get("cacheRead", 0)
+    elif total_tok < turn_input + output_tok:
+        total_tok = turn_input + output_tok
+    live_context = worker.get("contextTokens")
+    if isinstance(live_context, (int, float)) and not isinstance(live_context, bool) and live_context > 0:
+        context_tok = int(live_context)
+    else:
+        context_tok = turn_input
+        steps = stats.get("stepMetrics") if isinstance(stats.get("stepMetrics"), list) else []
+        for step in reversed(steps):
+            step_usage = step.get("usage") if isinstance(step, dict) and isinstance(step.get("usage"), dict) else None
+            if step_usage is not None:
+                context_tok = (
+                    _metric_tokens(step_usage.get("inputTokens"))
+                    + _metric_tokens(step_usage.get("cacheReadTokens"))
+                    + _metric_tokens(step_usage.get("cacheWriteTokens"))
+                )
+                break
+    turn_raw = stats.get("turn")
+    if isinstance(turn_raw, bool) or not isinstance(turn_raw, (int, float)):
+        turn_raw = worker.get("turnCount")
+    turn_val = int(turn_raw) if isinstance(turn_raw, (int, float)) and not isinstance(turn_raw, bool) else 0
+    return {
+        "turn": turn_val,
+        "totalTokens": total_tok,
+        "outputTokens": output_tok,
+        "cacheReadTokens": cache_read,
+        "turnInputTokens": turn_input,
+        "contextTokens": context_tok,
+    }
 
 
 def _parse_iso_ms(ts: Any) -> int | None:
@@ -146,6 +212,8 @@ class _WatchState:
         self.operator_role = (operator_role or os.environ.get("SWARM_OPERATOR_ROLE") or "Operator").strip() or "Operator"
         self._roots_cache_lock = threading.Lock()
         self._roots_cache: tuple[tuple[Any, ...], list[dict[str, str]]] | None = None
+        self._usage_cache_lock = threading.Lock()
+        self._usage_cache: dict[str, tuple[int, dict[str, int]]] = {}
 
     def operator(self) -> dict[str, str]:
         return {"name": self.operator_name, "role": self.operator_role, "color": "#34d399"}
@@ -244,6 +312,7 @@ class _WatchState:
         if swarm is None:
             return None
         workers: dict[str, list[list[Any]]] = {}
+        summary: dict[str, dict[str, Any]] = {}
         for name, w in (swarm.get("workers") or {}).items():
             if not isinstance(w, dict):
                 continue
@@ -254,7 +323,58 @@ class _WatchState:
                     if isinstance(sample, list) and len(sample) >= 5:
                         out.append([sample[0], sample[2], sample[3], sample[4]])
             workers[str(name)] = out
-        return {"ok": True, "swarmId": sid, "workers": workers}
+            summary[str(name)] = _metrics_usage_summary(w, self._lifetime_usage(str(w.get("sessionId") or "")))
+        return {"ok": True, "swarmId": sid, "workers": workers, "summary": summary}
+
+    def _lifetime_usage(self, session_id: str) -> dict[str, int] | None:
+        """Sum assistant_message usage over a worker's native session (cached, incremental)."""
+        if not session_id or not is_safe_id(session_id):
+            return None
+        db = _native_events_db_path()
+        if db is None:
+            return None
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.25)
+            try:
+                row = con.execute(
+                    "select coalesce(max(seq),0) from events where session_id=?",
+                    (session_id,),
+                ).fetchone()
+                max_seq = int(row[0] or 0) if row else 0
+                if max_seq <= 0:
+                    return None
+                with self._usage_cache_lock:
+                    cached = self._usage_cache.get(session_id)
+                after = cached[0] if cached else 0
+                totals = dict(cached[1]) if cached else {"total": 0, "output": 0, "cacheRead": 0}
+                if cached is not None and max_seq < after:
+                    after = 0
+                    totals = {"total": 0, "output": 0, "cacheRead": 0}
+                if cached is None or max_seq > after:
+                    rows = con.execute(
+                        "select data from events where session_id=? and type='assistant_message' and seq>? order by seq",
+                        (session_id, after),
+                    ).fetchall()
+                    for (raw,) in rows:
+                        try:
+                            data = json.loads(raw)
+                        except (TypeError, json.JSONDecodeError):
+                            continue
+                        usage = data.get("usage") if isinstance(data, dict) and isinstance(data.get("usage"), dict) else {}
+                        inp = _metric_tokens(_metric_field(usage, "inputTokens", "input_tokens"))
+                        cache_read = _metric_tokens(_metric_field(usage, "cacheReadTokens", "cache_read_tokens"))
+                        cache_write = _metric_tokens(_metric_field(usage, "cacheWriteTokens", "cache_write_tokens"))
+                        output = _metric_tokens(_metric_field(usage, "outputTokens", "output_tokens"))
+                        totals["total"] += inp + cache_read + cache_write + output
+                        totals["output"] += output
+                        totals["cacheRead"] += cache_read
+                    with self._usage_cache_lock:
+                        self._usage_cache[session_id] = (max_seq, totals)
+                return totals if totals.get("total", 0) > 0 else None
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
 
     def read_jsonl_tail(self, log_file: Path, limit: int = 180) -> tuple[list[dict[str, Any]], int]:
         try:

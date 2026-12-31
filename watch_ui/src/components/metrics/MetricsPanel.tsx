@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { WorkerInfo } from "../../types";
+import { fmtTok } from "../../lib/format";
 import "./metrics.css";
 
 export interface MetricsPanelProps {
@@ -7,6 +8,57 @@ export interface MetricsPanelProps {
 }
 
 type Sample = [number, number | null, number | null, number | null];
+
+interface UsageSummary {
+  turn?: number;
+  totalTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  turnInputTokens?: number;
+  contextTokens?: number;
+}
+
+const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+
+function fmtBig(n?: number | null): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "—";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+
+function count(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Local fallback while /api/metrics summary is loading (or for SSR/tests). */
+export function localUsageSummary(w: WorkerInfo): UsageSummary {
+  const dsh = (w.dshStats || {}) as Record<string, unknown>;
+  const raw = (dsh.turnUsage && typeof dsh.turnUsage === "object" ? dsh.turnUsage : w.usage) as
+    | Record<string, unknown>
+    | undefined;
+  const u = raw || {};
+  const input = count(u.inputTokens);
+  const cacheRead = count(u.cacheReadTokens);
+  const cacheWrite = count(u.cacheWriteTokens);
+  const output = count(u.outputTokens);
+  const turnInput = input + cacheRead + cacheWrite;
+  let context = turnInput;
+  const steps = Array.isArray(dsh.stepMetrics) ? dsh.stepMetrics : [];
+  const last = steps.length ? (steps[steps.length - 1] as Record<string, unknown>) : undefined;
+  const lastUsage = last && typeof last.usage === "object" ? (last.usage as Record<string, unknown>) : undefined;
+  if (lastUsage) context = count(lastUsage.inputTokens) + count(lastUsage.cacheReadTokens) + count(lastUsage.cacheWriteTokens);
+  return {
+    turn: count(dsh.turn) || w.turnCount || 0,
+    totalTokens: Math.max(count(u.totalTokens), turnInput + output),
+    outputTokens: output,
+    cacheReadTokens: cacheRead,
+    turnInputTokens: turnInput,
+    contextTokens: context,
+  };
+}
 
 function scale(values: readonly (number | null)[], max = 0): [number, number] {
   let lo = Infinity;
@@ -114,6 +166,8 @@ export function orderWorkers(workers: WorkerInfo[], prev: string[]): string[] {
 
 export function MetricsPanel({ workers }: MetricsPanelProps) {
   const [hist, setHist] = useState<Record<string, Sample[]>>({});
+  const [stats, setStats] = useState<Record<string, UsageSummary>>({});
+  const [windows, setWindows] = useState<Record<string, number>>({});
   const order = useRef<string[]>([]);
   useEffect(() => {
     let alive = 1;
@@ -121,7 +175,10 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
       fetch("/api/metrics")
         .then((r) => r.json())
         .then((d) => {
-          if (alive && d && d.workers) setHist(d.workers as Record<string, Sample[]>);
+          if (alive && d && d.workers) {
+            setHist(d.workers as Record<string, Sample[]>);
+            if (d.summary && typeof d.summary === "object") setStats(d.summary as Record<string, UsageSummary>);
+          }
         })
         .catch(() => {});
     };
@@ -132,6 +189,25 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
       clearInterval(id);
     };
   }, []);
+  useEffect(() => {
+    let alive = 1;
+    fetch("/api/models")
+      .then((r) => r.json())
+      .then((d) => {
+        if (!alive || !d || !Array.isArray(d.models)) return;
+        const map: Record<string, number> = {};
+        for (const m of d.models) {
+          if (m && typeof m.id === "string" && typeof m.contextWindow === "number" && m.contextWindow > 0) {
+            map[m.id] = m.contextWindow;
+          }
+        }
+        setWindows(map);
+      })
+      .catch(() => {});
+    return () => {
+      alive = 0;
+    };
+  }, []);
 
   const list = workers.filter((w) => w.state !== "killed");
   const byName = new Map(list.map((w) => [w.name, w]));
@@ -139,16 +215,60 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
   order.current = names;
   const sorted = names.map((n) => byName.get(n)).filter((w): w is WorkerInfo => !!w);
   const rows = ["", "ms", "%"];
+  const tok = (n?: number | null): string => fmtBig(n);
+  const cards = sorted.map((w) => {
+    const sum = stats[w.name] ?? localUsageSummary(w);
+    const modelKey = w.model.replace(/:.*$/, "");
+    const win = windows[modelKey] ?? DEFAULT_CONTEXT_WINDOW;
+    const ctx = sum.contextTokens ?? 0;
+    const pct = win > 0 ? Math.min(100, (ctx / win) * 100) : 0;
+    const cc = pct >= 90 ? "#fb7185" : pct >= 75 ? "#fb923c" : pct >= 50 ? "#fbbf24" : "#22d3ee";
+    return { w, sum, win, ctx, pct, cc };
+  });
+  const working = cards.filter((c) => c.w.state === "working").length;
+  const roomTotal = cards.reduce((a, c) => a + (c.sum.totalTokens ?? 0), 0);
+  const roomOut = cards.reduce((a, c) => a + (c.sum.outputTokens ?? 0), 0);
+  const roomCached = cards.reduce((a, c) => a + (c.sum.cacheReadTokens ?? 0), 0);
 
   return (
     <div className="mo">
       <div className="mh">
         <b>Metrics</b>
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            marginLeft: 4,
+            padding: "1px 7px",
+            borderRadius: 999,
+            fontSize: 11,
+            fontWeight: 700,
+            color: "#4ade80",
+            background: "#4ade801a",
+          }}
+        >
+          <i style={{ width: 5, height: 5, borderRadius: "50%", background: "#4ade80" }} />
+          {working} working
+        </span>
+        <span style={{ fontSize: 10, color: "var(--text-3)" }}>{cards.length - working} idle</span>
+        <span
+          style={{
+            marginLeft: "auto",
+            fontSize: 10,
+            color: "var(--text-3)",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+          }}
+        >
+          Σ {tok(roomTotal)} total · {tok(roomOut)} out · {tok(roomCached)} cached
+        </span>
       </div>
       <div className="mg">
-        {sorted.map((w) => {
-          const s = hist[w.name] ?? [];
-          const last = s[s.length - 1];
+        {cards.map(({ w, sum, win, ctx, pct, cc }) => {
+          const samples = hist[w.name] ?? [];
+          const last = samples[samples.length - 1];
           return (
             <div className="mc" key={w.name} data-state={w.state}>
               <div>
@@ -156,14 +276,44 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
                 <span>{w.role}</span>
               </div>
               <div className="mm">{w.model}</div>
+              <div
+                className="cb"
+                title={`context window ${win.toLocaleString()} tokens · latest step prompt ${ctx.toLocaleString()} tokens`}
+              >
+                <span style={{ color: "var(--text-2)" }}>CTX</span>
+                <span className="ct">
+                  <i style={{ width: `${pct}%`, background: cc }} />
+                </span>
+                <span>
+                  {fmtTok(ctx)} / {fmtTok(win)} · {pct >= 10 ? Math.round(pct) : pct.toFixed(1)}%
+                </span>
+              </div>
+              <div className="cu">
+                <div title="session total tokens consumed (prompt incl. cached + output)">
+                  <span>total</span>
+                  <b>{tok(sum.totalTokens)}</b>
+                </div>
+                <div title="session output tokens contributed">
+                  <span>output</span>
+                  <b>{tok(sum.outputTokens)}</b>
+                </div>
+                <div title="session cached input tokens (cache read)">
+                  <span>cached</span>
+                  <b>{tok(sum.cacheReadTokens)}</b>
+                </div>
+                <div title="current/latest turn input amount (uncached + cached + cache write)">
+                  <span>turn in</span>
+                  <b>{tok(sum.turnInputTokens)}</b>
+                </div>
+              </div>
               {rows.map((unit, k) => {
                 const kk = k as 0 | 1 | 2;
                 const v = last ? last[kk + 1] ?? null : null;
-                const pts = s.length ? s.map((x) => x[kk + 1] ?? null) : [null, null];
+                const pts = samples.length ? samples.map((x) => x[kk + 1] ?? null) : [null, null];
                 const [lo, hi] = scale(pts, kk === 2 ? 100 : 0);
                 const t = tier(kk, v);
                 return (
-                  <div className="mr" key={k} data-tier={t}>
+                  <div className="mr" key={k} data-k={k} data-tier={t}>
                     <span>
                       {fmt(kk, v)}
                       {t ? <i>{t}</i> : null}
@@ -176,11 +326,11 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
                       <text x="30" y="8" textAnchor="end">{fmt(kk, hi)}</text>
                       <text x="30" y="30" textAnchor="end">{fmt(kk, (lo + hi) / 2)}</text>
                       <text x="30" y="52" textAnchor="end">{fmt(kk, lo)}</text>
-                      <text x="34" y="64">{s.length ? age(s[0]![0]) : ""}</text>
+                      <text x="34" y="64">{samples.length ? age(samples[0]![0]) : ""}</text>
                       <text x="165" y="64" textAnchor="middle">
-                        {s.length ? age(s[Math.floor((s.length - 1) / 2)]![0]) : ""}
+                        {samples.length ? age(samples[Math.floor((samples.length - 1) / 2)]![0]) : ""}
                       </text>
-                      <text x="297" y="64" textAnchor="end">{s.length ? age(s[s.length - 1]![0]) : ""}</text>
+                      <text x="297" y="64" textAnchor="end">{samples.length ? age(samples[samples.length - 1]![0]) : ""}</text>
                       <path d={smoothPath(pts, lo, hi)} />
                     </svg>
                   </div>
