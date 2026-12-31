@@ -708,11 +708,14 @@ class SwarmManager:
         out: list[dict[str, Any]] = []
         total = 0
         adir = (self.store.home_dir / "attachments").resolve()
-        for post in posts:
+        # Keep the newest suffix when over the per-turn caps (deterministic,
+        # matching the wire layer's oldest-first offload) and restore the
+        # chronological order before returning.
+        for post in reversed(posts):
             raw_atts = post.get("attachments") if isinstance(post, dict) else None
             if not isinstance(raw_atts, list):
                 continue
-            for att in raw_atts:
+            for att in reversed(raw_atts):
                 if not isinstance(att, dict):
                     continue
                 att_id = str(att.get("id") or "")
@@ -729,7 +732,8 @@ class SwarmManager:
                 if size <= 0 or size > self._ATTACHMENT_MAX_BYTES:
                     continue
                 if len(out) >= self._ATTACHMENT_MAX_PER_TURN or total + size > self._ATTACHMENT_MAX_TOTAL_BYTES:
-                    break
+                    out.reverse()
+                    return out or None
                 seen.add(att_id)
                 total += size
                 out.append(
@@ -740,6 +744,7 @@ class SwarmManager:
                         "path": str(path),
                     }
                 )
+        out.reverse()
         return out or None
 
     @staticmethod

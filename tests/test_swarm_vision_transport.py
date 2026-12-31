@@ -167,3 +167,27 @@ def test_runner_passes_attachment_env_to_native_only(tmp_path: Path, monkeypatch
     )
     assert res3["ok"] is True
     assert json.loads(cap3.read_text(encoding="utf-8"))["attachments_env"] is None
+
+
+def test_manager_attachment_caps_keep_newest_suffix_in_order(tmp_path: Path) -> None:
+    store = SwarmStore(tmp_path / "board")
+    mgr = SwarmManager(store, dsh_home=tmp_path / "dsh", launcher=_launcher_capture(tmp_path)[0])
+    ids = [
+        _store_attachment(store, PNG, "image/png", "shot.png")["id"] for _ in range(9)
+    ]
+    posts = [
+        {"attachments": [{"id": att_id, "filename": f"img-{i}.png", "mediaType": "image/png"}]}
+        for i, att_id in enumerate(ids)
+    ]
+    got = mgr._resolve_post_attachments(posts)
+    assert got is not None
+    assert [a["id"] for a in got] == ids[1:]
+    # Total-byte cap keeps the newest image and drops older ones.
+    old_cap = mgr._ATTACHMENT_MAX_TOTAL_BYTES
+    try:
+        mgr._ATTACHMENT_MAX_TOTAL_BYTES = len(PNG)
+        got = mgr._resolve_post_attachments(posts)
+    finally:
+        mgr._ATTACHMENT_MAX_TOTAL_BYTES = old_cap
+    assert got is not None
+    assert [a["id"] for a in got] == [ids[-1]]
