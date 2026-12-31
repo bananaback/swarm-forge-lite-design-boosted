@@ -235,6 +235,27 @@ class _WatchState:
             "operator": self.operator(),
         }
 
+    def metrics_history(self, swarm_id: str | None = None) -> dict[str, Any] | None:
+        """Read-only bounded per-worker metric history for the metrics overlay."""
+        sid = swarm_id or self.get_active_swarm_id()
+        if not sid or not is_safe_id(sid):
+            return None
+        swarm = self.store.load_swarm(sid, normalize=False)
+        if swarm is None:
+            return None
+        workers: dict[str, list[list[Any]]] = {}
+        for name, w in (swarm.get("workers") or {}).items():
+            if not isinstance(w, dict):
+                continue
+            hist = w.get("metricsHistory")
+            out: list[list[Any]] = []
+            if isinstance(hist, list):
+                for sample in hist[-120:]:
+                    if isinstance(sample, list) and len(sample) >= 5:
+                        out.append([sample[2], sample[3], sample[4]])
+            workers[str(name)] = out
+        return {"ok": True, "swarmId": sid, "workers": workers}
+
     def read_jsonl_tail(self, log_file: Path, limit: int = 180) -> tuple[list[dict[str, Any]], int]:
         try:
             st = log_file.stat()
@@ -3014,6 +3035,15 @@ def create_watch_server(
 
             if route in {"/api/models/config", "/api/models/switch", "/api/models/validate"}:
                 self._send_json(405, {"error": "Method not allowed"})
+                return
+
+            if route == "/api/metrics":
+                sid = (qs.get("swarm") or qs.get("id") or [None])[0]
+                data_metrics = watch_state.metrics_history(sid)
+                if data_metrics is None:
+                    self._send_json(404, {"error": "Swarm not found"})
+                else:
+                    self._send_json(200, data_metrics)
                 return
 
             if route == "/api/swarms":

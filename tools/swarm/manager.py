@@ -8,7 +8,7 @@ import re
 import signal
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -196,6 +196,114 @@ def _status_backend_view(resolved: Mapping[str, Any]) -> dict[str, Any]:
     if not view.get("valid", True):
         view["backend"] = "invalid"
     return view
+
+
+METRICS_HISTORY_MAX = 120
+
+
+def _finite_metric(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return float(value)
+
+
+def metrics_cache_hit_pct(usage: Any) -> float | None:
+    """Cache-read share of prompt input, matching dsh/ui (incl. cacheWrite + retry derivation)."""
+    if not isinstance(usage, Mapping):
+        return None
+    def _n(key: str) -> float | None:
+        v = _finite_metric(usage.get(key))
+        return None if v is None else max(0.0, v)
+    inp = _n("inputTokens") or 0.0
+    write = _n("cacheWriteTokens") or 0.0
+    read = _n("cacheReadTokens")
+    total = _n("totalTokens")
+    out = _n("outputTokens") or 0.0
+    if total is not None and total > 0:
+        derived = total - inp - out - write
+        if derived >= 0 and (read is None or derived > read):
+            read = derived
+    if read is None:
+        return None
+    denom = inp + read + write
+    return round(read / denom * 100.0, 2) if denom > 0 else None
+
+
+def _metric_sample(worker: dict[str, Any], *, turn: Any = None, ts_ms: int | None = None) -> list[Any]:
+    t = turn if isinstance(turn, int) and not isinstance(turn, bool) else worker.get("turnCount")
+    turn_val = int(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
+    return [
+        int(ts_ms if ts_ms is not None else time.time() * 1000),
+        turn_val,
+        _finite_metric(worker.get("tokPerSec")),
+        _finite_metric(worker.get("ttftMs")),
+        metrics_cache_hit_pct(worker.get("usage")),
+    ]
+
+
+def _iso_ms(value: Any) -> int | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+    except (ValueError, TypeError):
+        return None
+
+
+def seed_worker_metrics_history(worker: dict[str, Any], *, include_current: bool = True) -> list[list[Any]]:
+    """Seed a bounded history ring from latest turn stepMetrics (+ current metrics once)."""
+    if not isinstance(worker, dict):
+        return []
+    existing = worker.get("metricsHistory")
+    if isinstance(existing, list) and existing:
+        return existing
+    hist: list[list[Any]] = []
+    stats = worker.get("dshStats") if isinstance(worker.get("dshStats"), Mapping) else {}
+    written = _iso_ms(stats.get("writtenAt")) or int(time.time() * 1000)
+    steps = stats.get("stepMetrics") if isinstance(stats.get("stepMetrics"), list) else []
+    for m in steps:
+        if not isinstance(m, Mapping):
+            continue
+        t = _finite_metric(m.get("tokPerSec"))
+        ttft = _finite_metric(m.get("ttftMs"))
+        cache = metrics_cache_hit_pct(m.get("usage"))
+        if t is None and ttft is None and cache is None:
+            continue
+        turn = m.get("turn") if isinstance(m.get("turn"), (int, float)) and not isinstance(m.get("turn"), bool) else stats.get("turn")
+        hist.append([written, int(turn or 0), t, ttft, cache])
+    if include_current:
+        cur = _metric_sample(worker, turn=stats.get("turn"))
+        if any(v is not None for v in cur[2:]):
+            if not hist or hist[-1][2:] != cur[2:]:
+                hist.append(cur)
+        if len(hist) == 1:
+            hist.append(list(hist[0]))
+    hist = hist[-METRICS_HISTORY_MAX:]
+    if hist:
+        worker["metricsHistory"] = hist
+    return hist
+
+
+def record_worker_metrics_sample(worker: dict[str, Any], *, turn: Any = None) -> list[list[Any]]:
+    """Append one bounded sample when telemetry updated or a turn finished."""
+    if not isinstance(worker, dict):
+        return []
+    hist = worker.get("metricsHistory")
+    if not isinstance(hist, list) or not hist:
+        hist = seed_worker_metrics_history(worker, include_current=False)
+    if not isinstance(hist, list):
+        hist = []
+    sample = _metric_sample(worker, turn=turn)
+    if any(v is not None for v in sample[2:]):
+        if not hist:
+            hist.append(list(sample))
+        hist.append(sample)
+        if len(hist) > METRICS_HISTORY_MAX:
+            del hist[:-METRICS_HISTORY_MAX]
+        worker["metricsHistory"] = hist
+    return hist
 
 
 AGENT_CALLSIGNS = (
@@ -1828,6 +1936,7 @@ class SwarmManager:
                 worker["tokPerSec"] = telemetry.get("tokPerSec")
             if telemetry.get("events"):
                 worker["recentEvents"] = list(telemetry["events"])[-50:]
+            record_worker_metrics_sample(worker, turn=telemetry.get("turn"))
             worker["lastActivityAt"] = now_iso()
             if "activeTools" in telemetry:
                 self._sync_worker_activity(swarm, worker, telemetry.get("activeTools"))
@@ -1888,6 +1997,7 @@ class SwarmManager:
                 worker["recentEvents"] = list(tel["events"])[-50:]
             if tel.get("stderr"):
                 worker["lastStderr"] = tel["stderr"]
+            record_worker_metrics_sample(worker, turn=worker.get("turnCount"))
             succeeded = bool(result.get("ok")) or steered
             worker["lastError"] = None if steered else result.get("error")
             worker["lastAttempts"] = attempts

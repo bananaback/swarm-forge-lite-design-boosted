@@ -424,7 +424,7 @@ export function App() {
       ) : null}
       {metricsOpen ? (
         <Suspense fallback={null}>
-          <MetricsPanel workers={workers} onClose={handleOpenMetrics} />
+          <MetricsPanel workers={workers} />
         </Suspense>
       ) : null}
     </>

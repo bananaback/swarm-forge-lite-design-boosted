@@ -1,26 +1,12 @@
-import { fmtCacheHit } from "../../lib/format";
+import { useEffect, useState } from "react";
 import type { WorkerInfo } from "../../types";
 import "./metrics.css";
 
 export interface MetricsPanelProps {
-  onClose: () => void;
   workers: WorkerInfo[];
 }
 
 type Sample = [number | null, number | null, number | null];
-const hist: Record<string, Sample[]> = {};
-
-const num = (v: unknown): number | null =>
-  typeof v === "number" && isFinite(v) ? v : null;
-
-export function sampleFor(w: WorkerInfo, prev?: Sample): Sample {
-  const hit = parseFloat(fmtCacheHit(w.usage));
-  return [
-    num(w.tokPerSec) ?? prev?.[0] ?? null,
-    num(w.ttftMs) ?? prev?.[1] ?? null,
-    isFinite(hit) ? hit : (prev?.[2] ?? null),
-  ];
-}
 
 export function smoothPath(values: readonly (number | null)[]): string {
   let hi = 0;
@@ -47,12 +33,26 @@ export function smoothPath(values: readonly (number | null)[]): string {
 }
 
 export function MetricsPanel({ workers }: MetricsPanelProps) {
+  const [hist, setHist] = useState<Record<string, Sample[]>>({});
+  useEffect(() => {
+    let alive = 1;
+    const load = (): void => {
+      fetch("/api/metrics")
+        .then((r) => r.json())
+        .then((d) => {
+          if (alive && d && d.workers) setHist(d.workers as Record<string, Sample[]>);
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = setInterval(load, 2000);
+    return () => {
+      alive = 0;
+      clearInterval(id);
+    };
+  }, []);
+
   const list = workers.filter((w) => w.state !== "killed");
-  for (const w of list) {
-    const a = hist[w.name] ?? [];
-    const cur = sampleFor(w, a[a.length - 1]);
-    hist[w.name] = a.length ? [...a, cur].slice(-60) : [cur, cur];
-  }
   const rows = ["", "ms", "%"];
 
   return (
@@ -62,20 +62,22 @@ export function MetricsPanel({ workers }: MetricsPanelProps) {
       </div>
       <div className="mg">
         {list.map((w) => {
-          const s = hist[w.name]!;
-          const cur = s[s.length - 1]!;
+          const s = hist[w.name] ?? [];
+          const last = s[s.length - 1];
           return (
-            <div className="mc" key={w.name}>
+            <div className="mc" key={w.name} data-state={w.state}>
               <div>
                 <b>{w.name}</b>
+                <span>{w.role || w.model}</span>
               </div>
               {rows.map((unit, k) => {
-                const v = cur[k as 0 | 1 | 2];
+                const v = last ? last[k as 0 | 1 | 2] : null;
+                const pts = s.length ? s.map((x) => x[k as 0 | 1 | 2]) : [v, v];
                 return (
                   <div className="mr" key={k}>
                     <span>{v === null ? "—" : `${Math.round(v)}${unit}`}</span>
                     <svg viewBox="0 0 100 26">
-                      <path d={smoothPath(s.length ? s.map((x) => x[k as 0 | 1 | 2]) : [v])} />
+                      <path d={smoothPath(pts)} />
                     </svg>
                   </div>
                 );

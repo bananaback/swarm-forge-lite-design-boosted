@@ -216,20 +216,10 @@ hr {
   line-height: 1.5;
   white-space: nowrap;
 }
-.badge.ok {
-  color: var(--done-green);
-  background: var(--ok-soft);
-  border-color: var(--ok-border);
-}
 .badge.warn {
   color: var(--warn);
   background: var(--warn-soft);
   border-color: var(--warn-border);
-}
-.badge.err {
-  color: var(--err-red);
-  background: var(--err-soft);
-  border-color: var(--err-border);
 }
 .badge.accent {
   color: var(--accent);
