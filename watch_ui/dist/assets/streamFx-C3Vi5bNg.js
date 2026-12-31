@@ -7,21 +7,25 @@ function e(t){for(let n=t.lastChild;n;n=n.previousSibling)if(n.nodeType===3){if(
   background-clip:text;
   -webkit-background-clip:text;
   -webkit-text-fill-color:transparent;
-  color:transparent;
   animation:sf-flow 2.6s linear infinite;
 }
 .ev.reasoning_delta .ev-md{
   background-image:radial-gradient(circle 130px at var(--fx-x,100%) var(--fx-y,100%),rgba(224,242,254,.95),rgba(167,139,250,.55) 38%,rgba(129,140,248,0) 100%),linear-gradient(100deg,#d4d4d8 0%,#d4d4d8 32%,#a78bfa 43%,#e0f2fe 50%,#818cf8 57%,#d4d4d8 68%,#d4d4d8 100%);
 }
-.ev.assistant_delta .ev-md code,.ev.assistant_delta .ev-md a,.ev.assistant_delta .ev-md del,.ev.assistant_delta .ev-md blockquote,.ev.assistant_delta .ev-md .md-code,.ev.assistant_delta .ev-md .md-code *,
-.ev.reasoning_delta .ev-md code,.ev.reasoning_delta .ev-md a,.ev.reasoning_delta .ev-md del,.ev.reasoning_delta .ev-md blockquote,.ev.reasoning_delta .ev-md .md-code,.ev.reasoning_delta .ev-md .md-code *{
+.ev.assistant_delta .ev-md code,.ev.assistant_delta .ev-md pre,.ev.assistant_delta .ev-md pre *,.ev.assistant_delta .ev-md a,.ev.assistant_delta .ev-md th,.ev.assistant_delta .ev-md del,.ev.assistant_delta .ev-md blockquote,.ev.assistant_delta .ev-md .mention,.ev.assistant_delta .ev-md .md-code,.ev.assistant_delta .ev-md .md-code *,
+.ev.reasoning_delta .ev-md code,.ev.reasoning_delta .ev-md pre,.ev.reasoning_delta .ev-md pre *,.ev.reasoning_delta .ev-md a,.ev.reasoning_delta .ev-md th,.ev.reasoning_delta .ev-md del,.ev.reasoning_delta .ev-md blockquote,.ev.reasoning_delta .ev-md .mention,.ev.reasoning_delta .ev-md .md-code,.ev.reasoning_delta .ev-md .md-code *{
   -webkit-text-fill-color:currentColor;
 }
-.ev.assistant_delta .ev-md code,.ev.reasoning_delta .ev-md code{color:#d4d4d8}
+.ev.assistant_delta .ev-md code,.ev.assistant_delta .ev-md pre,.ev.assistant_delta .ev-md th,.ev.assistant_delta .ev-md .mention,.ev.reasoning_delta .ev-md code,.ev.reasoning_delta .ev-md pre,.ev.reasoning_delta .ev-md th,.ev.reasoning_delta .ev-md .mention{color:#d4d4d8}
+.ev.assistant_delta .ev-md a,.ev.reasoning_delta .ev-md a{color:#60a5fa}
+.ev.assistant_delta .ev-md ::selection,.ev.reasoning_delta .ev-md ::selection{-webkit-text-fill-color:#ededf0}
 @media (prefers-reduced-motion:reduce){
   .ev.assistant_delta .ev-md,.ev.reasoning_delta .ev-md{
     background:none;background-clip:border-box;-webkit-background-clip:border-box;
     -webkit-text-fill-color:inherit;color:inherit;animation:none;
   }
   .ev.assistant_delta .ev-md code,.ev.reasoning_delta .ev-md code{color:inherit}
+}
+@supports not ((-webkit-background-clip:text) or (background-clip:text)){
+  .ev.assistant_delta .ev-md,.ev.reasoning_delta .ev-md{background:none;-webkit-text-fill-color:inherit;animation:none}
 }`,document.head.appendChild(e)})();let n=()=>{let n=t.querySelectorAll(`.ev.assistant_delta, .ev.reasoning_delta`),r=n.length?n[n.length-1]:null,i=r?r.querySelector(`.ev-md`):null;i&&function(t){let n=e(t);if(!n)return;let r=n.textContent||``,i=r.length;for(;i>0&&/\s/.test(r[i-1]);)--i;if(i<=0)return;let a=document.createRange();a.setStart(n,i-1),a.setEnd(n,i);let o=a.getBoundingClientRect(),s=t.getBoundingClientRect();if(!s.width||!s.height)return;let c=Math.max(0,Math.min(100,(o.right-s.left)/s.width*100)),l=Math.max(0,Math.min(100,(o.top+o.height/2-s.top)/s.height*100));t.style.setProperty(`--fx-x`,`${c.toFixed(1)}%`),t.style.setProperty(`--fx-y`,`${l.toFixed(1)}%`)}(i)};return n(),{pulse:n,destroy(){}}}export{t as attachStreamFx};
