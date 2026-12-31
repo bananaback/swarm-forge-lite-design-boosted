@@ -1139,3 +1139,42 @@ def test_native_backend_missing_or_invalid_fails_fast_without_retry(tmp_path: Pa
     assert res3["failure"]["code"] == "INVALID_RUNNER_BACKEND"
     assert res3["failure"]["retryable"] is False
     assert "invalid runner backend" in res3["error"]
+
+
+def test_manager_backend_resolution_and_status_display(tmp_path: Path, monkeypatch) -> None:
+    """Manager mirrors backend precedence and surfaces dsh/native/invalid in status."""
+    monkeypatch.delenv("SWARM_RUNNER_BACKEND", raising=False)
+    monkeypatch.delenv("SWARM_RUNNER", raising=False)
+    monkeypatch.delenv("SWARM_BOARD_HOME", raising=False)
+    store = SwarmStore(tmp_path / "swarm")
+    (store.home_dir / "runner_backend.json").write_text(
+        json.dumps({"default": "dsh", "workers": {"bundle": "native", "bad": "bogus"}}),
+        encoding="utf-8",
+    )
+    mgr = SwarmManager(store, dsh_home=tmp_path / "no-dsh", launcher=lambda sid, w, p, pay: os.getpid())
+    mgr.reset(title="Backend Status Test", cwd=str(tmp_path))
+    mgr.add(name="bundle", brief="native worker")
+    mgr.add(name="other", brief="dsh worker")
+    mgr.add(name="bad", brief="bad config worker")
+
+    assert mgr.runner_backend("bundle")["backend"] == "native"
+    assert mgr.runner_backend("bundle")["source"] == "config-worker"
+    assert mgr.runner_backend("other")["backend"] == "dsh"
+    bad = mgr.runner_backend("bad")
+    assert bad["backend"] == "dsh" and bad["valid"] is False
+    assert "workers['bad']" in bad["reason"]
+    status = mgr.status()
+    by_name = {m["name"]: m for m in status["members"]}
+    assert by_name["bundle"]["backend"] == "native"
+    assert by_name["other"]["backend"] == "dsh"
+    assert by_name["bad"]["backend"] == "invalid"
+    assert status["runnerBackend"]["backend"] == "dsh"
+    assert status["runnerBackend"]["source"] == "config-default"
+
+    monkeypatch.setenv("SWARM_RUNNER_BACKEND", "native")
+    assert mgr.runner_backend("other")["backend"] == "native"
+    assert mgr.status()["runnerBackend"]["source"] == "env"
+    monkeypatch.setenv("SWARM_RUNNER_BACKEND", "bogus")
+    assert mgr.runner_backend("other")["valid"] is False
+    assert mgr.status()["runnerBackend"]["backend"] == "invalid"
+    assert mgr.status()["runnerBackend"]["source"] == "env-invalid"
