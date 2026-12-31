@@ -14,6 +14,7 @@ export interface SidebarProps {
   onToggleCollapsed: () => void;
   connection: ConnectionStatus;
   connectionReason?: string | null;
+  onOpenModels: () => void;
 }
 
 function connectionLabel(connection: ConnectionStatus): string {
@@ -45,6 +46,7 @@ export const Sidebar = memo(function Sidebar({
   onToggleCollapsed,
   connection,
   connectionReason,
+  onOpenModels,
 }: SidebarProps) {
   if (collapsed) {
     return (
@@ -124,6 +126,16 @@ export const Sidebar = memo(function Sidebar({
             </button>
           ))}
         </div>
+      </div>
+      <div className="sidebar-foot">
+        <button
+          type="button"
+          className="sidebar-foot-btn"
+          title="Providers & Models"
+          onClick={onOpenModels}
+        >
+          ⚙ Providers &amp; Models
+        </button>
       </div>
     </aside>
   );

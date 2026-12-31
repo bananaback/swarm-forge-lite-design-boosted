@@ -10,6 +10,7 @@ import {
 import { Taskboard } from "./components/board/Taskboard";
 import { FilesPanel } from "./components/files/FilesPanel";
 import { AppShell } from "./components/layout/AppShell";
+import { ProvidersModelsPanel } from "./components/models/ProvidersModelsPanel";
 import { ResourcePanes } from "./components/resources/ResourcePanes";
 import { WorkersPane } from "./components/resources/WorkersPane";
 import { StreamPanel } from "./components/stream/StreamPanel";
@@ -83,6 +84,7 @@ export function App() {
   const rightPaneOpen = useWatchStore(selectRightPaneOpen);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => readStoredBool(SIDEBAR_KEY, false));
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [rightWidth, setRightWidth] = useState(() =>
     clampRightWidth(readStoredNumber(RIGHT_WIDTH_KEY, DEFAULT_RIGHT_WIDTH)),
   );
@@ -268,6 +270,14 @@ export function App() {
     setSidebarCollapsed((v) => !v);
   }, []);
 
+  const handleOpenModels = useCallback(() => {
+    setModelsOpen(true);
+  }, []);
+
+  const handleCloseModels = useCallback(() => {
+    setModelsOpen(false);
+  }, []);
+
   const handleWidthChange = useCallback((width: number) => {
     setRightWidth(clampRightWidth(width));
   }, []);
@@ -349,7 +359,8 @@ export function App() {
   );
 
   return (
-    <AppShell
+    <>
+      <AppShell
       sidebar={{
         swarms: swarmsState?.swarms ?? [],
         activeSwarmId,
@@ -362,6 +373,7 @@ export function App() {
         onToggleCollapsed: handleToggleSidebar,
         connection,
         connectionReason,
+        onOpenModels: handleOpenModels,
       }}
       resources={resourcesNode}
       workers={workersNode}
@@ -379,7 +391,9 @@ export function App() {
         stream: streamNode,
         files: filesNode,
       }}
-    />
+      />
+      <ProvidersModelsPanel open={modelsOpen} onClose={handleCloseModels} />
+    </>
   );
 }
 

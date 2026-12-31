@@ -138,6 +138,30 @@
   flex-direction: column;
   gap: 4px;
 }
+.sidebar-foot {
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border, #1e2028);
+}
+.sidebar-foot-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-hi, #2e313d);
+  border-radius: 5px;
+  background: var(--surface, #121318);
+  color: var(--text-2, #a1a1aa);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.sidebar-foot-btn:hover {
+  color: var(--text, #ededf0);
+  background: var(--surface-hover, #181a22);
+}
 .sec-label {
   font-size: 9.5px;
   text-transform: uppercase;

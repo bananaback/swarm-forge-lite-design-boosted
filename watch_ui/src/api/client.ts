@@ -12,6 +12,10 @@ import type {
   FileReadResponse,
   FileStat,
   FilesListResponse,
+  ModelsCatalogResponse,
+  ModelsConfigRequest,
+  ModelsConfigResponse,
+  ModelsSwitchResponse,
   PostResponse,
   PromptResponse,
   StreamHandlers,
@@ -333,6 +337,31 @@ export type DiagnoseResponse = Record<string, unknown>;
 export function fetchDiagnose(swarm?: string | null, opts: RequestOptions = {}): Promise<DiagnoseResponse> {
   const qs = queryString({ swarm: swarm ?? undefined });
   return requestJson<DiagnoseResponse>(`/api/diagnose${qs}`, {}, opts);
+}
+
+// ---- providers & models (watch board overlay) ------------------------------
+
+export function fetchModelsCatalog(opts: RequestOptions = {}): Promise<ModelsCatalogResponse> {
+  return requestJson<ModelsCatalogResponse>("/api/models", {}, opts);
+}
+
+export function saveModelsConfig(
+  body: ModelsConfigRequest,
+  opts: RequestOptions = {},
+): Promise<ModelsConfigResponse> {
+  return requestJson<ModelsConfigResponse>("/api/models/config", jsonPostInit(body, opts), opts);
+}
+
+export function switchWorkerModel(
+  selector: string,
+  model: string,
+  opts: RequestOptions = {},
+): Promise<ModelsSwitchResponse> {
+  return requestJson<ModelsSwitchResponse>(
+    "/api/models/switch",
+    jsonPostInit({ selector, model }, opts),
+    opts,
+  );
 }
 
 // ---- SSE stream ------------------------------------------------------------

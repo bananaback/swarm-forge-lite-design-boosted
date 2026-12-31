@@ -6,12 +6,14 @@ import gzip
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import select
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -19,7 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 
 from swarm.board import DEFAULT_CHANNEL
 from swarm.diagnostics import diagnose_swarm
@@ -715,6 +717,531 @@ def _file_browser_stat(raw_path: str, roots: list[dict[str, str]], store: SwarmS
     }
 
 
+PROVIDER_MODELS_OVERLAY_FILENAME = "provider_models.json"
+_PROVIDER_OVERLAY_VERSION = 1
+_MODELS_BODY_LIMIT = 128 * 1024
+_PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MODEL_ID_RE = re.compile(r"^[^\s:\x00-\x1f\x7f]{1,128}$")
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_PROVIDER_ALLOWED_FIELDS = frozenset({"displayName", "api", "baseURL", "apiKeyEnv", "reasoning", "models"})
+_MODEL_ALLOWED_FIELDS = frozenset({"id", "name", "contextWindow", "maxTokens", "efforts", "reasoningEfforts"})
+_SECRET_KEY_HINTS = (
+    "apikey", "api_key", "api-key", "secret", "password", "passwd", "token",
+    "authorization", "auth", "credential", "headers", "header", "private_key", "privatekey", "cookie",
+)
+_MODELS_LOGGER = logging.getLogger("swarm.watch.models")
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _provider_overlay_path(store: SwarmStore) -> Path:
+    return store.home_dir / PROVIDER_MODELS_OVERLAY_FILENAME
+
+
+def _load_overlay_document(store: SwarmStore) -> dict[str, Any]:
+    """Load overlay doc (tolerant: missing/malformed => empty providers/defaultModel)."""
+    path = _provider_overlay_path(store)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {"version": _PROVIDER_OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+    if not isinstance(raw, dict):
+        return {"version": _PROVIDER_OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+    providers = raw.get("providers")
+    default_model = raw.get("defaultModel")
+    return {
+        "version": _PROVIDER_OVERLAY_VERSION,
+        "defaultModel": default_model if isinstance(default_model, dict) else None,
+        "providers": dict(providers) if isinstance(providers, dict) else {},
+    }
+
+
+def _validate_url_field(value: Any, path: str, errors: list[dict[str, str]]) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > 500 or _has_control(text):
+        errors.append({"path": path, "message": "must be a single-line URL of at most 500 chars"})
+        return ""
+    parts = urlsplit(text)
+    if parts.username is not None or parts.password is not None:
+        errors.append({"path": path, "message": "must not embed credentials; use apiKeyEnv"})
+        return ""
+    if parts.query or text.endswith("?") or "#" in text:
+        errors.append({"path": path, "message": "must not include query string or fragment"})
+        return ""
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "https" and host:
+        pass
+    elif parts.scheme == "http" and host in {"localhost", "127.0.0.1"}:
+        pass
+    else:
+        errors.append({"path": path, "message": "must use https:// (http://localhost or http://127.0.0.1 allowed for local mocks)"})
+        return ""
+    if parts.scheme == "https" or parts.scheme == "http":
+        try:
+            _ = parts.port  # validates numeric port range
+        except ValueError:
+            errors.append({"path": path, "message": "invalid port"})
+            return ""
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    errors.append({"path": path, "message": "invalid URL"})
+    return ""
+
+
+def _validate_overlay_document(raw: Any) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, str]]]:
+    """Validate an overlay document; returns (providers, defaultModel, fieldErrors)."""
+    errors: list[dict[str, str]] = []
+    providers: dict[str, Any] = {}
+    default_model: dict[str, Any] | None = None
+    if not isinstance(raw, dict):
+        return {}, None, [{"path": "", "message": "body must be an object"}]
+    for key in raw:
+        if key not in {"version", "defaultModel", "providers"}:
+            errors.append({"path": str(key), "message": "unsupported field"})
+    if "version" in raw and raw.get("version") != _PROVIDER_OVERLAY_VERSION:
+        errors.append({"path": "version", "message": "version must be 1"})
+    providers_raw = raw.get("providers", {})
+    if not isinstance(providers_raw, dict):
+        errors.append({"path": "providers", "message": "providers must be an object keyed by provider id"})
+        providers_raw = {}
+    if len(providers_raw) > 64:
+        errors.append({"path": "providers", "message": "too many providers (max 64)"})
+    for pid, cfg in providers_raw.items():
+        pname = str(pid or "").strip()
+        base_path = f"providers.{pid}"
+        if not _PROVIDER_NAME_RE.match(pname) or ".." in pname:
+            errors.append({"path": base_path, "message": "invalid provider id (letters/digits/._-; max 64)"})
+            continue
+        if not isinstance(cfg, dict):
+            errors.append({"path": base_path, "message": "provider config must be an object"})
+            continue
+        out: dict[str, Any] = {}
+        for key in cfg:
+            if key not in _PROVIDER_ALLOWED_FIELDS:
+                lk = str(key).lower()
+                if any(h in lk for h in _SECRET_KEY_HINTS):
+                    errors.append({"path": f"{base_path}.{key}", "message": "secret-bearing field not allowed; use apiKeyEnv reference"})
+                else:
+                    errors.append({"path": f"{base_path}.{key}", "message": "unsupported field"})
+        if "displayName" in cfg:
+            text = str(cfg.get("displayName") or "").strip()
+            if len(text) > 120 or _has_control(text):
+                errors.append({"path": f"{base_path}.displayName", "message": "must be a single-line string <=120 chars"})
+            else:
+                out["displayName"] = text
+        if "api" in cfg:
+            text = str(cfg.get("api") or "").strip()
+            if len(text) > 64 or _has_control(text):
+                errors.append({"path": f"{base_path}.api", "message": "must be a string <=64 chars"})
+            elif text:
+                out["api"] = text
+        if "baseURL" in cfg:
+            url = _validate_url_field(cfg.get("baseURL"), f"{base_path}.baseURL", errors)
+            if url:
+                out["baseURL"] = url
+        if "apiKeyEnv" in cfg:
+            env_name = str(cfg.get("apiKeyEnv") or "").strip()
+            if env_name and not _ENV_VAR_RE.match(env_name):
+                errors.append({"path": f"{base_path}.apiKeyEnv", "message": "must be an environment variable NAME (letters/digits/_), not a literal key"})
+            elif env_name:
+                out["apiKeyEnv"] = env_name
+        if "reasoning" in cfg:
+            text = str(cfg.get("reasoning") or "").strip()
+            if len(text) > 32 or _has_control(text):
+                errors.append({"path": f"{base_path}.reasoning", "message": "must be a short string <=32 chars"})
+            elif text:
+                out["reasoning"] = text
+        raw_models = cfg.get("models")
+        if not isinstance(raw_models, list):
+            errors.append({"path": f"{base_path}.models", "message": "models must be a non-empty list"})
+            raw_models = []
+        elif not raw_models:
+            errors.append({"path": f"{base_path}.models", "message": "models must be a non-empty list"})
+        elif len(raw_models) > 128:
+            errors.append({"path": f"{base_path}.models", "message": "too many models (max 128)"})
+        models: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, item in enumerate(raw_models):
+            mpath = f"{base_path}.models[{idx}]"
+            if not isinstance(item, dict):
+                errors.append({"path": mpath, "message": "model entry must be an object"})
+                continue
+            for key in item:
+                if key not in _MODEL_ALLOWED_FIELDS:
+                    lk = str(key).lower()
+                    if any(h in lk for h in _SECRET_KEY_HINTS):
+                        errors.append({"path": f"{mpath}.{key}", "message": "secret-bearing field not allowed"})
+                    else:
+                        errors.append({"path": f"{mpath}.{key}", "message": "unsupported field"})
+            mid = str(item.get("id") or "").strip()
+            if not mid or not _MODEL_ID_RE.match(mid) or ".." in mid:
+                errors.append({"path": f"{mpath}.id", "message": "id is required (1-128 chars, no whitespace/control/colon)"})
+            elif ":" in mid:
+                errors.append({"path": f"{mpath}.id", "message": "model id must not contain ':'"})
+            elif mid in seen_ids:
+                errors.append({"path": f"{mpath}.id", "message": "duplicate model id"})
+            else:
+                seen_ids.add(mid)
+            mname = str(item.get("name") or mid).strip()
+            if not mname or len(mname) > 120 or _has_control(mname):
+                errors.append({"path": f"{mpath}.name", "message": "name must be a single-line string <=120 chars"})
+            entry: dict[str, Any] = {"id": mid, "name": mname}
+            for int_field in ("contextWindow", "maxTokens"):
+                val = item.get(int_field)
+                if val is None or val == "":
+                    continue
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val or val <= 0 or val > 10**9:
+                    errors.append({"path": f"{mpath}.{int_field}", "message": "must be a positive integer <= 1e9"})
+                else:
+                    entry[int_field] = int(val)
+            efforts_raw = item.get("efforts", item.get("reasoningEfforts"))
+            efforts: list[str] = []
+            if isinstance(efforts_raw, dict):
+                raw_efforts = list(efforts_raw.keys())
+            elif isinstance(efforts_raw, list):
+                raw_efforts = efforts_raw
+            elif efforts_raw is None:
+                raw_efforts = []
+            else:
+                errors.append({"path": f"{mpath}.efforts", "message": "efforts must be a list of strings"})
+                raw_efforts = []
+            if len(raw_efforts) > 32:
+                errors.append({"path": f"{mpath}.efforts", "message": "too many efforts (max 32)"})
+            for eff in raw_efforts:
+                if not isinstance(eff, str):
+                    errors.append({"path": f"{mpath}.efforts", "message": "efforts must be strings"})
+                    continue
+                eff_s = eff.strip()
+                if not eff_s or len(eff_s) > 32 or _has_control(eff_s):
+                    errors.append({"path": f"{mpath}.efforts", "message": "effort must be a non-empty string <=32 chars"})
+                    continue
+                if eff_s not in efforts:
+                    efforts.append(eff_s)
+            entry["efforts"] = efforts
+            if mid and mid not in seen_ids:
+                pass
+            if entry["id"]:
+                models.append(entry)
+        out["models"] = models
+        providers[pname] = out
+    if raw.get("defaultModel") is not None:
+        dm = raw.get("defaultModel")
+        if not isinstance(dm, dict):
+            errors.append({"path": "defaultModel", "message": "defaultModel must be an object or null"})
+        else:
+            for key in dm:
+                if key not in {"provider", "model", "reasoningEffort"}:
+                    errors.append({"path": f"defaultModel.{key}", "message": "unsupported field"})
+            provider = str(dm.get("provider") or "").strip()
+            model = str(dm.get("model") or "").strip()
+            effort = dm.get("reasoningEffort")
+            if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
+                errors.append({"path": "defaultModel.provider", "message": "invalid provider id"})
+            if not model or not _MODEL_ID_RE.match(model) or ":" in model or ".." in model:
+                errors.append({"path": "defaultModel.model", "message": "invalid model id"})
+            dm_out: dict[str, Any] = {"provider": provider, "model": model}
+            if effort is not None and effort != "":
+                eff_s = str(effort).strip()
+                if not eff_s or len(eff_s) > 32 or _has_control(eff_s):
+                    errors.append({"path": "defaultModel.reasoningEffort", "message": "must be a short string <=32 chars"})
+                else:
+                    dm_out["reasoningEffort"] = eff_s
+            default_model = dm_out
+    return providers, default_model, errors
+
+
+def _write_overlay_document(store: SwarmStore, providers: dict[str, Any], default_model: dict[str, Any] | None) -> Path:
+    path = _provider_overlay_path(store)
+    doc = {
+        "version": _PROVIDER_OVERLAY_VERSION,
+        "defaultModel": default_model,
+        "providers": providers,
+    }
+    text = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".provider_models-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _public_overlay_provider(pid: str, cfg: dict[str, Any], *, base_exists: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": pid,
+        "displayName": str(cfg.get("displayName") or pid),
+        "api": str(cfg.get("api") or ""),
+        "baseURL": str(cfg.get("baseURL") or ""),
+        "apiKeyEnv": str(cfg.get("apiKeyEnv") or ""),
+        "reasoning": str(cfg.get("reasoning") or ""),
+        "source": "overlay" if base_exists else "custom",
+        "overridden": bool(base_exists),
+        "models": [
+            {
+                **{k: m[k] for k in ("id", "name", "contextWindow", "maxTokens") if k in m},
+                "efforts": (
+                    list(m["efforts"])
+                    if isinstance(m.get("efforts"), list)
+                    else (
+                        [str(x) for x in m["reasoningEfforts"].keys()]
+                        if isinstance(m.get("reasoningEfforts"), dict)
+                        else (
+                            [str(x) for x in m["reasoningEfforts"]]
+                            if isinstance(m.get("reasoningEfforts"), list)
+                            else []
+                        )
+                    )
+                ),
+            }
+            for m in (cfg.get("models") or [])
+            if isinstance(m, dict)
+        ],
+    }
+    return out
+
+
+def _public_base_provider(pid: str, cfg: dict[str, Any], flat_models: list[dict[str, Any]]) -> dict[str, Any]:
+    """Whitelist projection of a profile provider config (never leaks headers/keys)."""
+    def safe_str(key: str, limit: int) -> str:
+        val = cfg.get(key)
+        return str(val).strip()[:limit] if isinstance(val, (str, int, float)) else ""
+
+    base_url = ""
+    raw_url = cfg.get("baseURL")
+    if isinstance(raw_url, str) and raw_url.strip():
+        try:
+            parts = urlsplit(raw_url.strip())
+            if parts.scheme in {"http", "https"} and parts.netloc and parts.username is None and parts.password is None:
+                if not parts.query and "#" not in raw_url and not _has_control(raw_url):
+                    base_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        except ValueError:
+            base_url = ""
+    models: list[dict[str, Any]] = []
+    raw_models = cfg.get("models")
+    if isinstance(raw_models, list):
+        for m in raw_models:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            mid = str(m["id"])
+            efforts_obj = m.get("reasoningEfforts")
+            if isinstance(efforts_obj, dict):
+                efforts = [str(k) for k in efforts_obj.keys()]
+            elif isinstance(efforts_obj, list):
+                efforts = [str(k) for k in efforts_obj]
+            else:
+                efforts = []
+            models.append(
+                {
+                    "id": mid,
+                    "name": str(m.get("name") or mid),
+                    "contextWindow": m.get("contextWindow"),
+                    "maxTokens": m.get("maxTokens"),
+                    "efforts": efforts,
+                }
+            )
+    if not models:
+        models = [
+            {
+                "id": str(m.get("model") or m.get("id")),
+                "name": str(m.get("name") or m.get("model") or m.get("id")),
+                "contextWindow": m.get("contextWindow"),
+                "maxTokens": m.get("maxTokens"),
+                "efforts": list(m.get("efforts") or []),
+            }
+            for m in flat_models
+            if isinstance(m, dict) and m.get("provider") == pid
+        ]
+    return {
+        "id": pid,
+        "displayName": safe_str("displayName", 120) or pid,
+        "api": safe_str("api", 64),
+        "baseURL": base_url,
+        "apiKeyEnv": safe_str("apiKeyEnv", 128),
+        "reasoning": safe_str("reasoning", 32),
+        "source": "profile",
+        "overridden": False,
+        "models": models,
+    }
+
+
+def _base_model_catalog(manager: Any | None) -> dict[str, Any]:
+    from swarm.models import discover_models
+
+    dsh_home = getattr(manager, "dsh_home", None)
+    return discover_models(dsh_home)
+
+
+def _build_models_payload(
+    store: SwarmStore,
+    watch_state: _WatchState,
+    manager: Any | None,
+    *,
+    overlay_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build GET /api/models response (whitelist projection + merged overlay)."""
+    overlay_doc = overlay_override if overlay_override is not None else _load_overlay_document(store)
+    overlay_providers = overlay_doc.get("providers") if isinstance(overlay_doc.get("providers"), dict) else {}
+    overlay_default = overlay_doc.get("defaultModel") if isinstance(overlay_doc.get("defaultModel"), dict) else None
+    base = _base_model_catalog(manager)
+    provider_configs = base.get("providerConfigs") if isinstance(base.get("providerConfigs"), dict) else {}
+    flat_models = [m for m in (base.get("models") or []) if isinstance(m, dict)]
+    providers_map: dict[str, dict[str, Any]] = {}
+    # Build base provider views from providerConfigs (metadata) + flat models.
+    for pid, entry in provider_configs.items():
+        if not isinstance(entry, dict):
+            continue
+        cfg = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+        pid_s = str(cfg.get("provider") or pid)
+        if pid_s in providers_map:
+            continue
+        providers_map[pid_s] = _public_base_provider(pid_s, cfg, flat_models)
+    # Ensure every flat model provider exists (e.g. custom adapter entries).
+    for m in flat_models:
+        pid = str(m.get("provider") or "")
+        if pid and pid not in providers_map:
+            providers_map[pid] = _public_base_provider(pid, {}, flat_models)
+    # Deep-copy base provider views so overlay can override/extend safely.
+    final_providers: dict[str, dict[str, Any]] = {}
+    for pid, prov in providers_map.items():
+        final_providers[pid] = {
+            **prov,
+            "models": [dict(m) for m in prov.get("models") or [] if isinstance(m, dict)],
+        }
+    # Apply overlay: listed overlay providers override/extend fields and replace models list.
+    for pid, cfg in overlay_providers.items():
+        if not isinstance(cfg, dict):
+            continue
+        base_prov = providers_map.get(pid)
+        view = _public_overlay_provider(pid, cfg, base_exists=base_prov is not None)
+        if base_prov is not None:
+            # Preserve existing base metadata where overlay doesn't override.
+            for key in ("displayName", "api", "baseURL", "apiKeyEnv", "reasoning"):
+                if not cfg.get(key) and base_prov.get(key):
+                    view[key] = base_prov.get(key)
+        final_providers[pid] = view
+    # Flat models from final providers (overlay provider models already normalized).
+    models: list[dict[str, Any]] = []
+    forbidden_provider_ids = {pid for pid in final_providers}
+    for pid, prov in final_providers.items():
+        for m in prov.get("models") or []:
+            mid = str(m.get("id") or "")
+            if not mid:
+                continue
+            models.append(
+                {
+                    "id": f"{pid}/{mid}",
+                    "provider": pid,
+                    "model": mid,
+                    "name": str(m.get("name") or mid),
+                    "contextWindow": m.get("contextWindow"),
+                    "maxTokens": m.get("maxTokens"),
+                    "efforts": list(m.get("efforts") or []),
+                    "sourceProfile": "overlay" if prov.get("source") in {"overlay", "custom"} else "profile",
+                }
+            )
+    # Default model: overlay overrides base if set; spec derived only from safe fields.
+    base_default = base.get("defaultModel")
+    dm = overlay_default or base_default
+    default_model: dict[str, Any] | None = None
+    if isinstance(dm, dict) and dm.get("provider") and dm.get("model"):
+        provider = str(dm["provider"])
+        model = str(dm["model"])
+        effort = dm.get("reasoningEffort")
+        dm_out: dict[str, Any] = {"provider": provider, "model": model}
+        spec = f"{provider}/{model}"
+        if effort:
+            dm_out["reasoningEffort"] = str(effort)
+            spec += f":{effort}"
+        dm_out["spec"] = spec
+        base_profile = base_default.get("profile") if isinstance(base_default, dict) else ""
+        dm_out["profile"] = "overlay" if overlay_default else str(base_profile or "")
+        default_model = dm_out
+    overlay_public = {
+        "providers": {
+            pid: {
+                **{
+                    k: cfg[k]
+                    for k in ("displayName", "api", "baseURL", "apiKeyEnv", "reasoning")
+                    if k in cfg
+                },
+                "models": [
+                    {k: m[k] for k in ("id", "name", "contextWindow", "maxTokens", "efforts") if k in m}
+                    for m in (cfg.get("models") or [])
+                    if isinstance(m, dict)
+                ],
+            }
+            for pid, cfg in overlay_providers.items()
+            if isinstance(cfg, dict)
+        }
+    }
+    if overlay_default:
+        overlay_public["defaultModel"] = dict(overlay_default)
+    workers: list[dict[str, Any]] = []
+    try:
+        swarm = watch_state.get_swarm()
+        for w in (swarm or {}).get("workers") or []:
+            if not isinstance(w, dict):
+                continue
+            entry: dict[str, Any] = {
+                "name": w.get("name"),
+                "model": w.get("model") or "",
+                "state": w.get("state") or "unknown",
+                "role": w.get("role") or "",
+            }
+            if manager is not None and hasattr(manager, "runner_backend"):
+                try:
+                    rb = manager.runner_backend(w.get("name"))
+                    if isinstance(rb, dict) and rb.get("backend"):
+                        entry["backend"] = rb["backend"]
+                except Exception:
+                    pass
+            workers.append(entry)
+    except Exception:
+        workers = []
+    return {
+        "ok": True,
+        "dshHome": str(base.get("dshHome") or ""),
+        "profilesScanned": list(base.get("profilesScanned") or []),
+        "defaultModel": default_model,
+        "models": models,
+        "providers": list(final_providers.values()),
+        "workers": workers,
+        "overlay": overlay_public,
+    }
+
+
+def _audit_models_event(action: str, *, provider_ids: list[str] | None = None, model_id: str | None = None, workers: list[str] | None = None, base_url_hosts: list[str] | None = None) -> None:
+    try:
+        meta = {
+            "ts": now_iso(),
+            "action": action,
+            "providerId": (provider_ids or [None])[0] if provider_ids is not None else None,
+            "modelId": model_id,
+            "workers": workers or [],
+            "baseURLHost": (base_url_hosts or [None])[0] if base_url_hosts is not None else None,
+        }
+        _MODELS_LOGGER.info(json.dumps(meta, sort_keys=True))
+    except Exception:
+        pass
+
+
+def _resolve_models_manager(store: SwarmStore, existing: Any | None) -> Any:
+    if existing is not None:
+        return existing
+    return SwarmManager(store, create_if_missing=False)
+
+
 def create_watch_server(
     store: SwarmStore,
     *,
@@ -1160,10 +1687,362 @@ def create_watch_server(
                     if not self._sse_emit_bytes(b": ping\n\n"):
                         return
 
+        def _read_json_body(self, *, max_bytes: int) -> dict[str, Any] | None:
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(400, {"error": "Transfer-Encoding is not supported; send Content-Length"})
+                return None
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                self._send_json(400, {"error": "Content-Length required"})
+                return None
+            try:
+                length = int(str(raw_len).strip())
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return None
+            if length <= 0:
+                self._send_json(400, {"error": "Invalid request body"})
+                return None
+            if length > max_bytes:
+                self._send_json(400, {"error": f"Request body too large (max {max_bytes} bytes)"})
+                return None
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return None
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "JSON object expected"})
+                return None
+            return payload
+
+        def _models_preflight(self) -> bool:
+            ctype = str(self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"error": "Content-Type application/json required"})
+                return False
+            if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+                self._send_json(403, {"error": "cross-site request forbidden"})
+                return False
+            return True
+
+        def _models_errors(self, errors: list[dict[str, str]]) -> None:
+            summary = "validation failed"
+            if errors:
+                # Messages never include submitted values; keep the response safe.
+                summary = str(errors[0].get("message") or summary)
+            self._send_json(400, {"error": summary, "fieldErrors": errors})
+
+        def _handle_models_post(self, route: str) -> None:
+            if not self._models_preflight():
+                return
+            payload = self._read_json_body(max_bytes=_MODELS_BODY_LIMIT)
+            if payload is None:
+                return
+            try:
+                mgr = _resolve_models_manager(store, post_manager)
+            except Exception:
+                mgr = None
+            if route == "/api/models/config":
+                action = str(payload.get("action") or "").strip()
+                if action not in {"save", "delete_provider", "reset"}:
+                    self._models_errors([{"path": "action", "message": "action must be save, delete_provider, or reset"}])
+                    return
+                allowed_keys = {
+                    "save": {"action", "providers", "defaultModel"},
+                    "delete_provider": {"action", "provider"},
+                    "reset": {"action"},
+                }[action]
+                errors = [
+                    {"path": str(k), "message": "unsupported field"}
+                    for k in payload
+                    if k not in allowed_keys
+                ]
+                if errors:
+                    self._models_errors(errors)
+                    return
+                try:
+                    if action == "save":
+                        if "providers" not in payload:
+                            self._models_errors([{"path": "providers", "message": "providers is required for save"}])
+                            return
+                        raw_doc = {
+                            "version": _PROVIDER_OVERLAY_VERSION,
+                            "providers": payload.get("providers"),
+                            "defaultModel": payload.get("defaultModel"),
+                        }
+                        providers, default_model, errors = _validate_overlay_document(raw_doc)
+                        if errors:
+                            self._models_errors(errors)
+                            return
+                        overlay_doc = {
+                            "version": _PROVIDER_OVERLAY_VERSION,
+                            "defaultModel": default_model,
+                            "providers": providers,
+                        }
+                        if default_model is not None:
+                            preview = _build_models_payload(store, watch_state, mgr, overlay_override=overlay_doc)
+                            matched_default = next(
+                                (
+                                    m for m in preview.get("models") or []
+                                    if isinstance(m, dict)
+                                    and m.get("provider") == default_model.get("provider")
+                                    and m.get("model") == default_model.get("model")
+                                ),
+                                None,
+                            )
+                            if matched_default is None:
+                                self._models_errors([
+                                    {"path": "defaultModel.model", "message": "unknown default model in merged catalog"}
+                                ])
+                                return
+                            dm_effort = default_model.get("reasoningEffort")
+                            dm_efforts = [str(e) for e in (matched_default.get("efforts") or [])]
+                            if dm_effort and dm_efforts and dm_effort not in dm_efforts:
+                                self._models_errors([
+                                    {"path": "defaultModel.reasoningEffort", "message": "unsupported reasoning effort for default model"}
+                                ])
+                                return
+                        with store.locked():
+                            path = _write_overlay_document(store, providers, default_model)
+                        hosts = []
+                        for cfg in providers.values():
+                            if isinstance(cfg, dict) and cfg.get("baseURL"):
+                                try:
+                                    hosts.append(urlsplit(str(cfg["baseURL"])).hostname or "")
+                                except Exception:
+                                    pass
+                        _audit_models_event(
+                            "save",
+                            provider_ids=list(providers.keys()),
+                            model_id=(default_model or {}).get("model"),
+                            base_url_hosts=hosts,
+                        )
+                        catalog = _build_models_payload(store, watch_state, mgr)
+                        model_count = sum(len(cfg.get("models") or []) for cfg in providers.values())
+                        self._send_json(200, {
+                            "ok": True,
+                            "action": "save",
+                            "providerCount": len(providers),
+                            "modelCount": model_count,
+                            "catalog": catalog,
+                        })
+                        return
+                    if action == "delete_provider":
+                        provider = str(payload.get("provider") or "").strip()
+                        if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
+                            self._models_errors([{"path": "provider", "message": "invalid provider id"}])
+                            return
+                        with store.locked():
+                            doc = _load_overlay_document(store)
+                            providers = dict(doc.get("providers") or {})
+                            default_model = doc.get("defaultModel")
+                            providers.pop(provider, None)
+                            if isinstance(default_model, dict) and default_model.get("provider") == provider:
+                                default_model = None
+                            _write_overlay_document(store, providers, default_model if isinstance(default_model, dict) else None)
+                        _audit_models_event("delete_provider", provider_ids=[provider])
+                        catalog = _build_models_payload(store, watch_state, mgr)
+                        model_count = sum(len(cfg.get("models") or []) for cfg in providers.values())
+                        self._send_json(200, {
+                            "ok": True,
+                            "action": "delete_provider",
+                            "providerCount": len(providers),
+                            "modelCount": model_count,
+                            "catalog": catalog,
+                        })
+                        return
+                    # reset: delete overlay file without creating a new one
+                    with store.locked():
+                        try:
+                            _provider_overlay_path(store).unlink()
+                        except FileNotFoundError:
+                            pass
+                    _audit_models_event("reset")
+                    catalog = _build_models_payload(store, watch_state, mgr)
+                    self._send_json(200, {
+                        "ok": True,
+                        "action": "reset",
+                        "providerCount": 0,
+                        "modelCount": 0,
+                        "catalog": catalog,
+                    })
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"error": f"Could not save provider config: {type(exc).__name__}"})
+                    return
+
+            # /api/models/switch
+            errors = [
+                {"path": str(k), "message": "unsupported field"}
+                for k in payload
+                if k not in {"selector", "model"}
+            ]
+            if errors:
+                self._models_errors(errors)
+                return
+            selector = payload.get("selector")
+            spec = payload.get("model")
+            if not isinstance(selector, str) or not selector.strip():
+                self._models_errors([{"path": "selector", "message": "selector is required"}])
+                return
+            if not isinstance(spec, str) or not spec.strip():
+                self._models_errors([{"path": "model", "message": "model is required"}])
+                return
+            selector = selector.strip()
+            spec = spec.strip()
+            try:
+                from swarm.models import parse_model_spec, write_model_patch
+            except Exception:
+                self._send_json(500, {"error": "models module unavailable"})
+                return
+            try:
+                parsed = parse_model_spec(spec)
+            except ValueError:
+                parsed = None
+            if not parsed:
+                self._models_errors([{"path": "model", "message": "invalid model spec (expected provider/model[:effort])"}])
+                return
+            try:
+                catalog = _build_models_payload(store, watch_state, mgr)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"Could not load model catalog: {type(exc).__name__}"})
+                return
+            match = next(
+                (
+                    m for m in catalog.get("models") or []
+                    if isinstance(m, dict) and m.get("provider") == parsed.get("provider") and m.get("model") == parsed.get("model")
+                ),
+                None,
+            )
+            if match is None:
+                self._models_errors([{"path": "model", "message": f"unknown model: {parsed.get('provider')}/{parsed.get('model')}"}])
+                return
+            effort = parsed.get("reasoningEffort")
+            efforts = [str(e) for e in (match.get("efforts") or [])]
+            if effort and efforts and effort not in efforts:
+                self._models_errors([{"path": "model", "message": "unsupported reasoning effort for model"}])
+                return
+            workers_by_name = {w.get("name"): w for w in catalog.get("workers") or [] if isinstance(w, dict) and w.get("name")}
+            if selector == "all" or selector == "*":
+                targets = [str(w.get("name")) for w in catalog.get("workers") or [] if isinstance(w, dict) and w.get("state") != "killed"]
+                if not targets:
+                    self._models_errors([{"path": "selector", "message": "no eligible workers for selector all"}])
+                    return
+            else:
+                targets = [x.strip() for x in selector.split(",") if x.strip()]
+                if not targets:
+                    self._models_errors([{"path": "selector", "message": "selector is required"}])
+                    return
+                seen: set[str] = set()
+                targets = [x for x in targets if not (x in seen or seen.add(x))]
+                for target in targets:
+                    w = workers_by_name.get(target)
+                    if w is None:
+                        self._models_errors([{"path": "selector", "message": f'Unknown worker "{target}"'}])
+                        return
+                    if w.get("state") == "killed":
+                        self._models_errors([{"path": "selector", "message": f'Worker "{target}" is killed'}])
+                        return
+            if mgr is None:
+                self._send_json(500, {"error": "swarm manager unavailable"})
+                return
+            swarm_id = mgr.active_swarm_id
+            default_provider = (catalog.get("defaultModel") or {}).get("provider") or "opencode-go"
+            dsh_home = getattr(mgr, "dsh_home", None)
+            try:
+                with tempfile.TemporaryDirectory(prefix="swarm-models-switch-") as tmp_dir:
+                    # Provide the overlay providers to write_model_patch via a
+                    # temp overlay path (providers-only projection keeps the
+                    # patch builder compatible regardless of defaultModel merge).
+                    staged_overlay = _load_overlay_document(store)
+                    staged_overlay_path = Path(tmp_dir) / "provider_models.json"
+                    staged_overlay_path.write_text(
+                        json.dumps({"version": 1, "providers": staged_overlay.get("providers") or {}}),
+                        encoding="utf-8",
+                    )
+                    staged: dict[str, tuple[bytes, dict[str, Any]]] = {}
+                    for target in targets:
+                        res = write_model_patch(
+                            tmp_dir,
+                            swarm_id,
+                            target,
+                            spec,
+                            default_provider=default_provider,
+                            dsh_home=dsh_home,
+                            board_home=store.home_dir,
+                            overlay_path=staged_overlay_path,
+                        )
+                        if not res or not res.get("patchPath"):
+                            raise RuntimeError("model patch generation failed")
+                        staged[target] = (Path(res["patchPath"]).read_bytes(), res.get("resolved") or parsed)
+                    switched: list[dict[str, str]] = []
+                    with store.locked():
+                        swarm = store.load_swarm(swarm_id, normalize=False)
+                        if not swarm:
+                            raise RuntimeError("swarm unavailable")
+                        workers = swarm.get("workers") or {}
+                        for target in targets:
+                            w = workers.get(target)
+                            if not isinstance(w, dict) or w.get("state") == "killed":
+                                raise ValueError(f'Worker "{target}" unavailable')
+                        patches_dir = store.patches_dir
+                        patches_dir.mkdir(parents=True, exist_ok=True)
+                        backups: dict[Path, bytes | None] = {}
+                        new_files: dict[str, tuple[Path, str]] = {}
+                        replaced: list[Path] = []
+                        try:
+                            for target, (data, _resolved) in staged.items():
+                                final_path = patches_dir / f"{swarm_id}-{target}.patch.yml"
+                                backups[final_path] = final_path.read_bytes() if final_path.exists() else None
+                                fd, tmp_name = tempfile.mkstemp(prefix=".model-patch-", suffix=".tmp", dir=str(patches_dir))
+                                with os.fdopen(fd, "wb") as fh:
+                                    fh.write(data)
+                                    fh.flush()
+                                    os.fsync(fh.fileno())
+                                new_files[target] = (final_path, tmp_name)
+                            for target, (final_path, tmp_name) in new_files.items():
+                                os.replace(tmp_name, final_path)
+                                replaced.append(final_path)
+                            for target in targets:
+                                w = workers[target]
+                                w["model"] = spec
+                                w["patchPath"] = str(new_files[target][0])
+                            store.save_swarm(swarm)
+                        except Exception:
+                            for final_path in replaced:
+                                old = backups.get(final_path)
+                                try:
+                                    if old is None:
+                                        final_path.unlink()
+                                    else:
+                                        final_path.write_bytes(old)
+                                except OSError:
+                                    pass
+                            for _final_path, tmp_name in new_files.values():
+                                try:
+                                    if os.path.exists(tmp_name):
+                                        os.unlink(tmp_name)
+                                except OSError:
+                                    pass
+                            raise
+                        switched = [{"name": t, "model": spec} for t in targets]
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": f"Could not switch model: {type(exc).__name__}"})
+                return
+            _audit_models_event("switch", model_id=f"{parsed.get('provider')}/{parsed.get('model')}", workers=targets)
+            self._send_json(200, {"ok": True, "switched": switched, "resumed": []})
+
         def do_POST(self) -> None:  # noqa: N802
             if not self._guard_request(mutation=True):
                 return
             parsed = urlparse(self.path or "/")
+            if parsed.path in {"/api/models/config", "/api/models/switch"}:
+                self._handle_models_post(parsed.path)
+                return
             if parsed.path not in {"/api/post", "/api/say"}:
                 self._send_json(404, {"error": "Not found"})
                 return
@@ -1322,6 +2201,23 @@ def create_watch_server(
                         "version": WATCH_UI_VERSION,
                     },
                 )
+                return
+
+            if route == "/api/models":
+                try:
+                    mgr = _resolve_models_manager(store, post_manager)
+                except Exception:
+                    mgr = None
+                try:
+                    data_models = _build_models_payload(store, watch_state, mgr)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"error": f"models error: {type(exc).__name__}"})
+                    return
+                self._send_json(200, data_models)
+                return
+
+            if route in {"/api/models/config", "/api/models/switch"}:
+                self._send_json(405, {"error": "Method not allowed"})
                 return
 
             if route == "/api/swarms":

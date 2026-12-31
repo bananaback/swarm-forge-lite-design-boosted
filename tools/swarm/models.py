@@ -6,10 +6,14 @@ model catalog views.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 _YAML_BOOL_TRUE = {"true", "True", "TRUE"}
 _YAML_BOOL_FALSE = {"false", "False", "FALSE"}
@@ -18,6 +22,35 @@ _INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 _FLOAT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+(?:[eE][+-]?[0-9]+)?$")
 _KEY_VAL_RE = re.compile(r"""^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:#\s"'][^:]*?)\s*:(?:\s+(.*)|\s*)$""")
 _SAFE_PLAIN_STR_RE = re.compile(r"^[A-Za-z0-9_./+-][A-Za-z0-9_./+@ -]*$")
+
+OVERLAY_FILENAME = "provider_models.json"
+OVERLAY_VERSION = 1
+_PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_PROVIDER_ALLOWED_FIELDS = frozenset(
+    {"displayName", "api", "baseURL", "apiKeyEnv", "reasoning", "models"}
+)
+_MODEL_ALLOWED_FIELDS = frozenset(
+    {"id", "name", "contextWindow", "maxTokens", "efforts", "reasoningEfforts"}
+)
+_SECRET_KEY_HINTS = (
+    "apikey",
+    "api_key",
+    "api-key",
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "authorization",
+    "auth",
+    "credential",
+    "headers",
+    "header",
+    "private_key",
+    "privatekey",
+    "cookie",
+)
+_MODEL_ID_RE = re.compile(r"^[^\s:\x00-\x1f\x7f]{1,128}$")
 
 
 def default_dsh_home() -> Path:
@@ -395,12 +428,21 @@ def dump_yaml(obj: Any) -> str:
     return "\n".join(_dump_node(obj, 0)) + "\n"
 
 
-def discover_models(dsh_home: Path | str | None = None) -> dict[str, Any]:
+def discover_models(
+    dsh_home: Path | str | None = None,
+    *,
+    board_home: Path | str | None = None,
+    overlay_path: Path | str | None = None,
+) -> dict[str, Any]:
     """Scan ``$DSH_HOME/profiles/{web,headless}/cordis.patch.yml`` for models/providers.
 
     Headless entries take precedence over web entries. ``providerConfigs`` is for
     internal patch generation only — call :func:`public_models_view` before printing
     or returning over CLI/JSON so credentials are never exposed.
+
+    When ``board_home`` or ``overlay_path`` is given, the board's
+    ``provider_models.json`` overlay is merged over the profile catalog
+    (overlay providers win per provider id).
     """
     home = Path(dsh_home) if dsh_home is not None else default_dsh_home()
     models_map: dict[str, dict[str, Any]] = {}
@@ -517,22 +559,102 @@ def discover_models(dsh_home: Path | str | None = None) -> dict[str, Any]:
                         "sourceProfile": profile,
                     }
 
-    return {
+    catalog = {
         "dshHome": str(home),
         "profilesScanned": profiles_scanned,
         "defaultModel": default_model,
         "models": list(models_map.values()),
         "providerConfigs": provider_configs,
+        "overlayProviderIds": [],
     }
+    if board_home is not None or overlay_path is not None:
+        overlay = load_provider_overlay(path=overlay_path, board_home=board_home)
+        catalog = merge_overlay_catalog(catalog, overlay)
+    return catalog
 
 
 def public_models_view(catalog: dict[str, Any]) -> dict[str, Any]:
     """Strip internal providerConfigs (which may contain credentials) before output."""
+    overlay_ids = set(catalog.get("overlayProviderIds") or [])
+    providers: list[dict[str, Any]] = []
+    provider_configs = catalog.get("providerConfigs")
+    if isinstance(provider_configs, dict):
+        for pname in sorted(provider_configs):
+            entry = provider_configs[pname]
+            if not isinstance(entry, dict):
+                continue
+            cfg = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+            prov: dict[str, Any] = {
+                "name": str(pname),
+                "source": "overlay" if pname in overlay_ids else "profile",
+            }
+            display = cfg.get("displayName") or cfg.get("display_name") or pname
+            if isinstance(display, str) and display:
+                prov["displayName"] = display
+            api = cfg.get("api")
+            if isinstance(api, str) and api:
+                prov["api"] = api
+            base_url = _public_url(cfg.get("baseURL") or cfg.get("base_url"))
+            if base_url:
+                prov["baseURL"] = base_url
+            api_key_env = cfg.get("apiKeyEnv") or cfg.get("api_key_env")
+            if isinstance(api_key_env, str) and api_key_env:
+                prov["apiKeyEnv"] = api_key_env
+            reasoning = cfg.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                prov["reasoning"] = reasoning
+            prov_models: list[dict[str, Any]] = []
+            for item in cfg.get("models") or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                efforts_obj = item.get("reasoningEfforts")
+                if isinstance(efforts_obj, dict):
+                    efforts = [str(key) for key in efforts_obj.keys()]
+                elif isinstance(item.get("efforts"), list):
+                    efforts = [str(value) for value in item["efforts"]]
+                else:
+                    efforts = []
+                model_view: dict[str, Any] = {
+                    "id": str(item["id"]),
+                    "name": str(item.get("name") or item["id"]),
+                    "efforts": efforts,
+                }
+                if item.get("contextWindow") is not None:
+                    model_view["contextWindow"] = item.get("contextWindow")
+                if item.get("maxTokens") is not None:
+                    model_view["maxTokens"] = item.get("maxTokens")
+                prov_models.append(model_view)
+            prov["models"] = prov_models
+            providers.append(prov)
+    public_models: list[dict[str, Any]] = []
+    for model in catalog.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        view: dict[str, Any] = {}
+        for key in (
+            "id",
+            "provider",
+            "model",
+            "name",
+            "contextWindow",
+            "maxTokens",
+            "sourceProfile",
+            "source",
+        ):
+            if key in model:
+                view[key] = model[key]
+        efforts = model.get("efforts")
+        view["efforts"] = (
+            [str(value) for value in efforts] if isinstance(efforts, list) else []
+        )
+        public_models.append(view)
     return {
         "dshHome": catalog.get("dshHome"),
         "profilesScanned": list(catalog.get("profilesScanned") or []),
         "defaultModel": catalog.get("defaultModel"),
-        "models": list(catalog.get("models") or []),
+        "providers": providers,
+        "models": public_models,
+        "overlayProviderIds": sorted(overlay_ids),
     }
 
 
@@ -565,6 +687,500 @@ def parse_model_spec(spec: str | None, default_provider: str = "opencode-go") ->
     return resolved
 
 
+# ---------------------------------------------------------------------------
+# Provider/model overlay ($SWARM_BOARD_HOME/provider_models.json)
+# ---------------------------------------------------------------------------
+
+
+def _default_board_home() -> Path:
+    env_home = os.environ.get("SWARM_BOARD_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return Path(__file__).resolve().parents[2] / "tmp" / "swarm"
+
+
+def provider_overlay_path(
+    board_home: Path | str | None = None,
+    *,
+    path: Path | str | None = None,
+) -> Path:
+    """Resolve ``provider_models.json`` under the board home (or an explicit path)."""
+    if path is not None:
+        return Path(path).expanduser()
+    base = Path(board_home).expanduser() if board_home is not None else _default_board_home()
+    return base / OVERLAY_FILENAME
+
+
+def _reject_unknown_fields(
+    cfg: dict[str, Any],
+    allowed: frozenset[str],
+    context: str,
+) -> None:
+    for key in cfg:
+        if key in allowed:
+            continue
+        lowered = str(key).lower()
+        if any(hint in lowered for hint in _SECRET_KEY_HINTS):
+            raise ValueError(
+                f"{context}: field {key!r} is not allowed; store only apiKeyEnv references, "
+                "never literal keys/headers"
+            )
+        raise ValueError(f"{context}: unsupported field {key!r}")
+
+
+def _safe_overlay_url(value: Any, *, field: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) > 500 or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        raise ValueError(f"{field} must be a single-line URL of at most 500 chars")
+    parts = urlsplit(text)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{field} must not embed credentials; use apiKeyEnv")
+    if parts.query or text.endswith("?") or "#" in text:
+        raise ValueError(f"{field} must not include a query string or fragment")
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "https" and host:
+        pass
+    elif parts.scheme == "http" and host in {"localhost", "127.0.0.1"}:
+        pass
+    else:
+        raise ValueError(
+            f"{field} must use https:// (http://localhost or http://127.0.0.1 allowed for local mocks)"
+        )
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{field} has an invalid port") from exc
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))[:500]
+
+
+def _public_url(value: Any) -> str:
+    """Sanitize a URL for public catalog responses (strip userinfo/credential query)."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+        netloc = parts.netloc
+        if parts.username is not None or parts.password is not None:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = host + (f":{parts.port}" if parts.port is not None else "")
+        query = "" if any(
+            hint in parts.query.lower()
+            for hint in ("key=", "token=", "secret=", "password=", "auth=")
+        ) else parts.query
+        return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    except ValueError:
+        return text.split("?", 1)[0].split("#", 1)[0]
+
+
+def _normalize_overlay_model(provider_id: str, idx: int, item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(f"provider {provider_id}: models[{idx}] must be an object")
+    _reject_unknown_fields(
+        item, _MODEL_ALLOWED_FIELDS, f"provider {provider_id}: models[{idx}]"
+    )
+    mid = str(item.get("id") or "").strip()
+    if not mid or not _MODEL_ID_RE.match(mid) or ".." in mid or ":" in mid:
+        raise ValueError(
+            f"provider {provider_id}: models[{idx}].id is required "
+            "(1-128 chars, no whitespace/control/colon)"
+        )
+    entry: dict[str, Any] = {"id": mid}
+    mname = str(item.get("name") or mid).strip()
+    if not mname or len(mname) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in mname):
+        raise ValueError(f"provider {provider_id}: models[{idx}].name invalid")
+    entry["name"] = mname
+    for int_field in ("contextWindow", "maxTokens"):
+        val = item.get(int_field)
+        if val is None or val == "":
+            continue
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or int(val) != val
+            or val <= 0
+            or val > 10**9
+        ):
+            raise ValueError(
+                f"provider {provider_id}: models[{idx}].{int_field} must be a positive integer"
+            )
+        entry[int_field] = int(val)
+    efforts_raw = item.get("efforts", item.get("reasoningEfforts"))
+    efforts: list[str] = []
+    if isinstance(efforts_raw, dict):
+        efforts = [str(k).strip() for k in efforts_raw.keys() if str(k).strip()]
+    elif isinstance(efforts_raw, list):
+        for eff in efforts_raw:
+            if (
+                not isinstance(eff, str)
+                or not eff.strip()
+                or len(eff.strip()) > 32
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in eff)
+            ):
+                raise ValueError(
+                    f"provider {provider_id}: models[{idx}].efforts must be strings"
+                )
+            efforts.append(eff.strip())
+    elif efforts_raw is not None:
+        raise ValueError(
+            f"provider {provider_id}: models[{idx}].efforts must be a list or object"
+        )
+    if len(efforts) > 32:
+        raise ValueError(f"provider {provider_id}: models[{idx}].efforts has too many entries")
+    entry["efforts"] = list(dict.fromkeys(efforts))
+    return entry
+
+
+def _normalize_overlay_provider(name: Any, cfg: Any) -> dict[str, Any]:
+    pname = str(name or "").strip()
+    if not _PROVIDER_NAME_RE.match(pname) or ".." in pname:
+        raise ValueError(
+            f"invalid provider name {name!r} (use letters/digits/._-; max 64 chars)"
+        )
+    if not isinstance(cfg, dict):
+        raise ValueError(f"provider {pname}: config must be an object")
+    _reject_unknown_fields(cfg, _PROVIDER_ALLOWED_FIELDS, f"provider {pname}")
+    out: dict[str, Any] = {}
+    if "displayName" in cfg:
+        text = str(cfg.get("displayName") or "").strip()
+        if len(text) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise ValueError(
+                f"provider {pname}: displayName must be a single-line string <=120 chars"
+            )
+        out["displayName"] = text
+    if "api" in cfg:
+        text = str(cfg.get("api") or "").strip()
+        if len(text) > 64 or any(ord(ch) < 32 for ch in text):
+            raise ValueError(f"provider {pname}: api must be a string <=64 chars")
+        if text:
+            out["api"] = text
+    if "baseURL" in cfg:
+        url = _safe_overlay_url(cfg.get("baseURL"), field=f"provider {pname}: baseURL")
+        if url:
+            out["baseURL"] = url
+    if "apiKeyEnv" in cfg:
+        env_name = str(cfg.get("apiKeyEnv") or "").strip()
+        if env_name and not _ENV_VAR_RE.match(env_name):
+            raise ValueError(
+                f"provider {pname}: apiKeyEnv must be an environment variable NAME "
+                "(letters/digits/_), not a literal key"
+            )
+        if env_name:
+            out["apiKeyEnv"] = env_name
+    if "reasoning" in cfg:
+        text = str(cfg.get("reasoning") or "").strip()
+        if len(text) > 32 or any(ord(ch) < 32 for ch in text):
+            raise ValueError(f"provider {pname}: reasoning must be a short string")
+        if text:
+            out["reasoning"] = text
+    raw_models = cfg.get("models", [])
+    if raw_models is None:
+        raw_models = []
+    if not isinstance(raw_models, list):
+        raise ValueError(f"provider {pname}: models must be a list")
+    if not raw_models:
+        raise ValueError(f"provider {pname}: models must be a non-empty list")
+    if len(raw_models) > 128:
+        raise ValueError(f"provider {pname}: too many models (max 128)")
+    models: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_models):
+        model = _normalize_overlay_model(pname, idx, item)
+        if model["id"] in seen_ids:
+            raise ValueError(f"provider {pname}: duplicate model id {model['id']!r}")
+        seen_ids.add(model["id"])
+        models.append(model)
+    out["models"] = models
+    return out
+
+
+def _normalize_overlay_default_model(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("defaultModel must be an object or null")
+    for key in raw:
+        if key not in {"provider", "model", "reasoningEffort"}:
+            lowered = str(key).lower()
+            if any(hint in lowered for hint in _SECRET_KEY_HINTS):
+                raise ValueError(
+                    f"defaultModel.{key} is not allowed; store only safe provider/model fields"
+                )
+            raise ValueError(f"defaultModel: unsupported field {key!r}")
+    provider = str(raw.get("provider") or "").strip()
+    model = str(raw.get("model") or "").strip()
+    if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
+        raise ValueError("defaultModel.provider is invalid")
+    if not model or not _MODEL_ID_RE.match(model) or ".." in model or ":" in model:
+        raise ValueError("defaultModel.model is invalid")
+    out: dict[str, Any] = {"provider": provider, "model": model}
+    effort = raw.get("reasoningEffort")
+    if effort is not None and effort != "":
+        effort_s = str(effort).strip()
+        if not effort_s or len(effort_s) > 32 or any(
+            ord(ch) < 32 or ord(ch) == 127 for ch in effort_s
+        ):
+            raise ValueError("defaultModel.reasoningEffort must be a short string")
+        out["reasoningEffort"] = effort_s
+    return out
+
+
+def normalize_provider_overlay(raw: Any) -> dict[str, Any]:
+    """Validate and normalize a provider overlay document."""
+    if raw is None:
+        return {"version": OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+    if not isinstance(raw, dict):
+        raise ValueError("provider overlay must be a JSON object")
+    for key in raw:
+        if key not in {"version", "defaultModel", "providers"}:
+            lowered = str(key).lower()
+            if any(hint in lowered for hint in _SECRET_KEY_HINTS):
+                raise ValueError(
+                    f"field {key!r} is not allowed; store only apiKeyEnv references"
+                )
+            raise ValueError(f"unsupported top-level field {key!r}")
+    version = raw.get("version", OVERLAY_VERSION)
+    if version != OVERLAY_VERSION:
+        raise ValueError(f"unsupported provider overlay version {version!r}")
+    providers_raw = raw.get("providers")
+    if providers_raw is None:
+        providers_raw = {}
+    if not isinstance(providers_raw, dict):
+        raise ValueError("providers must be an object keyed by provider name")
+    if len(providers_raw) > 64:
+        raise ValueError("too many providers (max 64)")
+    providers = {
+        str(name).strip(): _normalize_overlay_provider(name, cfg)
+        for name, cfg in providers_raw.items()
+    }
+    default_model = _normalize_overlay_default_model(raw.get("defaultModel"))
+    return {
+        "version": OVERLAY_VERSION,
+        "defaultModel": default_model,
+        "providers": providers,
+    }
+
+
+def load_provider_overlay(
+    path: Path | str | None = None,
+    *,
+    board_home: Path | str | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Load the board provider overlay (tolerant by default: missing/malformed => empty)."""
+    overlay_path = provider_overlay_path(board_home=board_home, path=path)
+    if not overlay_path.is_file():
+        return {"version": OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+    try:
+        raw = json.loads(overlay_path.read_text(encoding="utf-8"))
+        return normalize_provider_overlay(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"invalid provider overlay {overlay_path}: {exc}") from exc
+        return {"version": OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+
+
+def save_provider_overlay(
+    overlay: Any,
+    path: Path | str | None = None,
+    *,
+    board_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Validate and atomically save the provider overlay (0600, no literal secrets)."""
+    normalized = normalize_provider_overlay(overlay)
+    target = provider_overlay_path(board_home=board_home, path=path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(normalized, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".provider_models-", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return normalized
+
+
+def upsert_overlay_provider(
+    overlay: Any,
+    provider_id: str,
+    config: Any,
+) -> dict[str, Any]:
+    """Return a normalized overlay with one provider added/updated (does not save)."""
+    current = normalize_provider_overlay(overlay)
+    providers = dict(current["providers"])
+    pname = str(provider_id or "").strip()
+    providers[pname] = _normalize_overlay_provider(pname, config)
+    return normalize_provider_overlay(
+        {
+            "version": OVERLAY_VERSION,
+            "defaultModel": current.get("defaultModel"),
+            "providers": providers,
+        }
+    )
+
+
+def remove_overlay_provider(overlay: Any, provider_id: str) -> dict[str, Any]:
+    """Return a normalized overlay with one provider removed (does not save)."""
+    current = normalize_provider_overlay(overlay)
+    providers = dict(current["providers"])
+    providers.pop(str(provider_id or "").strip(), None)
+    return normalize_provider_overlay(
+        {
+            "version": OVERLAY_VERSION,
+            "defaultModel": current.get("defaultModel"),
+            "providers": providers,
+        }
+    )
+
+
+def _dsh_provider_from_overlay(
+    provider_id: str,
+    cfg: dict[str, Any],
+    base_cfg: dict[str, Any] | None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = copy.deepcopy(base_cfg) if isinstance(base_cfg, dict) else {}
+    for key in ("displayName", "api", "baseURL", "apiKeyEnv", "reasoning"):
+        if key in cfg:
+            merged[key] = cfg[key]
+    if not isinstance(base_cfg, dict) and not merged.get("api"):
+        merged["api"] = "openai-completions"
+    base_models: dict[str, dict[str, Any]] = {}
+    if isinstance(merged.get("models"), list):
+        for item in merged["models"]:
+            if isinstance(item, dict) and item.get("id"):
+                base_models[str(item["id"])] = item
+    if "models" in cfg:
+        merged_models: list[dict[str, Any]] = []
+        for overlay_model in cfg["models"]:
+            model_id = str(overlay_model["id"])
+            model = copy.deepcopy(base_models.get(model_id, {}))
+            model["id"] = model_id
+            model["name"] = overlay_model.get("name") or model.get("name") or model_id
+            if "contextWindow" in overlay_model:
+                model["contextWindow"] = overlay_model["contextWindow"]
+            if "maxTokens" in overlay_model:
+                model["maxTokens"] = overlay_model["maxTokens"]
+            efforts = overlay_model.get("efforts") or []
+            if efforts:
+                model["reasoningEfforts"] = {
+                    str(effort): (None if str(effort).lower() == "off" else str(effort))
+                    for effort in efforts
+                }
+            else:
+                model.pop("reasoningEfforts", None)
+            merged_models.append(model)
+        merged["models"] = merged_models
+    return merged
+
+
+def merge_overlay_catalog(catalog: dict[str, Any], overlay: Any) -> dict[str, Any]:
+    """Merge overlay providers over a discovered catalog (overlay wins per provider)."""
+    normalized = normalize_provider_overlay(overlay)
+    result = copy.deepcopy(catalog)
+    provider_configs = dict(result.get("providerConfigs") or {})
+    overlay_ids = list(normalized["providers"].keys())
+    for pname, cfg in normalized["providers"].items():
+        existing = provider_configs.get(pname)
+        base_cfg = None
+        if (
+            isinstance(existing, dict)
+            and existing.get("kind") == "llm-pi-ai"
+            and isinstance(existing.get("config"), dict)
+        ):
+            base_cfg = existing["config"]
+        merged_cfg = _dsh_provider_from_overlay(pname, cfg, base_cfg)
+        provider_configs[pname] = {
+            "kind": "llm-pi-ai",
+            "config": merged_cfg,
+            "sourceProfile": "overlay",
+        }
+    overlay_set = set(overlay_ids)
+    kept_models = [
+        model
+        for model in (result.get("models") or [])
+        if isinstance(model, dict) and model.get("provider") not in overlay_set
+    ]
+    overlay_models: list[dict[str, Any]] = []
+    for pname in overlay_ids:
+        cfg = provider_configs[pname]["config"]
+        for model in cfg.get("models") or []:
+            if not isinstance(model, dict) or not model.get("id"):
+                continue
+            efforts_obj = model.get("reasoningEfforts")
+            efforts = (
+                list(efforts_obj.keys())
+                if isinstance(efforts_obj, dict)
+                else list(model.get("efforts") or [])
+                if isinstance(model.get("efforts"), list)
+                else []
+            )
+            overlay_models.append(
+                {
+                    "id": f"{pname}/{model['id']}",
+                    "provider": pname,
+                    "model": str(model["id"]),
+                    "name": str(model.get("name") or model["id"]),
+                    "contextWindow": model.get("contextWindow"),
+                    "maxTokens": model.get("maxTokens"),
+                    "efforts": efforts,
+                    "sourceProfile": "overlay",
+                    "source": "overlay",
+                }
+            )
+    result["models"] = kept_models + overlay_models
+    result["providerConfigs"] = provider_configs
+    result["overlayProviderIds"] = overlay_ids
+    overlay_default = normalized.get("defaultModel")
+    if isinstance(overlay_default, dict) and overlay_default.get("provider") and overlay_default.get("model"):
+        provider = str(overlay_default["provider"])
+        model = str(overlay_default["model"])
+        match = next(
+            (
+                item
+                for item in result["models"]
+                if isinstance(item, dict)
+                and item.get("provider") == provider
+                and item.get("model") == model
+            ),
+            None,
+        )
+        effort = overlay_default.get("reasoningEffort")
+        match_efforts = (
+            [str(value) for value in match.get("efforts") or []]
+            if isinstance(match, dict)
+            else []
+        )
+        effort_ok = (
+            not effort
+            or not match_efforts
+            or str(effort) in match_efforts
+        )
+        if match is not None and effort_ok:
+            spec = f"{provider}/{model}" + (f":{effort}" if effort else "")
+            result["defaultModel"] = {
+                "provider": provider,
+                "model": model,
+                **({"reasoningEffort": str(effort)} if effort else {}),
+                "spec": spec,
+                "profile": "overlay",
+            }
+    return result
+
+
 def write_model_patch(
     patches_dir: Path | str,
     swarm_id: str,
@@ -573,6 +1189,8 @@ def write_model_patch(
     *,
     default_provider: str = "opencode-go",
     dsh_home: Path | str | None = None,
+    board_home: Path | str | None = None,
+    overlay_path: Path | str | None = None,
 ) -> dict[str, Any] | None:
     parsed = parse_model_spec(model_spec, default_provider=default_provider)
     if not parsed:
@@ -586,8 +1204,12 @@ def write_model_patch(
         }
     ]
 
-    if dsh_home is not None:
-        catalog = discover_models(dsh_home)
+    if dsh_home is not None or board_home is not None or overlay_path is not None:
+        catalog = discover_models(
+            dsh_home,
+            board_home=board_home,
+            overlay_path=overlay_path,
+        )
         p_cfg = catalog.get("providerConfigs", {}).get(parsed["provider"])
         if isinstance(p_cfg, dict) and p_cfg.get("kind") == "llm-pi-ai" and p_cfg.get("config"):
             # Cordis replaces `config.providers` rather than deep-merging it, so carry

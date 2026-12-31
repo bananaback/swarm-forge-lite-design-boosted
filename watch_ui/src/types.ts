@@ -227,6 +227,112 @@ export interface FileReadResponse extends FileStat {
   language: string;
 }
 
+// ---- Providers & Models (watch board overlay API) --------------------------
+
+export interface ProviderModelEntry {
+  id: string;
+  name?: string | null;
+  contextWindow?: number | null;
+  maxTokens?: number | null;
+  efforts?: string[];
+}
+
+export interface ProviderCatalogEntry {
+  id: string;
+  displayName?: string;
+  api?: string;
+  baseURL?: string;
+  apiKeyEnv?: string;
+  reasoning?: string;
+  source?: string;
+  overridden?: boolean;
+  models: ProviderModelEntry[];
+}
+
+/** Overlay provider entry (safe, whitelisted keys only; never contains secrets). */
+export interface OverlayProviderConfig {
+  displayName?: string;
+  api?: string;
+  baseURL?: string;
+  apiKeyEnv?: string;
+  reasoning?: string;
+  models: ProviderModelEntry[];
+}
+
+export interface DefaultModelInfo {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+  spec?: string;
+  profile?: string;
+}
+
+export interface CatalogModelEntry {
+  id: string;
+  provider: string;
+  model: string;
+  name: string;
+  contextWindow?: number | null;
+  maxTokens?: number | null;
+  efforts?: string[];
+  sourceProfile?: string;
+}
+
+export interface WorkerModelAssignment {
+  name: string;
+  model: string;
+  state?: string;
+  role?: string;
+  backend?: string;
+}
+
+export interface FieldErrorInfo {
+  path?: string;
+  message: string;
+}
+
+export interface ModelsOverlayView {
+  providers?: Record<string, OverlayProviderConfig>;
+  defaultModel?: DefaultModelInfo | null;
+}
+
+export interface ModelsCatalogResponse {
+  ok?: boolean;
+  dshHome?: string;
+  profilesScanned?: string[];
+  defaultModel?: DefaultModelInfo | null;
+  models?: CatalogModelEntry[];
+  providers?: ProviderCatalogEntry[];
+  workers?: WorkerModelAssignment[];
+  overlay?: ModelsOverlayView;
+  error?: string;
+  fieldErrors?: FieldErrorInfo[];
+}
+
+export type ModelsConfigRequest =
+  | {
+      action: "save";
+      providers: Record<string, OverlayProviderConfig>;
+      defaultModel?: DefaultModelInfo | null;
+    }
+  | { action: "delete_provider"; provider: string }
+  | { action: "reset" };
+
+export interface ModelsConfigResponse extends ModelsCatalogResponse {
+  ok: boolean;
+  action?: string;
+  providerCount?: number;
+  modelCount?: number;
+  catalog?: ModelsCatalogResponse;
+}
+
+export interface ModelsSwitchResponse {
+  ok?: boolean;
+  switched?: Array<{ name: string; model: string }>;
+  resumed?: string[];
+  error?: string;
+}
+
 export type StreamEventName = "snapshot" | "posts" | "meta" | "worker_init" | "worker_events" | "open" | "error";
 
 export interface StreamHandlers {

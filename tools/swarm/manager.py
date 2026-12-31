@@ -1175,7 +1175,9 @@ class SwarmManager:
             return {"swarmId": swarm["id"], "title": swarm["title"]}
 
     def list_models(self, *, all_models: bool = False) -> dict[str, Any]:
-        catalog = public_models_view(discover_models(self.dsh_home))
+        catalog = public_models_view(
+            discover_models(self.dsh_home, board_home=self.store.home_dir)
+        )
         if not all_models and catalog.get("defaultModel"):
             # Still return all discovered models for clarity, tagged with defaultModel.
             return catalog
@@ -1253,9 +1255,19 @@ class SwarmManager:
         if not clean_brief:
             raise ValueError("brief is required when adding a worker")
 
-        catalog = discover_models(self.dsh_home)
-        default_provider = (catalog.get("defaultModel") or {}).get("provider") or "opencode-go"
-        normalized_model = model.strip() if model else (catalog.get("defaultModel") or {}).get("spec")
+        catalog = discover_models(self.dsh_home, board_home=self.store.home_dir)
+        default_model_info = catalog.get("defaultModel") or {}
+        default_provider = default_model_info.get("provider") or "opencode-go"
+        normalized_model = model.strip() if model else default_model_info.get("spec")
+        patch_model_spec = model.strip() if model else None
+        if (
+            not patch_model_spec
+            and default_model_info.get("profile") == "overlay"
+            and normalized_model
+        ):
+            # Overlay defaultModel differs from the dsh profile default, so new
+            # workers need a patch to pick it up.
+            patch_model_spec = normalized_model
 
         # Keep placeholder slices when auto_name; actual unique callsigns are picked under store lock.
         specs: list[tuple[str | None, str]] = []
@@ -1338,14 +1350,15 @@ class SwarmManager:
                         base_ref=base_ref,
                     )
                 patch_path = None
-                if model:
+                if patch_model_spec:
                     written = write_model_patch(
                         self.store.patches_dir,
                         swarm["id"],
                         wname,
-                        model,
+                        patch_model_spec,
                         default_provider=default_provider,
                         dsh_home=self.dsh_home,
+                        board_home=self.store.home_dir,
                     )
                     patch_path = written["patchPath"] if written else None
 
@@ -2679,7 +2692,7 @@ class SwarmManager:
         with self.store.locked():
             swarm = self._load_locked()
             targets = [w for w in self._resolve_selector(swarm, name) if w.get("state") != "killed"]
-            catalog = discover_models(self.dsh_home)
+            catalog = discover_models(self.dsh_home, board_home=self.store.home_dir)
             default_provider = (catalog.get("defaultModel") or {}).get("provider") or "opencode-go"
 
             switched: list[dict[str, Any]] = []
@@ -2692,6 +2705,7 @@ class SwarmManager:
                     clean_model,
                     default_provider=default_provider,
                     dsh_home=self.dsh_home,
+                    board_home=self.store.home_dir,
                 )
                 worker["model"] = clean_model
                 worker["patchPath"] = written["patchPath"] if written else None
