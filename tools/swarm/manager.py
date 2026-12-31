@@ -79,6 +79,125 @@ def _default_max_hops() -> int:
         except ValueError:
             pass
     return DEFAULT_MAX_HOPS
+RUNNER_BACKENDS = ("dsh", "native")
+DEFAULT_RUNNER_BACKEND = "dsh"
+RUNNER_BACKEND_CONFIG_NAME = "runner_backend.json"
+
+
+def _normalize_runner_backend(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    return text if text in RUNNER_BACKENDS else None
+
+
+def resolve_runner_backend(
+    store_home: str | Path,
+    worker_name: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve the per-worker runner backend without mutating any state.
+
+    Precedence (matches runner.py):
+      1. env ``SWARM_RUNNER_BACKEND`` (wins if both are set), then ``SWARM_RUNNER``
+      2. ``$SWARM_BOARD_HOME/runner_backend.json`` -> ``workers[<name>]``
+         (exact match only, matching runner.py) -> ``default``
+      3. built-in default ``"dsh"``
+    Only ``"dsh"`` / ``"native"`` are accepted (case-insensitive). Missing or
+    malformed config, or an unknown value, falls back to ``"dsh"`` with a
+    human-readable ``reason`` (never crashes a status/turn path).
+    """
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    if env is None:
+        board_home = Path(store_home).expanduser()
+    else:
+        board_home = Path(str(env_map.get("SWARM_BOARD_HOME") or store_home)).expanduser()
+    for key in ("SWARM_RUNNER_BACKEND", "SWARM_RUNNER"):
+        raw = str(env_map.get(key) or "").strip()
+        if raw:
+            backend = _normalize_runner_backend(raw)
+            if backend:
+                return {"backend": backend, "source": "env", "key": key, "valid": True, "configPath": None, "reason": None}
+            return {
+                "backend": DEFAULT_RUNNER_BACKEND,
+                "source": "env-invalid",
+                "key": key,
+                "valid": False,
+                "configPath": None,
+                "reason": f"invalid runner backend {raw!r} from env {key}; expected one of: dsh, native",
+            }
+    config_path = board_home / RUNNER_BACKEND_CONFIG_NAME
+    data: Any = None
+    try:
+        if config_path.is_file():
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            "backend": DEFAULT_RUNNER_BACKEND,
+            "source": "config-invalid",
+            "valid": True,
+            "configPath": str(config_path),
+            "reason": f"cannot read {RUNNER_BACKEND_CONFIG_NAME} ({type(exc).__name__}: {exc}); using default dsh",
+        }
+    if isinstance(data, dict):
+        workers = data.get("workers") if isinstance(data.get("workers"), dict) else {}
+        matched_key: str | None = None
+        worker_value: Any = None
+        if worker_name is not None and worker_name in workers:
+            matched_key = worker_name
+            worker_value = workers[worker_name]
+        if matched_key is not None:
+            backend = _normalize_runner_backend(worker_value)
+            if backend:
+                return {
+                    "backend": backend,
+                    "source": "config-worker",
+                    "valid": True,
+                    "worker": matched_key,
+                    "configPath": str(config_path),
+                    "reason": None,
+                }
+            return {
+                "backend": DEFAULT_RUNNER_BACKEND,
+                "source": "config-worker-invalid",
+                "valid": False,
+                "worker": matched_key,
+                "configPath": str(config_path),
+                "reason": f"invalid runner backend {worker_value!r} from {config_path} workers[{matched_key!r}]; expected one of: dsh, native",
+            }
+        if data.get("default") is not None:
+            backend = _normalize_runner_backend(data.get("default"))
+            if backend:
+                return {
+                    "backend": backend,
+                    "source": "config-default",
+                    "valid": True,
+                    "configPath": str(config_path),
+                    "reason": None,
+                }
+            return {
+                "backend": DEFAULT_RUNNER_BACKEND,
+                "source": "config-default-invalid",
+                "valid": False,
+                "configPath": str(config_path),
+                "reason": f"invalid runner backend {data.get('default')!r} from {config_path} default; expected one of: dsh, native",
+            }
+    return {
+        "backend": DEFAULT_RUNNER_BACKEND,
+        "source": "default",
+        "valid": True,
+        "configPath": str(config_path),
+        "reason": None,
+    }
+
+
+def _status_backend_view(resolved: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a resolver result for status output, mapping invalid to "invalid"."""
+    view = dict(resolved)
+    if not view.get("valid", True):
+        view["backend"] = "invalid"
+    return view
+
+
 AGENT_CALLSIGNS = (
     "knox",
     "vera",
@@ -710,6 +829,10 @@ class SwarmManager:
             ]
         )
         return "\n".join(out)
+
+    def runner_backend(self, worker_name: str | None = None) -> dict[str, Any]:
+        """Resolved runner backend (dsh|native) for a worker, with source/reason."""
+        return resolve_runner_backend(self.store.home_dir, worker_name)
 
     def _build_launch_payload(
         self,
@@ -2025,6 +2148,11 @@ class SwarmManager:
                         "lastFailure": w.get("lastFailure"),
                         "lastRetries": w.get("lastRetries") or [],
                         "lastAttempts": w.get("lastAttempts"),
+                        "backend": (
+                            self.runner_backend(w.get("name"))["backend"]
+                            if self.runner_backend(w.get("name")).get("valid", True)
+                            else "invalid"
+                        ),
                         "currentRunStartedAt": w.get("currentRunStartedAt"),
                         "lastActivityAt": w.get("lastActivityAt"),
                         "pendingWake": w.get("pendingWake"),
@@ -2052,6 +2180,7 @@ class SwarmManager:
                 "activity": list_activity(ensure_resource_state(swarm)),
                 "timers": timers_view,
                 "members": members,
+                "runnerBackend": _status_backend_view(self.runner_backend(None)),
             }
 
     def list_swarms(self) -> dict[str, Any]:

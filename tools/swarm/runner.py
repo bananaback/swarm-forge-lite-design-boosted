@@ -8,6 +8,7 @@ import os
 import random
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -42,6 +43,11 @@ DEFAULT_RETRY_MAX_DELAY_S = 30.0
 DEFAULT_RETRY_JITTER_RATIO = 0.1
 MAX_PROTOCOL_ERRORS = 20
 PROGRESS_THROTTLE_S = 1.5
+DEFAULT_RUNNER_BACKEND = "dsh"
+VALID_RUNNER_BACKENDS = ("dsh", "native")
+DEFAULT_NATIVE_NODE = "/home/vttin1/.nvm/versions/node/v26.13.1/bin/node"
+DEFAULT_NATIVE_CLI = "/home/vttin1/repos/dsh-lite/dist/runner/cli.js"
+RUNNER_BACKEND_CONFIG_FILENAME = "runner_backend.json"
 COMMAND_TOOLS = frozenset({"bash", "exec", "sh", "shell"})
 # Strong signals that a command is doing GPU / Kaggle-bench work rather than
 # local source reading. Kept narrow to avoid grepping `Q4_...` names by mistake.
@@ -335,6 +341,127 @@ def apply_json_event(
     events.append(record)
     if len(events) > MAX_EVENT_LOG:
         del events[:-MAX_EVENT_LOG]
+
+
+def runner_backend_config_path(
+    board_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the per-board runner backend config path (if a board home is known)."""
+    source = env if env is not None else os.environ
+    raw = str(board_home or source.get("SWARM_BOARD_HOME") or "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser() / RUNNER_BACKEND_CONFIG_FILENAME
+
+
+def _normalize_backend(value: Any, *, source: str) -> str:
+    backend = str(value or "").strip().lower()
+    if backend not in VALID_RUNNER_BACKENDS:
+        raise ValueError(
+            f"invalid runner backend {value!r} from {source}; expected one of: "
+            + ", ".join(VALID_RUNNER_BACKENDS)
+        )
+    return backend
+
+
+def resolve_runner_backend(
+    worker: str | None = None,
+    *,
+    board_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Select the runner backend for one turn.
+
+    Precedence: env SWARM_RUNNER_BACKEND > env SWARM_RUNNER >
+    $SWARM_BOARD_HOME/runner_backend.json (workers[worker] then default) >
+    default "dsh".  The config file is optional and absent by default, so
+    behavior is unchanged unless explicitly configured.
+    """
+    source = env if env is not None else os.environ
+    for key in ("SWARM_RUNNER_BACKEND", "SWARM_RUNNER"):
+        raw = str(source.get(key) or "").strip()
+        if raw:
+            return _normalize_backend(raw, source=f"env {key}")
+    path = runner_backend_config_path(board_home, source)
+    if path is not None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = None
+        except (OSError, json.JSONDecodeError):
+            # Missing or malformed config is treated as absent: never crash or
+            # silently mis-route turns because of a bad operator config file.
+            data = None
+        if isinstance(data, dict):
+            workers = data.get("workers")
+            if worker is not None and isinstance(workers, dict) and worker in workers:
+                return _normalize_backend(
+                    workers[worker], source=f"{path} workers[{worker!r}]"
+                )
+            if data.get("default") is not None:
+                return _normalize_backend(data.get("default"), source=f"{path} default")
+    return DEFAULT_RUNNER_BACKEND
+
+
+def build_runner_command(
+    backend: str,
+    *,
+    dsh_bin: str | None = None,
+    node: str | None = None,
+    cli: str | None = None,
+    profile: str = "headless",
+    patch_path: str | None = None,
+    session_id: str | None = None,
+    permission_mode: str = "danger-full-access",
+    add_dirs: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Build the exact child argv for dsh or the native TS/Node runner.
+
+    Native keeps the identical headless CLI flag contract
+    (--profile/--patch/--json/--session-id/--permission-mode/
+    --approval-policy/--add-dir/... -) so stdin/JSON/session/resume logic is
+    shared, and runs as [node, cli.js, *flags].
+    """
+    args = build_dsh_args(
+        profile=profile,
+        patch_path=patch_path,
+        session_id=session_id,
+        permission_mode=permission_mode,
+        add_dirs=add_dirs,
+    )
+    source = env if env is not None else os.environ
+    normalized = _normalize_backend(backend, source="runner command")
+    if normalized == "native":
+        node_bin = str(
+            node or source.get("SWARM_NATIVE_NODE") or DEFAULT_NATIVE_NODE
+        ).strip()
+        cli_path = str(
+            cli or source.get("SWARM_NATIVE_CLI") or DEFAULT_NATIVE_CLI
+        ).strip()
+        return [node_bin, cli_path, *args]
+    binary = dsh_bin or source.get("DSH_BIN") or "dsh"
+    return [str(binary), *args]
+
+
+def _native_command_missing(command: list[str]) -> list[str]:
+    """Return human-actionable missing pieces for a native runner command."""
+    missing: list[str] = []
+    node = command[0] if command else ""
+    cli = command[1] if len(command) > 1 else ""
+    if not node:
+        missing.append("node executable is empty (set SWARM_NATIVE_NODE)")
+    elif os.sep in node or (os.altsep and os.altsep in node):
+        if not (os.path.isfile(node) and os.access(node, os.X_OK)):
+            missing.append(f"node executable not found/executable: {node} (set SWARM_NATIVE_NODE)")
+    elif shutil.which(node) is None:
+        missing.append(f"node executable not found on PATH: {node} (set SWARM_NATIVE_NODE)")
+    if not cli:
+        missing.append("native runner CLI path is empty (set SWARM_NATIVE_CLI)")
+    elif not os.path.isfile(cli):
+        missing.append(f"native runner CLI not found: {cli} (set SWARM_NATIVE_CLI)")
+    return missing
 
 
 def _iter_fd_lines(fd: int, stop_event: threading.Event) -> Iterable[str]:
@@ -759,6 +886,9 @@ def run_dsh_turn(
     retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S,
     retry_jitter_ratio: float = DEFAULT_RETRY_JITTER_RATIO,
     kill_grace_s: float = DEFAULT_KILL_GRACE_S,
+    worker: str | None = None,
+    board_home: str | Path | None = None,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Run one ``dsh --profile headless --json ... -`` turn synchronously.
 
@@ -768,7 +898,34 @@ def run_dsh_turn(
     arguments). Signals/timeouts terminate the dsh process group gracefully
     (>=6s before SIGKILL) and always reap it.
     """
-    binary = dsh_bin or os.environ.get("DSH_BIN") or "dsh"
+    # Resolve backend before spawning. Invalid selector/config is an actionable
+    # fail-fast error (no retry); absent config/env keeps default "dsh".
+    try:
+        selected_backend = (
+            _normalize_backend(backend, source="explicit backend")
+            if backend is not None
+            else resolve_runner_backend(worker, board_home=board_home)
+        )
+    except ValueError as exc:
+        err_msg = str(exc)
+        telemetry = create_dsh_telemetry({"sessionId": session_id})
+        failure = {
+            "kind": "backend", "code": "INVALID_RUNNER_BACKEND", "status": None,
+            "message": err_msg, "requestId": None, "traceId": None,
+            "retryAfterMs": None, "retryable": False, "category": "backend",
+            "exitCode": None, "reasonKind": None, "stderrDsh": [],
+        }
+        telemetry["failure"] = failure
+        telemetry["error"] = failure
+        telemetry["attempts"] = 0
+        telemetry["backend"] = str(backend or "").strip().lower() or DEFAULT_RUNNER_BACKEND
+        return {
+            "ok": False, "aborted": False, "timedOut": False,
+            "exitCode": None, "error": err_msg, "failure": failure,
+            "attempts": 0, "retries": [],
+            "backend": str(backend).strip().lower() if isinstance(backend, str) and backend.strip() else DEFAULT_RUNNER_BACKEND,
+            "telemetry": telemetry,
+        }
     initial_session_id = session_id
     resume_session_id = session_id
     last_discovered_session_id: str | None = session_id
@@ -850,6 +1007,15 @@ def run_dsh_turn(
                 permission_mode=permission_mode,
                 add_dirs=add_dirs,
             )
+            launch_cmd = build_runner_command(
+                selected_backend,
+                dsh_bin=dsh_bin,
+                profile=profile,
+                patch_path=patch_path,
+                session_id=attempt_session_id,
+                permission_mode=permission_mode,
+                add_dirs=add_dirs,
+            )
             telemetry = create_dsh_telemetry({"sessionId": attempt_session_id})
             attempt_active = threading.Event()
             attempt_active.set()
@@ -915,6 +1081,27 @@ def run_dsh_turn(
                         pass
 
             try:
+                if selected_backend == "native":
+                    missing_parts = _native_command_missing(launch_cmd)
+                    if missing_parts:
+                        err_msg = "native runner backend unavailable: " + "; ".join(missing_parts)
+                        failure = {
+                            "kind": "backend", "code": "NATIVE_RUNNER_MISSING", "status": None,
+                            "message": err_msg, "requestId": None, "traceId": None,
+                            "retryAfterMs": None, "retryable": False, "category": "native_missing",
+                            "exitCode": None, "reasonKind": None, "stderrDsh": [],
+                        }
+                        telemetry["failure"] = failure
+                        telemetry["error"] = failure
+                        telemetry["attempts"] = attempts
+                        telemetry["backend"] = selected_backend
+                        _emit_log({"type": "error", "error": err_msg})
+                        return {
+                            "ok": False, "aborted": False, "timedOut": False,
+                            "exitCode": None, "error": err_msg, "failure": failure,
+                            "attempts": attempts, "retries": list(retries_out),
+                            "backend": selected_backend, "telemetry": telemetry,
+                        }
                 try:
                     proc_env = os.environ.copy()
                     if isinstance(extra_env, dict):
@@ -928,7 +1115,7 @@ def run_dsh_turn(
                             [*clean_paths, *([existing_path] if existing_path else [])]
                         )
                     proc = subprocess.Popen(
-                        [binary, *args],
+                        launch_cmd,
                         cwd=str(cwd),
                         env=proc_env,
                         stdin=subprocess.PIPE,
@@ -940,22 +1127,33 @@ def run_dsh_turn(
                         start_new_session=True,
                     )
                 except OSError as exc:
-                    err_msg = f"Failed to spawn {binary}: {exc}"
+                    if selected_backend == "native":
+                        err_msg = (
+                            f"Failed to spawn native runner ({launch_cmd[0]} {launch_cmd[1]}): {exc}"
+                        )
+                        failure_code = "NATIVE_SPAWN_FAILED"
+                        failure_category = "native_spawn"
+                    else:
+                        err_msg = f"Failed to spawn {launch_cmd[0]}: {exc}"
+                        failure_code = "SPAWN_FAILED"
+                        failure_category = "spawn"
                     telemetry["stderr"] = err_msg
                     failure = {
-                        "kind": "spawn", "code": "SPAWN_FAILED", "status": None,
+                        "kind": "spawn", "code": failure_code, "status": None,
                         "message": str(exc), "requestId": None, "traceId": None,
-                        "retryAfterMs": None, "retryable": False, "category": "spawn",
+                        "retryAfterMs": None, "retryable": False, "category": failure_category,
                         "exitCode": None, "reasonKind": None, "stderrDsh": [],
                     }
                     telemetry["failure"] = failure
                     telemetry["error"] = failure
                     telemetry["attempts"] = attempts
+                    telemetry["backend"] = selected_backend
                     _emit_log({"type": "error", "error": err_msg})
                     return {
                         "ok": False, "aborted": False, "timedOut": False,
                         "exitCode": None, "error": err_msg, "failure": failure,
-                        "attempts": attempts, "telemetry": telemetry,
+                        "attempts": attempts, "retries": list(retries_out),
+                        "backend": selected_backend, "telemetry": telemetry,
                     }
 
                 proc_box[0] = proc
@@ -1252,6 +1450,8 @@ def run_dsh_turn(
         final_result["telemetry"] = final_telemetry
         final_result["attempts"] = attempts
         final_result["retries"] = list(retries_out)
+        final_result["backend"] = selected_backend
+        final_telemetry["backend"] = selected_backend
         if final_result.get("failure") is not None:
             final_result["failure"]["attempts"] = attempts
         return final_result
@@ -1419,9 +1619,13 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
             extra_env = payload.get("extraEnv") if isinstance(payload.get("extraEnv"), dict) else None
             extra_paths = payload.get("extraPaths") if isinstance(payload.get("extraPaths"), list) else ()
             _append_prompt_log(store, args.swarm, args.worker, current_run_id, payload)
+            try:
+                start_backend = resolve_runner_backend(args.worker, board_home=store.home_dir)
+            except ValueError as exc:
+                start_backend = f"invalid({exc})"
             print(
                 f"[runner] {now_iso()} start worker={args.worker} run={current_run_id} "
-                f"hop={incoming_hop} prompt_chars={len(prompt)}",
+                f"backend={start_backend} hop={incoming_hop} prompt_chars={len(prompt)}",
                 flush=True,
             )
 
@@ -1527,6 +1731,8 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
                 retry_base_delay_s=retry_base_delay_s,
                 retry_max_delay_s=retry_max_delay_s,
                 kill_grace_s=kill_grace_s,
+                worker=args.worker,
+                board_home=store.home_dir,
             )
 
             _attach_dsh_stats(result.get("telemetry"))
@@ -1540,7 +1746,7 @@ def _run_detached_main(argv: list[str] | None = None) -> int:
             tel = result.get("telemetry") or {}
             print(
                 f"[runner] {now_iso()} end worker={args.worker} run={current_run_id} "
-                f"ok={outcome.get('ok')} exit={result.get('exitCode')} "
+                f"backend={result.get('backend', 'dsh')} ok={outcome.get('ok')} exit={result.get('exitCode')} "
                 f"timedOut={result.get('timedOut')} aborted={result.get('aborted')} "
                 f"attempts={result.get('attempts', 1)} retries={len(result.get('retries') or [])} "
                 f"reason={((tel.get('finalReason') or {}).get('kind') if isinstance(tel.get('finalReason'), dict) else tel.get('finalReason'))} "

@@ -23,6 +23,8 @@ and should display no throughput/TTFT rather than a fabricated value.
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Iterable
@@ -30,6 +32,22 @@ from typing import Any, Iterable
 _TURN_KEYS = ("steps", "llmMs", "toolMs", "ttftMs", "ttftSteps", "decodeMs", "decodeTokens")
 _CACHE: dict[tuple[str, int, int, int | None], dict[str, Any] | None] = {}
 _CACHE_LIMIT = 64
+_STATS_DIR_ENV_KEYS = (
+    "DSH_RUNNER_STATS_DIR",
+    "SWARM_NATIVE_STATS_DIR",
+    "DSH_NATIVE_STATS_DIR",
+)
+_SIDECAR_REQUIRED = (
+    "steps",
+    "llmMs",
+    "toolMs",
+    "ttftMs",
+    "ttftSumMs",
+    "ttftSteps",
+    "decodeMs",
+    "decodeTokens",
+    "tokPerSec",
+)
 
 
 def _empty_turn() -> dict[str, int]:
@@ -230,6 +248,62 @@ def find_session_log(dsh_home: str | Path, session_id: str | None) -> Path | Non
     return None
 
 
+def _sanitize_session_id(session_id: str) -> str:
+    """Mirror ``src/runner/telemetry.ts::sanitizeSessionId``."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id))
+    return safe[:200] if safe else "_"
+
+
+def find_stats_sidecar(dsh_home: str | Path, session_id: str | None) -> Path | None:
+    """Locate the native runner telemetry sidecar for ``session_id``.
+
+    Search order matches ``resolveStatsDir`` in ``src/runner/telemetry.ts``:
+    explicit env override directories first, then ``<dsh_home>/native-stats``.
+    The sidecar is a separate store; ``~/.dsh/sessions`` logs are untouched.
+    """
+    if not session_id or not isinstance(session_id, str):
+        return None
+    filename = _sanitize_session_id(session_id) + ".json"
+    candidates: list[Path] = []
+    for key in _STATS_DIR_ENV_KEYS:
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser() / filename)
+    candidates.append(Path(dsh_home).expanduser() / "native-stats" / filename)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def stats_from_sidecar_path(
+    sidecar_path: str | Path, turn: int | None = None
+) -> dict[str, Any] | None:
+    """Load a native telemetry sidecar JSON as a dshstats-shaped dict."""
+    path = Path(sidecar_path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("session"), dict):
+        return None
+    if any(key not in payload for key in _SIDECAR_REQUIRED):
+        return None
+    stats = dict(payload)
+    stats.setdefault("source", "native-session")
+    if turn is not None and stats.get("turn") != turn:
+        return None
+    stats["sidecarPath"] = str(path)
+    return stats
+
+
 def iter_session_events(log_path: str | Path) -> Iterable[dict[str, Any]]:
     """Yield parsed session events (supports plain ``.jsonl`` and ``.zstd``)."""
     path = Path(log_path)
@@ -273,18 +347,55 @@ def stats_from_log_path(log_path: str | Path, turn: int | None = None) -> dict[s
 def load_session_stats(
     dsh_home: str | Path, session_id: str | None, turn: int | None = None
 ) -> dict[str, Any] | None:
-    """Read DSH session stats for ``session_id`` (cached by file mtime/size)."""
-    path = find_session_log(dsh_home, session_id)
-    if path is None:
+    """Read DSH session stats for ``session_id`` (cached by file mtime/size).
+
+    Prefers the real DSH session log when present; falls back to the native
+    runner's dshstats-compatible sidecar under the configured stats dirs (or
+    ``<dsh_home>/native-stats``). When both exist, the newer file wins so an
+    imported session resumed by the native runner reports the current turn.
+    """
+    if not session_id or not isinstance(session_id, str):
+        return None
+    log_path = find_session_log(dsh_home, session_id)
+    side_path = find_stats_sidecar(dsh_home, session_id)
+    use_sidecar = False
+    if side_path is not None:
+        use_sidecar = True
+        if log_path is not None:
+            try:
+                use_sidecar = side_path.stat().st_mtime_ns >= log_path.stat().st_mtime_ns
+            except OSError:
+                use_sidecar = False
+    chosen = side_path if use_sidecar else log_path
+    if chosen is None:
         return None
     try:
-        st = path.stat()
+        st = chosen.stat()
     except OSError:
         return None
-    key = (str(path), st.st_mtime_ns, st.st_size, turn)
+    key = (str(chosen), st.st_mtime_ns, st.st_size, turn)
     if key in _CACHE:
         return _CACHE[key]
-    result = stats_from_log_path(path, turn=turn)
+    result = (
+        stats_from_sidecar_path(chosen, turn=turn)
+        if use_sidecar
+        else stats_from_log_path(chosen, turn=turn)
+    )
+    if result is None and use_sidecar and log_path is not None:
+        # Corrupt sidecar or requested turn mismatch: fall back to the DSH log.
+        try:
+            st_log = log_path.stat()
+        except OSError:
+            st_log = None
+        if st_log is not None:
+            log_key = (str(log_path), st_log.st_mtime_ns, st_log.st_size, turn)
+            if log_key in _CACHE:
+                result = _CACHE[log_key]
+            else:
+                result = stats_from_log_path(log_path, turn=turn)
+                if len(_CACHE) >= _CACHE_LIMIT:
+                    _CACHE.clear()
+                _CACHE[log_key] = result
     if len(_CACHE) >= _CACHE_LIMIT:
         _CACHE.clear()
     _CACHE[key] = result

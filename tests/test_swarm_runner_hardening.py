@@ -21,12 +21,19 @@ if str(TOOLS) not in sys.path:
 
 from swarm.runner import (
     DEFAULT_KILL_GRACE_S,
+    DEFAULT_NATIVE_CLI,
+    DEFAULT_NATIVE_NODE,
+    DEFAULT_RUNNER_BACKEND,
     _classify_failure,
     _kill_process_tree,
     _reset_worker_after_runner_crash,
     apply_json_event,
+    build_dsh_args,
+    build_runner_command,
     create_dsh_telemetry,
+    resolve_runner_backend,
     run_dsh_turn,
+    runner_backend_config_path,
 )
 from swarm.manager import SwarmManager
 from swarm.store import SwarmStore
@@ -903,3 +910,232 @@ def test_manager_record_progress_ignores_stale_callbacks(tmp_path: Path) -> None
     assert worker["dshStats"] == before["dshStats"]
     assert worker["ttftMs"] == before["ttftMs"] and worker["tokPerSec"] == before["tokPerSec"]
     assert worker["usage"] == before["usage"] and worker["lastTool"] == before["lastTool"]
+
+
+def test_runner_backend_selector_precedence_and_config(tmp_path: Path) -> None:
+    """Selector precedence: env BACKEND > env RUNNER > board config workers/default > dsh."""
+    cfg = tmp_path / "runner_backend.json"
+    assert runner_backend_config_path(tmp_path) == cfg
+    assert runner_backend_config_path(None, {"SWARM_BOARD_HOME": str(tmp_path)}) == cfg
+    assert runner_backend_config_path(None, {}) is None
+    assert resolve_runner_backend("w1", board_home=tmp_path, env={}) == DEFAULT_RUNNER_BACKEND == "dsh"
+
+    cfg.write_text(json.dumps({"default": "dsh", "workers": {"bundle": "native"}}), encoding="utf-8")
+    assert resolve_runner_backend("bundle", board_home=tmp_path, env={}) == "native"
+    assert resolve_runner_backend("other", board_home=tmp_path, env={}) == "dsh"
+    # SWARM_BOARD_HOME supplies board_home when not passed explicitly.
+    assert resolve_runner_backend("bundle", env={"SWARM_BOARD_HOME": str(tmp_path)}) == "native"
+
+    cfg.write_text(json.dumps({"default": "native", "workers": {"bundle": "dsh"}}), encoding="utf-8")
+    assert resolve_runner_backend("bundle", board_home=tmp_path, env={}) == "dsh"
+    assert resolve_runner_backend("other", board_home=tmp_path, env={}) == "native"
+
+    # Env SWARM_RUNNER overrides config; SWARM_RUNNER_BACKEND outranks SWARM_RUNNER.
+    assert resolve_runner_backend("bundle", board_home=tmp_path, env={"SWARM_RUNNER": "native"}) == "native"
+    assert resolve_runner_backend("other", board_home=tmp_path, env={"SWARM_RUNNER": "dsh"}) == "dsh"
+    assert resolve_runner_backend(
+        "bundle", board_home=tmp_path,
+        env={"SWARM_RUNNER_BACKEND": " Native ", "SWARM_RUNNER": "dsh"},
+    ) == "native"
+    assert resolve_runner_backend(
+        "other", board_home=tmp_path,
+        env={"SWARM_RUNNER_BACKEND": "dsh", "SWARM_RUNNER": "native"},
+    ) == "dsh"
+
+    # Invalid values fail fast with actionable source names.
+    with pytest.raises(ValueError, match="invalid runner backend.*SWARM_RUNNER_BACKEND"):
+        resolve_runner_backend("w1", board_home=tmp_path, env={"SWARM_RUNNER_BACKEND": "bogus"})
+    cfg.write_text("{not json", encoding="utf-8")
+    # Malformed config is treated as absent -> default dsh (fail-safe).
+    assert resolve_runner_backend("w1", board_home=tmp_path, env={}) == "dsh"
+    cfg.write_text(json.dumps({"workers": {"w1": "bogus"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"invalid runner backend 'bogus'.*workers\['w1'\]"):
+        resolve_runner_backend("w1", board_home=tmp_path, env={})
+    cfg.write_text(json.dumps({"default": "bogus"}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"invalid runner backend 'bogus'.*default"):
+        resolve_runner_backend("w1", board_home=tmp_path, env={})
+
+
+def test_runner_backend_command_construction(tmp_path: Path) -> None:
+    flags = build_dsh_args(
+        profile="headless",
+        patch_path="/tmp/model.yml",
+        session_id="ses-1",
+        permission_mode="workspace-write",
+        add_dirs=["/extra/a", "/extra/b"],
+    )
+    assert flags == [
+        "--profile", "headless", "--patch", "/tmp/model.yml", "--json",
+        "--session-id", "ses-1", "--permission-mode", "workspace-write",
+        "--approval-policy", "never", "--add-dir", "/extra/a",
+        "--add-dir", "/extra/b", "-",
+    ]
+    assert build_runner_command(
+        "dsh", dsh_bin="/opt/dsh", profile="headless", patch_path="/tmp/model.yml",
+        session_id="ses-1", permission_mode="workspace-write", add_dirs=["/extra/a", "/extra/b"],
+    ) == ["/opt/dsh", *flags]
+    assert build_runner_command(
+        "dsh", env={"DSH_BIN": "/env/dsh"}, profile="headless",
+        patch_path="/tmp/model.yml", session_id="ses-1",
+        permission_mode="workspace-write", add_dirs=["/extra/a", "/extra/b"],
+    ) == ["/env/dsh", *flags]
+    assert build_runner_command(
+        "native", env={}, profile="headless", patch_path="/tmp/model.yml",
+        session_id="ses-1", permission_mode="workspace-write", add_dirs=["/extra/a", "/extra/b"],
+    ) == [DEFAULT_NATIVE_NODE, DEFAULT_NATIVE_CLI, *flags]
+    assert build_runner_command(
+        "native",
+        env={"SWARM_NATIVE_NODE": "/env/node", "SWARM_NATIVE_CLI": "/env/cli.js"},
+        profile="headless", patch_path="/tmp/model.yml", session_id="ses-1",
+        permission_mode="workspace-write", add_dirs=["/extra/a", "/extra/b"],
+    ) == ["/env/node", "/env/cli.js", *flags]
+    assert build_runner_command(
+        "native", node="/arg/node", cli="/arg/cli.js",
+        env={"SWARM_NATIVE_NODE": "/env/node", "SWARM_NATIVE_CLI": "/env/cli.js"},
+        profile="headless", patch_path="/tmp/model.yml", session_id="ses-1",
+        permission_mode="workspace-write", add_dirs=["/extra/a", "/extra/b"],
+    ) == ["/arg/node", "/arg/cli.js", *flags]
+    with pytest.raises(ValueError, match="invalid runner backend"):
+        build_runner_command("bogus", profile="headless")
+
+
+def test_native_backend_runs_fake_node_with_same_flags_and_pidfile(tmp_path: Path, monkeypatch) -> None:
+    """Config-file worker selection spawns [node, cli, *flags]; pidfile holds node child pid."""
+    board_home = tmp_path / "board"
+    board_home.mkdir()
+    (board_home / "runner_backend.json").write_text(
+        json.dumps({"default": "dsh", "workers": {"bundle": "native"}}), encoding="utf-8"
+    )
+    fake_cli = tmp_path / "cli.js"
+    fake_cli.write_text("// fake native cli\n", encoding="utf-8")
+    argv_file = tmp_path / "node.argv.json"
+    stdin_file = tmp_path / "node.stdin.txt"
+    env_file = tmp_path / "node.env.json"
+    pidfile_seen = tmp_path / "node.pidfile.txt"
+    log_path = tmp_path / "native.jsonl"
+    pidfile = log_path.with_suffix(".dsh.pid")
+    fake_node = _fake_dsh(tmp_path, "fake_node.py", f"""
+        import json, os, sys, time
+        argv = sys.argv[1:]
+        stdin = sys.stdin.read()
+        time.sleep(0.25)
+        pid_seen = ""
+        deadline = time.monotonic() + 2.0
+        while not os.path.exists({str(pidfile)!r}) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if os.path.exists({str(pidfile)!r}):
+            pid_seen = open({str(pidfile)!r}).read().strip()
+        open({str(argv_file)!r}, "w").write(json.dumps(argv))
+        open({str(stdin_file)!r}, "w").write(stdin)
+        open({str(env_file)!r}, "w").write(json.dumps({{
+            "DSH_HOME": os.environ.get("DSH_HOME"),
+            "SWARM_WORKER": os.environ.get("SWARM_WORKER"),
+            "cwd": os.getcwd(),
+        }}))
+        open({str(pidfile_seen)!r}, "w").write(pid_seen)
+        print(json.dumps({{"type": "session", "sessionId": "ses-native"}}), flush=True)
+        print(json.dumps({{"type": "status", "phase": "turn_start", "turn": 1}}), flush=True)
+        print(json.dumps({{"type": "final", "sessionId": "ses-native",
+                           "reason": {{"kind": "completed"}}, "text": "native-ok"}}), flush=True)
+    """)
+    monkeypatch.delenv("SWARM_RUNNER_BACKEND", raising=False)
+    monkeypatch.delenv("SWARM_RUNNER", raising=False)
+    monkeypatch.setenv("SWARM_NATIVE_NODE", str(fake_node))
+    monkeypatch.setenv("SWARM_NATIVE_CLI", str(fake_cli))
+    monkeypatch.setenv("DSH_HOME", str(tmp_path / "dsh-home"))
+    monkeypatch.setenv("SWARM_BOARD_HOME", str(board_home))
+
+    expected_flags = build_dsh_args(
+        profile="headless", patch_path="/tmp/model.yml", session_id="ses-native",
+        permission_mode="workspace-write", add_dirs=[str(tmp_path / "extra")],
+    )
+    res = run_dsh_turn(
+        cwd=tmp_path, prompt="hello native", profile="headless",
+        patch_path="/tmp/model.yml", session_id="ses-native",
+        permission_mode="workspace-write", add_dirs=[str(tmp_path / "extra")],
+        log_path=log_path, turn_timeout_s=8.0, max_retries=0,
+        worker="bundle", board_home=board_home,
+    )
+    assert res["ok"] is True and res["backend"] == "native"
+    assert res["telemetry"]["finalText"] == "native-ok"
+    argv = json.loads(argv_file.read_text())
+    assert argv[0] == str(fake_cli)
+    assert argv[1:] == expected_flags
+    assert stdin_file.read_text() == "hello native"
+    seen_env = json.loads(env_file.read_text())
+    assert seen_env["DSH_HOME"] == str(tmp_path / "dsh-home")
+    assert seen_env["cwd"] == str(tmp_path)
+    assert pidfile_seen.read_text().strip() != ""
+    assert int(pidfile_seen.read_text().strip()) > 0
+    assert not pidfile.exists()
+
+    # Same config selects dsh for a worker not listed in workers{}.
+    dsh_marker = tmp_path / "dsh.marker"
+    fake_dsh = _fake_dsh(tmp_path, "fallback_dsh.py", f"""
+        import json, sys
+        sys.stdin.read()
+        open({str(dsh_marker)!r}, "w").write("dsh-used")
+        print(json.dumps({{"type": "session", "sessionId": "ses-dsh"}}), flush=True)
+        print(json.dumps({{"type": "final", "sessionId": "ses-dsh",
+                           "reason": {{"kind": "completed"}}, "text": "dsh-ok"}}), flush=True)
+    """)
+    res_dsh = run_dsh_turn(
+        dsh_bin=str(fake_dsh), cwd=tmp_path, prompt="hello dsh", session_id="ses-dsh",
+        log_path=tmp_path / "dsh.jsonl", turn_timeout_s=8.0, max_retries=0,
+        worker="other", board_home=board_home,
+    )
+    assert res_dsh["ok"] is True and res_dsh["backend"] == "dsh"
+    assert dsh_marker.read_text() == "dsh-used"
+
+    # Env SWARM_RUNNER_BACKEND=dsh overrides the config's native worker selection.
+    monkeypatch.setenv("SWARM_RUNNER_BACKEND", "dsh")
+    res_env = run_dsh_turn(
+        dsh_bin=str(fake_dsh), cwd=tmp_path, prompt="hello dsh env", session_id="ses-dsh-env",
+        log_path=tmp_path / "dsh_env.jsonl", turn_timeout_s=8.0, max_retries=0,
+        worker="bundle", board_home=board_home,
+    )
+    assert res_env["ok"] is True and res_env["backend"] == "dsh"
+    monkeypatch.delenv("SWARM_RUNNER_BACKEND", raising=False)
+
+
+def test_native_backend_missing_or_invalid_fails_fast_without_retry(tmp_path: Path, monkeypatch) -> None:
+    fake_cli = tmp_path / "cli.js"
+    fake_cli.write_text("// cli\n", encoding="utf-8")
+    log_path = tmp_path / "native_fail.jsonl"
+    monkeypatch.setenv("SWARM_RUNNER_BACKEND", "native")
+    monkeypatch.setenv("SWARM_NATIVE_NODE", str(tmp_path / "missing-node"))
+    monkeypatch.setenv("SWARM_NATIVE_CLI", str(fake_cli))
+    res = run_dsh_turn(
+        cwd=tmp_path, prompt="hi", log_path=log_path, turn_timeout_s=5.0,
+        max_retries=3, retry_base_delay_s=0.01,
+    )
+    assert res["ok"] is False and res["attempts"] == 1 and res["retries"] == []
+    assert res["backend"] == "native"
+    assert res["failure"]["category"] == "native_missing"
+    assert res["failure"]["code"] == "NATIVE_RUNNER_MISSING"
+    assert res["failure"]["retryable"] is False
+    assert "node executable" in res["error"] and "SWARM_NATIVE_NODE" in res["error"]
+    assert not log_path.with_suffix(".dsh.pid").exists()
+
+    # Existing node but missing CLI path.
+    monkeypatch.setenv("SWARM_NATIVE_NODE", sys.executable)
+    monkeypatch.setenv("SWARM_NATIVE_CLI", str(tmp_path / "missing-cli.js"))
+    res2 = run_dsh_turn(
+        cwd=tmp_path, prompt="hi", log_path=tmp_path / "native_fail2.jsonl",
+        turn_timeout_s=5.0, max_retries=2, retry_base_delay_s=0.01,
+    )
+    assert res2["ok"] is False and res2["attempts"] == 1 and res2["retries"] == []
+    assert res2["failure"]["category"] == "native_missing"
+    assert "native runner CLI" in res2["error"] and "SWARM_NATIVE_CLI" in res2["error"]
+
+    # Invalid env backend is fail-fast before any spawn/attempt.
+    monkeypatch.setenv("SWARM_RUNNER_BACKEND", "bogus")
+    res3 = run_dsh_turn(
+        cwd=tmp_path, prompt="hi", log_path=tmp_path / "native_fail3.jsonl",
+        turn_timeout_s=5.0, max_retries=3,
+    )
+    assert res3["ok"] is False and res3["attempts"] == 0 and res3["retries"] == []
+    assert res3["failure"]["category"] == "backend"
+    assert res3["failure"]["code"] == "INVALID_RUNNER_BACKEND"
+    assert res3["failure"]["retryable"] is False
+    assert "invalid runner backend" in res3["error"]
