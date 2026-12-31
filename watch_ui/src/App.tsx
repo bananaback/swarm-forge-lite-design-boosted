@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchBoot,
   fetchPrompt,
@@ -10,7 +10,6 @@ import {
 import { Taskboard } from "./components/board/Taskboard";
 import { FilesPanel } from "./components/files/FilesPanel";
 import { AppShell } from "./components/layout/AppShell";
-import { ProvidersModelsPanel } from "./components/models/ProvidersModelsPanel";
 import { ResourcePanes } from "./components/resources/ResourcePanes";
 import { WorkersPane } from "./components/resources/WorkersPane";
 import { StreamPanel } from "./components/stream/StreamPanel";
@@ -33,6 +32,11 @@ import {
   watchStore,
 } from "./state/watchStore";
 import type { PostResponse, PromptResponse } from "./types";
+
+const ProvidersModelsPanel = lazy(() =>
+  import("./components/models/ProvidersModelsPanel").then((m) => ({ default: m.ProvidersModelsPanel })),
+);
+
 
 const RIGHT_WIDTH_KEY = "swarm-right-pane-width";
 const STREAM_WIDTH_KEY = "swarm-right-stream-width";
@@ -392,7 +396,11 @@ export function App() {
         files: filesNode,
       }}
       />
-      <ProvidersModelsPanel open={modelsOpen} onClose={handleCloseModels} />
+      {modelsOpen ? (
+        <Suspense fallback={null}>
+          <ProvidersModelsPanel open={modelsOpen} onClose={handleCloseModels} />
+        </Suspense>
+      ) : null}
     </>
   );
 }

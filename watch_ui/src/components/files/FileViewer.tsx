@@ -5,7 +5,8 @@
 
 import { memo, useMemo } from "react";
 import type { FileReadResponse } from "../../types";
-import { escapeHtml, renderDocMarkdown } from "../../lib/docMarkdown";
+import { escapeHtml } from "../../lib/markdownUtils";
+import { Markdown } from "../../lib/markdown";
 import { bytes, fmtTime } from "../../lib/format";
 
 export type CopyState = "idle" | "copied" | "failed";
@@ -63,15 +64,6 @@ export const FileViewer = memo(function FileViewer({
 }: FileViewerProps) {
   const markdown = !!file?.markdown;
   const showRendered = markdown && rendered;
-  const mdHtml = useMemo(() => {
-    if (!file || !showRendered) return "";
-    return renderDocMarkdown(file.content, {
-      path: file.path,
-      mtimeMs: file.mtimeMs,
-      size: file.size,
-    });
-  }, [file, showRendered]);
-
   const rawHtml = useMemo(() => {
     if (!file || showRendered || file.binary) return "";
     return buildRawHtml(file.content);
@@ -170,7 +162,9 @@ export const FileViewer = memo(function FileViewer({
                     Large document ({bytes(file.content.length)}) — Raw view is faster; click Raw to switch.
                   </div>
                 )}
-                <div className="files-md" dangerouslySetInnerHTML={{ __html: mdHtml }} />
+                <div className="files-md">
+                  <Markdown text={file.content} />
+                </div>
               </>
             ) : (
               <>

@@ -49,26 +49,14 @@ const UL_RE = /^\s*[-*+]\s+/;
 const OL_RE = /^\s*\d+[.)]\s+/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
 
-const ESC_RE = /[&<>"']/g;
-const ESC_MAP: Record<string, string> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-};
-
 const CODE_SPAN_RE = /`([^`]+)`/g;
 const BOLD_RE = /\*\*([^*]+)\*\*/g;
 const ITALIC_RE = /(^|[^*])\*([^*\n]+)\*/g;
 const LINK_RE = /\[([^\]]+)\]\((https?:[^)\s]+)\)/g;
 const CODE_TOKEN_RE = /\u0000C(\d+)\u0000/g;
 
-/** Escape HTML metacharacters in plain text. */
-export function escapeHtml(input: string): string {
-  if (input.length === 0) return input;
-  return input.replace(ESC_RE, (ch: string) => ESC_MAP[ch] ?? ch);
-}
+export { escapeHtml, splitTableRow } from "./markdownUtils";
+import { escapeHtml, splitTableRow } from "./markdownUtils";
 
 function renderInline(raw: string): string {
   let text = escapeHtml(raw);
@@ -99,39 +87,6 @@ function renderInline(raw: string): string {
 }
 
 /** Split one pipe-table row, honoring backtick code spans and escaped pipes. */
-export function splitTableRow(line: string): string[] {
-  const s = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  const cells: string[] = [];
-  let cur = "";
-  let inCode = false;
-  let escaped = false;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (escaped) {
-      cur += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      cur += ch;
-      escaped = true;
-      continue;
-    }
-    if (ch === "`") {
-      inCode = !inCode;
-      cur += ch;
-      continue;
-    }
-    if (ch === "|" && !inCode) {
-      cells.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  cells.push(cur.trim());
-  return cells;
-}
 
 function alignmentOf(cell: string): string {
   const s = cell.trim();
@@ -160,7 +115,6 @@ export function renderDocMarkdownUncached(content: string): string {
   const lines = normalized.split("\n");
   const out: string[] = [];
   let i = 0;
-
   while (i < lines.length) {
     const line = lines[i]!;
 

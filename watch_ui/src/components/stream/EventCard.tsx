@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useRef } from "react";
 import type { WorkerEvent } from "../../types";
+import { Markdown } from "../../lib/markdown";
 import { fmtTime } from "../../lib/format";
 
 /** Legacy stream filter: status/session/usage lines are bookkeeping, not stream cards. */
@@ -90,15 +91,22 @@ export const EventCard = memo(
     const type = e.type || "event";
     const kind = eventKind(e);
     const txt = eventText(e);
+    const isMarkdown =
+      type === "text" ||
+      type === "final" ||
+      type === "thinking" ||
+      type === "assistant_delta" ||
+      type === "reasoning_delta";
     const preRef = useRef<HTMLPreElement | null>(null);
+    const mdRef = useRef<HTMLDivElement | null>(null);
     const pinRef = useRef(true);
     useLayoutEffect(() => {
       if (!pinRef.current) return;
-      const el = preRef.current;
+      const el = mdRef.current ?? preRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     }, [txt]);
     const onPreScroll = () => {
-      const el = preRef.current;
+      const el = mdRef.current ?? preRef.current;
       if (!el) return;
       pinRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
     };
@@ -115,7 +123,21 @@ export const EventCard = memo(
           <span className="ev-kind">{kind}</span>
           <span className="mono">{stamp}</span>
         </div>
-        {txt ? <pre ref={preRef} onScroll={onPreScroll}>{txt}</pre> : null}
+        {txt ? (
+          isMarkdown ? (
+            <div
+              ref={mdRef}
+              className="ev-md md"
+              onScroll={onPreScroll}
+            >
+              <Markdown text={txt} />
+            </div>
+          ) : (
+            <pre ref={preRef} onScroll={onPreScroll}>
+              {txt}
+            </pre>
+          )
+        ) : null}
       </div>
     );
   },

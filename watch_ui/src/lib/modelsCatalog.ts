@@ -124,24 +124,24 @@ export function validateProviderDraft(
   const id = draft.id.trim();
   if (!id) errors.push("Provider id is required");
   else if (id.length > 64 || !PROVIDER_ID_RE.test(id) || id.includes("..")) {
-    errors.push("Provider id must start alphanumeric and use only letters, digits, . _ - (max 64)");
+    errors.push("Provider id: alphanumeric start, letters/digits/._- only (max 64)");
   }
-  if (draft.displayName.trim().length > 120) errors.push("Display name is too long (max 120)");
+  if (draft.displayName.trim().length > 120) errors.push("Display name too long (max 120)");
   const api = draft.api.trim();
   if (api && api !== SUPPORTED_PROVIDER_API) {
-    errors.push(`Only ${SUPPORTED_PROVIDER_API} is supported`);
+    errors.push(`Only ${SUPPORTED_PROVIDER_API} supported`);
   }
   const baseURL = draft.baseURL.trim();
   if (!baseURL && opts.requireBaseURL) errors.push("Base URL is required");
   if (baseURL && !isAllowedBaseURL(baseURL)) {
-    errors.push("Base URL must be https:// (http:// allowed only for localhost/127.0.0.1)");
+    errors.push("Base URL must be https:// (http:// only for localhost/127.0.0.1)");
   }
   const env = draft.apiKeyEnv.trim();
   if (env && (env.length > 128 || !API_KEY_ENV_RE.test(env))) {
-    errors.push("API key env ref must match [A-Za-z_][A-Za-z0-9_]* (name only, never a key value)");
+    errors.push("API key env ref must match [A-Za-z_][A-Za-z0-9_]* (name only)");
   }
-  if (draft.reasoning.trim().length > 32) errors.push("Reasoning default is too long (max 32)");
-  if (draft.models.length === 0) errors.push("Add at least one model");
+  if (draft.reasoning.trim().length > 32) errors.push("Reasoning default too long (max 32)");
+  if (draft.models.length === 0) errors.push("Add a model");
   if (draft.models.length > MAX_MODELS_PER_PROVIDER) {
     errors.push(`Too many models (max ${MAX_MODELS_PER_PROVIDER})`);
   }
@@ -149,20 +149,20 @@ export function validateProviderDraft(
   for (const model of draft.models) {
     const mid = model.id.trim();
     if (!mid) {
-      errors.push("Every model needs a non-empty id");
+      errors.push("Model id required");
       continue;
     }
     if (mid.length > MAX_MODEL_ID_LEN || CONTROL_RE.test(mid) || /\s/.test(mid) || mid.includes(":") || mid.includes("..")) {
-      errors.push(`Model id "${mid.slice(0, 40)}" is invalid`);
+      errors.push(`Model id "${mid.slice(0, 40)}" invalid`);
     }
     if (seen.has(mid)) errors.push(`Duplicate model id: ${mid}`);
     seen.add(mid);
-    if (model.name.trim().length > 120) errors.push(`Model ${mid}: name is too long`);
+    if (model.name.trim().length > 120) errors.push(`Model ${mid}: name too long`);
     if (parsePositiveInt(model.contextWindow) === null) {
-      errors.push(`Model ${mid}: context window must be a positive integer`);
+      errors.push(`Model ${mid}: context window must be positive`);
     }
     if (parsePositiveInt(model.maxTokens) === null) {
-      errors.push(`Model ${mid}: max tokens must be a positive integer`);
+      errors.push(`Model ${mid}: max tokens must be positive`);
     }
     const efforts = parseEfforts(model.efforts);
     if (efforts.length > 16) errors.push(`Model ${mid}: too many efforts (max 16)`);

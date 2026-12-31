@@ -1,6 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChannelInfo, OperatorInfo, PostResponse, WorkerInfo } from "../../types";
-import { EmojiPicker } from "./EmojiPicker";
 import {
   filterConfirmedTags,
   filteredCommands,
@@ -16,6 +15,9 @@ import {
 
 const CHAR_LIMIT = 4000;
 const EMPTY_MENTIONS: MentionItem[] = [];
+const EmojiPicker = lazy(() =>
+  import("./EmojiPicker").then((m) => ({ default: m.EmojiPicker })),
+);
 
 export interface ComposerProps {
   channels: ChannelInfo[];
@@ -356,7 +358,9 @@ export const Composer = memo(function Composer({
         />
       ) : null}
       {emojiOpen ? (
-        <EmojiPicker onPick={insertEmoji} onClose={closeEmoji} anchorRef={emojiBtnRef} />
+        <Suspense fallback={null}>
+          <EmojiPicker onPick={insertEmoji} onClose={closeEmoji} anchorRef={emojiBtnRef} />
+        </Suspense>
       ) : null}
       <form
         className="compose-row"
