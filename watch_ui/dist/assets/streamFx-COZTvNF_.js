@@ -1,0 +1,27 @@
+function e(t){for(let n=t.lastChild;n;n=n.previousSibling)if(n.nodeType===3){if((n.textContent||``).trim())return n}else{let t=e(n);if(t)return t}return null}function t(t){if(typeof window>`u`||window.matchMedia?.(`(prefers-reduced-motion: reduce)`).matches)return{pulse(){},destroy(){}};(function(){if(document.head.querySelector(`style[data-stream-fx]`))return;let e=document.createElement(`style`);e.dataset.streamFx=``,e.textContent=`
+@keyframes sf-flow{0%{background-position:0 0,140% 0}100%{background-position:0 0,-40% 0}}
+.ev.assistant_delta .ev-md,.ev.reasoning_delta .ev-md{
+  background-image:radial-gradient(circle 130px at var(--fx-x,100%) var(--fx-y,100%),rgba(255,243,196,.95),rgba(255,209,102,.55) 38%,rgba(255,179,71,0) 100%),linear-gradient(100deg,#d4d4d8 0%,#d4d4d8 32%,#ffb347 43%,#fff3c4 50%,#ff7a18 57%,#d4d4d8 68%,#d4d4d8 100%);
+  background-size:100% 100%,240% 100%;
+  background-position:0 0,140% 0;
+  background-clip:text;
+  -webkit-background-clip:text;
+  -webkit-text-fill-color:transparent;
+  color:transparent;
+  animation:sf-flow 2.6s linear infinite;
+}
+.ev.reasoning_delta .ev-md{
+  background-image:radial-gradient(circle 130px at var(--fx-x,100%) var(--fx-y,100%),rgba(224,242,254,.95),rgba(167,139,250,.55) 38%,rgba(129,140,248,0) 100%),linear-gradient(100deg,#d4d4d8 0%,#d4d4d8 32%,#a78bfa 43%,#e0f2fe 50%,#818cf8 57%,#d4d4d8 68%,#d4d4d8 100%);
+}
+.ev.assistant_delta .ev-md code,.ev.assistant_delta .ev-md a,.ev.assistant_delta .ev-md del,.ev.assistant_delta .ev-md blockquote,.ev.assistant_delta .ev-md .md-code,.ev.assistant_delta .ev-md .md-code *,
+.ev.reasoning_delta .ev-md code,.ev.reasoning_delta .ev-md a,.ev.reasoning_delta .ev-md del,.ev.reasoning_delta .ev-md blockquote,.ev.reasoning_delta .ev-md .md-code,.ev.reasoning_delta .ev-md .md-code *{
+  -webkit-text-fill-color:currentColor;
+}
+.ev.assistant_delta .ev-md code,.ev.reasoning_delta .ev-md code{color:#d4d4d8}
+@media (prefers-reduced-motion:reduce){
+  .ev.assistant_delta .ev-md,.ev.reasoning_delta .ev-md{
+    background:none;background-clip:border-box;-webkit-background-clip:border-box;
+    -webkit-text-fill-color:inherit;color:inherit;animation:none;
+  }
+  .ev.assistant_delta .ev-md code,.ev.reasoning_delta .ev-md code{color:inherit}
+}`,document.head.appendChild(e)})();let n=()=>{let n=t.querySelectorAll(`.ev.assistant_delta, .ev.reasoning_delta`),r=n.length?n[n.length-1]:null,i=r?r.querySelector(`.ev-md`):null;i&&function(t){let n=e(t);if(!n)return;let r=n.textContent||``,i=r.length;for(;i>0&&/\s/.test(r[i-1]);)--i;if(i<=0)return;let a=document.createRange();a.setStart(n,i-1),a.setEnd(n,i);let o=a.getBoundingClientRect(),s=t.getBoundingClientRect();if(!s.width||!s.height)return;let c=Math.max(0,Math.min(100,(o.right-s.left)/s.width*100)),l=Math.max(0,Math.min(100,(o.top+o.height/2-s.top)/s.height*100));t.style.setProperty(`--fx-x`,`${c.toFixed(1)}%`),t.style.setProperty(`--fx-y`,`${l.toFixed(1)}%`)}(i)};return n(),{pulse:n,destroy(){}}}export{t as attachStreamFx};
