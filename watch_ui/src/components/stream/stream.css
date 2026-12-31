@@ -134,6 +134,14 @@
   contain-intrinsic-size: auto 64px;
 }
 
+/* Keep the tail cards laid out synchronously: when a live delta card is
+   replaced by committed thinking/text blocks, content-visibility's intrinsic
+   height would briefly shrink scrollHeight, so the layout-effect scroll pin
+   lands short and the resulting scroll event flips auto-follow off. */
+.stream-list > .ev:nth-last-child(-n + 2) {
+  content-visibility: visible;
+}
+
 .ev-head {
   display: flex;
   align-items: center;

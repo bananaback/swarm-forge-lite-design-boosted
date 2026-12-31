@@ -1,5 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { EventCard } from "../../src/components/stream/EventCard";
 import {
@@ -97,5 +98,15 @@ describe("live streaming event coalescing", () => {
     expect(html).toContain("streaming");
     expect(html).toContain("hello live");
     expect(html).toContain("assistant_delta");
+  });
+
+  it("keeps the last two stream cards layout-visible for commit auto-follow", () => {
+    const css = readFileSync(
+      new URL("../../src/components/stream/stream.css", import.meta.url),
+      "utf8",
+    );
+    expect(css).toMatch(
+      /\.stream-list\s*>\s*\.ev:nth-last-child\(-n\s*\+\s*2\)\s*\{[^}]*content-visibility:\s*visible/s,
+    );
   });
 });

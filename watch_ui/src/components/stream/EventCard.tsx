@@ -91,6 +91,7 @@ export const EventCard = memo(
     const kind = eventKind(e);
     const txt = eventText(e);
     const preRef = useRef<HTMLPreElement | null>(null);
+    const pinRef = useRef(true);
     const autoBottom =
       type === "assistant_delta" ||
       type === "reasoning_delta" ||
@@ -98,10 +99,15 @@ export const EventCard = memo(
       type === "text" ||
       type === "final";
     useLayoutEffect(() => {
-      if (!autoBottom) return;
+      if (!autoBottom || !pinRef.current) return;
       const el = preRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     }, [autoBottom, txt]);
+    const onPreScroll = () => {
+      const el = preRef.current;
+      if (!el) return;
+      pinRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    };
     const borderColor =
       type === "final" || type === "tool_result"
         ? "var(--done-green, #22c55e)"
@@ -115,7 +121,7 @@ export const EventCard = memo(
           <span className="ev-kind">{kind}</span>
           <span className="mono">{stamp}</span>
         </div>
-        {txt ? <pre ref={preRef}>{txt}</pre> : null}
+        {txt ? <pre ref={preRef} onScroll={autoBottom ? onPreScroll : undefined}>{txt}</pre> : null}
       </div>
     );
   },
