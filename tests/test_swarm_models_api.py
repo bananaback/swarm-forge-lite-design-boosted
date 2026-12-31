@@ -79,7 +79,7 @@ def _overlay_providers() -> dict:
     return {
         "localmock": {
             "displayName": "Local Mock",
-            "api": "chat-completions",
+            "api": "openai-completions",
             "baseURL": "https://mock.example.invalid/v1",
             "apiKeyEnv": "LOCALMOCK_API_KEY",
             "reasoning": "off",
@@ -210,7 +210,7 @@ def test_models_get_merges_overlay_redacts_and_host_guard(tmp_path: Path) -> Non
         assert "opencode-go/deepseek-v4.1-flash" in model_ids
         assert "marin/deepseek-v4.1-flash-1214" in model_ids
         assert {w["name"] for w in data["workers"]} == {"w1", "w2"}
-        assert data["overlay"] == {"providers": {}}
+        assert data["overlay"].get("providers") == {} and data["overlay"].get("valid") is True
         # GET never creates/mutates the overlay file.
         assert not (store.home_dir / "provider_models.json").exists()
 
@@ -299,7 +299,7 @@ def test_models_config_crud_validation_atomic_and_secret_redaction(tmp_path: Pat
         assert status == 200
         by_id = {p["id"]: p for p in data["providers"]}
         assert "localmock" not in by_id and "opencode-go" in by_id
-        assert data["overlay"] == {"providers": {}}
+        assert data["overlay"].get("providers") == {} and data["overlay"].get("valid") is True
 
         # Overlay defaultModel overrides the profile default in GET.
         status, data = _http(

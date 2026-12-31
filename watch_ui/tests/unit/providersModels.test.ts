@@ -139,6 +139,8 @@ describe("providers/models draft helpers", () => {
     });
     expect(JSON.stringify(overlay)).not.toContain("SECRET");
     expect(JSON.stringify(overlay)).not.toContain("headers");
+    const defaulted = draftToOverlay(draft({ api: "" }));
+    expect(defaulted.api).toBe("openai-completions");
   });
 
   it("validates ids, env refs, URLs, models and efforts", () => {
@@ -162,6 +164,9 @@ describe("providers/models draft helpers", () => {
     expect(validateProviderDraft(draft({ apiKeyEnv: "" }))).toEqual([]);
     expect(validateProviderDraft(draft({ id: "bad id" })).join(" ")).toMatch(/Provider id/);
     expect(validateProviderDraft(draft({ id: "a".repeat(65) })).join(" ")).toMatch(/Provider id/);
+    for (const unsupported of ["made-up-api", "other-protocol", "legacy-chat", "totally-made-up"]) {
+      expect(validateProviderDraft(draft({ api: unsupported })).join(" ")).toMatch(/openai-completions/);
+    }
     expect(
       validateProviderDraft(
         draft({

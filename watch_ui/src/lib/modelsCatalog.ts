@@ -28,6 +28,8 @@ export interface ProviderDraft {
 
 export const API_KEY_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** Only OpenAI-compatible chat completions is supported by our swarm providers. */
+export const SUPPORTED_PROVIDER_API = "openai-completions";
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const EFFORT_RE = /^[A-Za-z0-9_.-]+$/;
 
@@ -40,7 +42,7 @@ export function emptyProviderDraft(id = ""): ProviderDraft {
   return {
     id,
     displayName: "",
-    api: "openai-completions",
+    api: SUPPORTED_PROVIDER_API,
     baseURL: "",
     apiKeyEnv: "",
     reasoning: "",
@@ -125,7 +127,10 @@ export function validateProviderDraft(
     errors.push("Provider id must start alphanumeric and use only letters, digits, . _ - (max 64)");
   }
   if (draft.displayName.trim().length > 120) errors.push("Display name is too long (max 120)");
-  if (draft.api.trim().length > 64) errors.push("API name is too long (max 64)");
+  const api = draft.api.trim();
+  if (api && api !== SUPPORTED_PROVIDER_API) {
+    errors.push(`Only ${SUPPORTED_PROVIDER_API} is supported`);
+  }
   const baseURL = draft.baseURL.trim();
   if (!baseURL && opts.requireBaseURL) errors.push("Base URL is required");
   if (baseURL && !isAllowedBaseURL(baseURL)) {
@@ -175,8 +180,7 @@ export function draftToOverlay(draft: ProviderDraft): OverlayProviderConfig {
   const out: OverlayProviderConfig = { models: [] };
   const displayName = draft.displayName.trim();
   if (displayName) out.displayName = displayName;
-  const api = draft.api.trim();
-  if (api) out.api = api;
+  out.api = draft.api.trim() || SUPPORTED_PROVIDER_API;
   const baseURL = draft.baseURL.trim();
   if (baseURL) out.baseURL = baseURL;
   const apiKeyEnv = draft.apiKeyEnv.trim();

@@ -106,8 +106,39 @@ def _build_parser() -> argparse.ArgumentParser:
     p_title.add_argument("text", help="short swarm title")
     p_title.add_argument("--json", action="store_true")
 
-    p_models = sub.add_parser("models", help="list discovered dsh models (redacts secrets)")
-    p_models.add_argument("--all", action="store_true")
+    p_models = sub.add_parser(
+        "models",
+        help="list/inspect/configure provider & model overlays (agents: schema/guide/validate/apply/switch)",
+    )
+    p_models.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=(
+            "list",
+            "schema",
+            "guide",
+            "validate",
+            "apply",
+            "set-provider",
+            "delete-provider",
+            "reset",
+            "switch",
+        ),
+        help="action (default: list; legacy `models [--all] [--json]` still works)",
+    )
+    p_models.add_argument(
+        "provider_id",
+        nargs="?",
+        default="",
+        help="provider id for set-provider / delete-provider",
+    )
+    p_models.add_argument("--file", "-f", default="", help="JSON file path, or '-' for stdin (max 128 KB)")
+    p_models.add_argument("--dry-run", action="store_true", help="validate/preview without writing the overlay")
+    p_models.add_argument("--if-match", default="", help="expected current overlay revision (exit 3 on conflict)")
+    p_models.add_argument("--selector", default="", help="switch: worker | w1,w2 | all")
+    p_models.add_argument("--model", default="", help="switch: provider/model[:effort]")
+    p_models.add_argument("--all", action="store_true", help="legacy list compatibility (catalog always full)")
     p_models.add_argument("--json", action="store_true")
 
     p_add = sub.add_parser("add", help="spawn one or more dsh headless workers")
@@ -412,6 +443,758 @@ def _format_posts(posts: list[dict[str, Any]]) -> str:
     return "\n".join(format_post_line(p) for p in posts)
 
 
+_MODELS_DOCS = [
+    "python3 tools/sf.py swarm models schema --json",
+    "python3 tools/sf.py swarm models guide",
+    "docs/agent_models_api.md",
+]
+_MODELS_BODY_LIMIT = 131072
+
+
+def _models_error_envelope(
+    errors: list[dict[str, Any]],
+    *,
+    code: str | None = None,
+    hint: str | None = None,
+    next_steps: list[str] | None = None,
+    revision: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the guided error envelope shared by CLI validation/revision errors."""
+    from swarm import models as _m
+
+    enriched: list[dict[str, Any]] = []
+    for raw in errors:
+        item = dict(raw) if isinstance(raw, dict) else {"path": "", "message": str(raw)}
+        item.setdefault("path", "")
+        item.setdefault("message", "invalid value")
+        item["path"] = str(item.get("path") or "")
+        item["message"] = str(item.get("message") or "invalid value")
+        err_code = str(item.get("code") or "") or None
+        if err_code:
+            item["code"] = err_code
+        if not item.get("hint"):
+            item["hint"] = _m.field_error_hint(item["path"], item["message"], err_code)
+        enriched.append(item)
+    first = enriched[0] if enriched else {}
+    summary = "validation failed"
+    if first:
+        path0 = str(first.get("path") or "")
+        summary = f"{path0}: {first.get('message')}" if path0 else str(first.get("message") or summary)
+    first_code = str(first.get("code") or code or "validation_failed")
+    steps = list(next_steps or [])
+    if not steps:
+        try:
+            steps = list(_m.next_steps_for_error(first_code))
+        except Exception:
+            steps = []
+    if not steps:
+        steps = ["Fix the fieldErrors and retry."]
+    top_hint = hint or next((str(e.get("hint")) for e in enriched if e.get("hint")), None)
+    if not top_hint:
+        top_hint = str(first.get("suggestion") or "Fix the fieldErrors and retry.")
+    env: dict[str, Any] = {
+        "ok": False,
+        "valid": False,
+        "error": summary,
+        "code": code or first_code,
+        "message": summary,
+        "hint": top_hint,
+        "fieldErrors": enriched,
+        "nextSteps": steps,
+        "docs": list(_MODELS_DOCS),
+    }
+    if revision is not None:
+        env["revision"] = revision
+        env["currentRevision"] = revision
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _models_emit_error(env: dict[str, Any], *, as_json: bool, exit_code: int = 2) -> int:
+    if as_json:
+        print(json.dumps(env, indent=2), file=sys.stderr)
+        return exit_code
+    for item in env.get("fieldErrors") or []:
+        path = item.get("path") or ""
+        message = item.get("message") or env.get("error") or "invalid value"
+        hint = item.get("hint") or ""
+        prefix = f"{path}: " if path else ""
+        print(f"ERROR {prefix}{message}" + (f" ({hint})" if hint else ""), file=sys.stderr)
+    if not env.get("fieldErrors"):
+        print(f"ERROR {env.get('error') or 'failed'}", file=sys.stderr)
+    if env.get("hint") and env.get("fieldErrors"):
+        print(f"HINT: {env['hint']}", file=sys.stderr)
+    print("NEXT:", file=sys.stderr)
+    for step in env.get("nextSteps") or []:
+        print(f"  - {step}", file=sys.stderr)
+    return exit_code
+
+
+def _models_emit_ok(data: dict[str, Any], *, as_json: bool, text: str) -> int:
+    if as_json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(text)
+    return 0
+
+
+def _models_read_input(args: argparse.Namespace) -> tuple[Any | None, dict[str, Any] | None]:
+    """Read JSON from --file PATH|'-' (max 128 KB); return (value, error_envelope)."""
+    path = str(getattr(args, "file", "") or "").strip()
+    if not path:
+        return None, _models_error_envelope(
+            [{
+                "path": "file",
+                "code": "missing_field",
+                "message": "--file PATH (or --file - for stdin) is required",
+                "hint": "Provide a JSON document via --file; use '-' for stdin.",
+            }]
+        )
+    try:
+        if path == "-":
+            raw = sys.stdin.buffer.read(_MODELS_BODY_LIMIT + 1)
+        else:
+            raw = Path(path).expanduser().read_bytes()
+    except OSError as exc:
+        return None, _models_error_envelope(
+            [{
+                "path": "file",
+                "code": "invalid_value",
+                "message": f"cannot read config file: {type(exc).__name__}",
+                "hint": "Check the path/permissions and retry.",
+            }]
+        )
+    if len(raw) > _MODELS_BODY_LIMIT:
+        return None, _models_error_envelope(
+            [{
+                "path": "file",
+                "code": "cap_exceeded",
+                "message": f"config input exceeds {_MODELS_BODY_LIMIT} bytes (128 KB)",
+                "hint": "Reduce provider/model entries or split the config.",
+            }]
+        )
+    try:
+        return json.loads(raw.decode("utf-8")), None
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, _models_error_envelope(
+            [{
+                "path": "",
+                "code": "invalid_json",
+                "message": f"invalid JSON input: {exc}",
+                "hint": "Provide a JSON object like the valid examples in `models schema --json`.",
+            }]
+        )
+
+
+def _models_catalog(store: SwarmStore, dsh_home: Path | None) -> dict[str, Any]:
+    from swarm import models as _m
+
+    return _m.discover_models(dsh_home, board_home=store.home_dir)
+
+
+def _models_validate_doc(
+    raw: Any,
+    store: SwarmStore,
+    dsh_home: Path | None,
+    *,
+    warnings_extra: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Validate an overlay document against the merged catalog; never writes."""
+    from swarm import models as _m
+
+    catalog = _models_catalog(store, dsh_home)
+    result = _m.validate_provider_overlay_document(raw, env=os.environ, catalog=catalog)
+    if not result.get("ok"):
+        return result, None
+    warnings = list(result.get("warnings") or [])
+    if warnings_extra:
+        seen = {(w.get("code"), w.get("path")) for w in warnings}
+        for item in warnings_extra:
+            key = (item.get("code"), item.get("path"))
+            if key not in seen:
+                warnings.append(item)
+                seen.add(key)
+    result["warnings"] = warnings
+    return result, None
+
+
+def _models_overlay_state(store: SwarmStore) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Inspect existing overlay; return (inspect, error_envelope_if_malformed)."""
+    from swarm import models as _m
+
+    inspected = _m.inspect_provider_overlay(board_home=store.home_dir)
+    if not inspected.get("valid"):
+        errs = inspected.get("errors") or [{"path": "", "message": "invalid provider overlay"}]
+        env = _models_error_envelope(
+            [
+                {
+                    "path": "overlay",
+                    "code": "overlay_invalid",
+                    "message": "existing provider_models.json is invalid; refusing to read-modify-write it",
+                    "hint": "Repair it with `models apply --file cfg.json` (full replace) or `models reset`.",
+                }
+            ] + [dict(e) for e in errs if isinstance(e, dict)],
+            code="overlay_invalid",
+            hint="Repair the existing overlay with full apply or reset, then retry.",
+            next_steps=[
+                "Inspect with `python3 tools/sf.py swarm models list --json` (overlay.errors).",
+                "Repair with `python3 tools/sf.py swarm models apply --file cfg.json` or `models reset`.",
+            ],
+            revision=inspected.get("revision"),
+        )
+        return inspected, env
+    return inspected, None
+
+
+def _models_apply_warnings(
+    current: dict[str, Any],
+    normalized: dict[str, Any],
+) -> list[dict[str, Any]]:
+    from swarm import models as _m
+
+    warnings: list[dict[str, Any]] = []
+    try:
+        warnings.extend(_m.overlay_save_warnings(current, normalized, env=os.environ) or [])
+    except Exception:
+        pass
+    return warnings
+
+
+def _models_check_if_match(args: argparse.Namespace, current_rev: str) -> dict[str, Any] | None:
+    expected = str(getattr(args, "if_match", "") or "").strip().strip('"')
+    if expected and expected != current_rev:
+        return _models_error_envelope(
+            [{
+                "path": "If-Match",
+                "code": "conflict",
+                "message": "overlay changed since you read it",
+                "hint": f"Current revision is {current_rev}; re-read and retry.",
+            }],
+            code="revision_conflict",
+            hint=f"Current revision is {current_rev}; re-read and retry with the new revision.",
+            revision=current_rev,
+        )
+    return None
+
+
+def _models_worker_catalog(mgr: SwarmManager, store: SwarmStore) -> list[dict[str, Any]]:
+    try:
+        swarm = store.load_swarm(mgr.active_swarm_id, normalize=False)
+    except Exception:
+        swarm = None
+    if not isinstance(swarm, dict):
+        return []
+    return [
+        {"name": str(name), "state": str(meta.get("state") or "")}
+        for name, meta in (swarm.get("workers") or {}).items()
+        if isinstance(meta, dict)
+    ]
+
+
+def _run_models_command(args: argparse.Namespace, store: SwarmStore, dsh_home: Path | None) -> int:
+    """Handle `sf swarm models <action>` without requiring a live watcher or swarm mutation."""
+    from swarm import models as _m
+
+    action = str(getattr(args, "action", "") or "list")
+    as_json = bool(args.json)
+    home = store.home_dir
+
+    if action == "list":
+        catalog = _models_catalog(store, dsh_home)
+        public = _m.public_models_view(catalog)
+        inspected = _m.inspect_provider_overlay(board_home=home)
+        revision = str(inspected.get("revision") or _m.provider_overlay_revision(board_home=home))
+        data = dict(public)
+        data["ok"] = True
+        data["revision"] = revision
+        data["overlay"] = {
+            "valid": bool(inspected.get("valid")),
+            "errors": list(inspected.get("errors") or []),
+            "revision": revision,
+            "exists": bool(inspected.get("exists")),
+        }
+        return _models_emit_ok(data, as_json=as_json, text=_format_models(data))
+
+    if action == "schema":
+        schema = dict(_m.model_config_schema())
+        revision = _m.provider_overlay_revision(board_home=home)
+        data = dict(schema)
+        data["ok"] = True
+        data["revision"] = revision
+        data["catalog"] = {"revision": revision}
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=json.dumps(data, indent=2) if not as_json else "",
+        )
+
+    if action == "guide":
+        guide = _m.model_config_guide()
+        if as_json:
+            return _models_emit_ok(
+                {"ok": True, "guide": guide, "docs": list(_MODELS_DOCS)},
+                as_json=True,
+                text=guide,
+            )
+        print(guide)
+        return 0
+
+    if action == "validate":
+        raw, read_err = _models_read_input(args)
+        if read_err:
+            return _models_emit_error(read_err, as_json=as_json)
+        result, err = _models_validate_doc(raw, store, dsh_home)
+        if err or not result.get("ok"):
+            return _models_emit_error(
+                _models_error_envelope(list(result.get("fieldErrors") or [])),
+                as_json=as_json,
+            )
+        revision = _m.provider_overlay_revision(board_home=home)
+        data = {
+            "ok": True,
+            "valid": True,
+            "action": "validate",
+            "providerCount": int(result.get("providerCount") or 0),
+            "modelCount": int(result.get("modelCount") or 0),
+            "defaultModel": result.get("defaultModel"),
+            "warnings": list(result.get("warnings") or []),
+            "revision": revision,
+            "dryRun": True,
+        }
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=(
+                f"valid: {data['providerCount']} provider(s), {data['modelCount']} model(s)"
+                + (f"; warnings={len(data['warnings'])}" if data["warnings"] else "")
+            ),
+        )
+
+    if action == "apply":
+        raw, read_err = _models_read_input(args)
+        if read_err:
+            return _models_emit_error(read_err, as_json=as_json)
+        with store.locked():
+            inspected = _m.inspect_provider_overlay(board_home=home)
+            current_rev = str(inspected.get("revision") or _m.provider_overlay_revision(board_home=home))
+            conflict = _models_check_if_match(args, current_rev)
+            if conflict:
+                return _models_emit_error(conflict, as_json=as_json, exit_code=3)
+            result, err = _models_validate_doc(raw, store, dsh_home)
+            if not result.get("ok"):
+                return _models_emit_error(
+                    _models_error_envelope(list(result.get("fieldErrors") or [])),
+                    as_json=as_json,
+                )
+            normalized = result.get("normalized") or {}
+            warnings = list(result.get("warnings") or [])
+            warnings = _models_apply_warnings(inspected.get("overlay") or {}, normalized) + warnings
+            if args.dry_run:
+                data = {
+                    "ok": True,
+                    "valid": True,
+                    "action": "save",
+                    "dryRun": True,
+                    "providerCount": int(result.get("providerCount") or 0),
+                    "modelCount": int(result.get("modelCount") or 0),
+                    "defaultModel": result.get("defaultModel"),
+                    "revision": current_rev,
+                    "warnings": warnings,
+                }
+            else:
+                _m.save_provider_overlay(normalized, board_home=home)
+                after = _m.inspect_provider_overlay(board_home=home)
+                new_rev = str(after.get("revision") or _m.provider_overlay_revision(board_home=home))
+                data = {
+                    "ok": True,
+                    "valid": True,
+                    "action": "save",
+                    "dryRun": False,
+                    "providerCount": int(result.get("providerCount") or 0),
+                    "modelCount": int(result.get("modelCount") or 0),
+                    "defaultModel": result.get("defaultModel"),
+                    "providers": sorted((normalized.get("providers") or {}).keys()),
+                    "revision": new_rev,
+                    "warnings": warnings,
+                }
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=(
+                f"{'dry-run: would apply' if data.get('dryRun') else 'applied'} save "
+                f"({data['providerCount']} provider(s), {data['modelCount']} model(s))"
+                + (f"; warnings={len(data['warnings'])}" if data["warnings"] else "")
+            ),
+        )
+
+    if action == "set-provider":
+        provider_id = str(getattr(args, "provider_id", "") or "").strip()
+        raw, read_err = _models_read_input(args)
+        if read_err:
+            return _models_emit_error(read_err, as_json=as_json)
+        if not provider_id:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "provider",
+                    "code": "missing_field",
+                    "message": "provider id is required: `models set-provider <id> --file provider.json`",
+                    "hint": "Use a provider id matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$.",
+                }]),
+                as_json=as_json,
+            )
+        with store.locked():
+            inspected, overlay_err = _models_overlay_state(store)
+            if overlay_err:
+                return _models_emit_error(overlay_err, as_json=as_json)
+            current_rev = str(inspected.get("revision") or _m.provider_overlay_revision(board_home=home))
+            conflict = _models_check_if_match(args, current_rev)
+            if conflict:
+                return _models_emit_error(conflict, as_json=as_json, exit_code=3)
+            current = inspected.get("overlay") or {}
+            providers = dict(current.get("providers") or {})
+            providers[provider_id] = raw
+            doc = {
+                "version": _m.OVERLAY_VERSION,
+                "defaultModel": current.get("defaultModel"),
+                "providers": providers,
+            }
+            result, _ = _models_validate_doc(doc, store, dsh_home)
+            if not result.get("ok"):
+                return _models_emit_error(
+                    _models_error_envelope(list(result.get("fieldErrors") or [])),
+                    as_json=as_json,
+                )
+            normalized = result.get("normalized") or {}
+            warnings = list(result.get("warnings") or [])
+            warnings = _models_apply_warnings(current, normalized) + warnings
+            if not args.dry_run:
+                _m.save_provider_overlay(normalized, board_home=home)
+                after = _m.inspect_provider_overlay(board_home=home)
+                new_rev = str(after.get("revision") or _m.provider_overlay_revision(board_home=home))
+            else:
+                new_rev = current_rev
+            data = {
+                "ok": True,
+                "valid": True,
+                "action": "upsert_provider",
+                "dryRun": bool(args.dry_run),
+                "provider": provider_id,
+                "providerCount": int(result.get("providerCount") or 0),
+                "modelCount": int(result.get("modelCount") or 0),
+                "defaultModel": result.get("defaultModel"),
+                "providers": sorted((normalized.get("providers") or {}).keys()),
+                "revision": new_rev,
+                "warnings": warnings,
+            }
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=(
+                f"{'dry-run: would upsert' if data['dryRun'] else 'upserted'} provider {provider_id} "
+                f"({data['providerCount']} provider(s), {data['modelCount']} model(s))"
+                + (f"; warnings={len(data['warnings'])}" if data["warnings"] else "")
+            ),
+        )
+
+    if action == "delete-provider":
+        provider_id = str(getattr(args, "provider_id", "") or "").strip()
+        if not provider_id:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "provider",
+                    "code": "missing_field",
+                    "message": "provider id is required: `models delete-provider <id>`",
+                    "hint": "List overlay providers with `models list --json`.",
+                }]),
+                as_json=as_json,
+            )
+        with store.locked():
+            inspected, overlay_err = _models_overlay_state(store)
+            if overlay_err:
+                return _models_emit_error(overlay_err, as_json=as_json)
+            current_rev = str(inspected.get("revision") or _m.provider_overlay_revision(board_home=home))
+            conflict = _models_check_if_match(args, current_rev)
+            if conflict:
+                return _models_emit_error(conflict, as_json=as_json, exit_code=3)
+            current = inspected.get("overlay") or {}
+            providers = dict(current.get("providers") or {})
+            if provider_id not in providers:
+                return _models_emit_error(
+                    _models_error_envelope([{
+                        "path": "provider",
+                        "code": "unknown_provider",
+                        "message": f"provider {provider_id!r} is not in the overlay",
+                        "hint": "Profile providers are removed by adding an override and then deleting it; only overlay providers can be deleted.",
+                        "allowed": sorted(providers),
+                    }]),
+                    as_json=as_json,
+                )
+            providers.pop(provider_id, None)
+            default_model = current.get("defaultModel")
+            if isinstance(default_model, dict) and default_model.get("provider") == provider_id:
+                default_model = None
+            doc = {
+                "version": _m.OVERLAY_VERSION,
+                "defaultModel": default_model,
+                "providers": providers,
+            }
+            result, _ = _models_validate_doc(doc, store, dsh_home)
+            if not result.get("ok"):
+                return _models_emit_error(
+                    _models_error_envelope(list(result.get("fieldErrors") or [])),
+                    as_json=as_json,
+                )
+            normalized = result.get("normalized") or {}
+            warnings = list(result.get("warnings") or [])
+            if not args.dry_run:
+                _m.save_provider_overlay(normalized, board_home=home)
+                after = _m.inspect_provider_overlay(board_home=home)
+                new_rev = str(after.get("revision") or _m.provider_overlay_revision(board_home=home))
+            else:
+                new_rev = current_rev
+            data = {
+                "ok": True,
+                "valid": True,
+                "action": "delete_provider",
+                "dryRun": bool(args.dry_run),
+                "provider": provider_id,
+                "providers": sorted((normalized.get("providers") or {}).keys()),
+                "defaultModel": normalized.get("defaultModel"),
+                "revision": new_rev,
+                "warnings": warnings,
+            }
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=(
+                f"{'dry-run: would delete' if data['dryRun'] else 'deleted'} provider {provider_id}"
+                + (f"; warnings={len(data['warnings'])}" if data["warnings"] else "")
+            ),
+        )
+
+    if action == "reset":
+        with store.locked():
+            inspected = _m.inspect_provider_overlay(board_home=home)
+            current_rev = str(inspected.get("revision") or _m.provider_overlay_revision(board_home=home))
+            conflict = _models_check_if_match(args, current_rev)
+            if conflict:
+                return _models_emit_error(conflict, as_json=as_json, exit_code=3)
+            existed = bool(inspected.get("exists"))
+            if not args.dry_run:
+                try:
+                    _m.provider_overlay_path(board_home=home).unlink()
+                except FileNotFoundError:
+                    pass
+                after_rev = _m.provider_overlay_revision(board_home=home)
+            else:
+                after_rev = current_rev
+            data = {
+                "ok": True,
+                "valid": True,
+                "action": "reset",
+                "dryRun": bool(args.dry_run),
+                "removed": existed,
+                "revision": after_rev,
+            }
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=(
+                f"{'dry-run: would remove' if data['dryRun'] else 'removed' if existed else 'no overlay to remove'}"
+                + (" overlay" if data["dryRun"] or existed else "")
+            ),
+        )
+
+    if action == "switch":
+        selector = str(getattr(args, "selector", "") or "").strip()
+        spec = str(getattr(args, "model", "") or "").strip()
+        if not selector:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "selector",
+                    "code": "missing_field",
+                    "message": "--selector is required (worker name, w1,w2, or all)",
+                    "hint": "Use `all` for every non-killed worker.",
+                }]),
+                as_json=as_json,
+            )
+        if not spec:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "model",
+                    "code": "missing_field",
+                    "message": "--model provider/model[:effort] is required",
+                    "hint": "Use `models list --json` to see provider/model ids and efforts.",
+                }]),
+                as_json=as_json,
+            )
+        catalog = _models_catalog(store, dsh_home)
+        public = _m.public_models_view(catalog)
+        if "/" not in spec:
+            parsed = None
+        else:
+            try:
+                parsed = _m.parse_model_spec(spec)
+            except ValueError:
+                parsed = None
+        if not parsed:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "model",
+                    "code": "invalid_spec",
+                    "message": f"invalid model spec {spec!r}; expected provider/model[:effort]",
+                    "hint": "Use provider/model or provider/model:effort (example: localmock/m1:high).",
+                }]),
+                as_json=as_json,
+            )
+        matched = next(
+            (
+                m for m in public.get("models") or []
+                if isinstance(m, dict)
+                and m.get("provider") == parsed.get("provider")
+                and m.get("model") == parsed.get("model")
+            ),
+            None,
+        )
+        if matched is None:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "model",
+                    "code": "unknown_model",
+                    "message": f"unknown model: {parsed.get('provider')}/{parsed.get('model')}",
+                    "hint": "Pick an existing provider/model from `models list --json` or add it with set-provider.",
+                    "allowed": [str(m.get("id")) for m in public.get("models") or [] if isinstance(m, dict)],
+                }]),
+                as_json=as_json,
+            )
+        efforts = [str(e) for e in (matched.get("efforts") or [])]
+        effort = parsed.get("reasoningEffort")
+        if effort and efforts and effort not in efforts:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "model",
+                    "code": "bad_effort",
+                    "message": f"unsupported effort {effort!r} for {parsed.get('provider')}/{parsed.get('model')}",
+                    "hint": f"Available efforts: {', '.join(efforts)}; omit :effort or pick one of them.",
+                    "allowed": efforts,
+                }]),
+                as_json=as_json,
+            )
+        try:
+            mgr = SwarmManager(
+                store,
+                swarm_id=args.swarm or None,
+                dsh_home=dsh_home,
+                create_if_missing=False,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "swarm",
+                    "code": "invalid_value",
+                    "message": str(exc),
+                    "hint": "Initialize a swarm first or pass --swarm <id>.",
+                }]),
+                as_json=as_json,
+            )
+        workers = _models_worker_catalog(mgr, store)
+        by_name = {str(w["name"]): w for w in workers}
+        if selector in {"all", "*"}:
+            targets = [str(w["name"]) for w in workers if w.get("state") != "killed"]
+            if not targets:
+                return _models_emit_error(
+                    _models_error_envelope([{
+                        "path": "selector",
+                        "code": "unknown_worker",
+                        "message": "no eligible workers for selector all",
+                        "hint": "Add a worker or use an explicit selector.",
+                        "workers": list(by_name),
+                    }]),
+                    as_json=as_json,
+                )
+        else:
+            raw_targets = [x.strip() for x in selector.split(",") if x.strip()]
+            targets = []
+            for target in raw_targets:
+                if target in targets:
+                    continue
+                target_meta = by_name.get(target)
+                if target_meta is None:
+                    return _models_emit_error(
+                        _models_error_envelope([{
+                            "path": "selector",
+                            "code": "unknown_worker",
+                            "message": f"Unknown worker {target!r}",
+                            "hint": f"Selectable workers: {', '.join(by_name) or '(none)'}.",
+                            "candidate": target,
+                            "allowed": list(by_name),
+                            "workers": list(by_name),
+                        }]),
+                        as_json=as_json,
+                    )
+                if target_meta.get("state") == "killed":
+                    return _models_emit_error(
+                        _models_error_envelope([{
+                            "path": "selector",
+                            "code": "unknown_worker",
+                            "message": f"Worker {target!r} is killed and cannot be switched",
+                            "hint": "Use selector `all` or pick a non-killed worker.",
+                            "allowed": [n for n, w in by_name.items() if w.get("state") != "killed"],
+                            "workers": list(by_name),
+                        }]),
+                        as_json=as_json,
+                    )
+                targets.append(target)
+            if not targets:
+                return _models_emit_error(
+                    _models_error_envelope([{
+                        "path": "selector",
+                        "code": "missing_field",
+                        "message": "selector is required",
+                        "hint": "Use worker name(s), comma-separated, or all.",
+                    }]),
+                    as_json=as_json,
+                )
+        try:
+            switched: list[dict[str, Any]] = []
+            resumed: list[str] = []
+            swarm_id = ""
+            for target in targets:
+                res = mgr.switch_model(name=target, model=spec, resume=False)
+                swarm_id = str(res.get("swarmId") or swarm_id)
+                switched.extend(res.get("switched") or [])
+                resumed.extend(res.get("resumed") or [])
+            data = {"ok": True, "swarmId": swarm_id, "switched": switched, "resumed": resumed}
+        except (ValueError, RuntimeError) as exc:
+            return _models_emit_error(
+                _models_error_envelope([{
+                    "path": "",
+                    "code": "invalid_value",
+                    "message": str(exc),
+                    "hint": "Check selector and model spec via `models list --json`.",
+                }]),
+                as_json=as_json,
+            )
+        names = ", ".join(str(x.get("name")) for x in data.get("switched") or [])
+        return _models_emit_ok(
+            data,
+            as_json=as_json,
+            text=f"switched {names or '(none)'} -> {spec} (no wake; takes effect next turn)",
+        )
+
+    return _models_emit_error(
+        _models_error_envelope([{
+            "path": "action",
+            "code": "bad_action",
+            "message": f"unknown models action {action!r}",
+            "hint": "Use list, schema, guide, validate, apply, set-provider, delete-provider, reset, switch.",
+        }]),
+        as_json=as_json,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     # Provide helpful ERROR/EXPECTED/NEXT guidance for unknown subcommands before argparse exits.
@@ -436,6 +1219,10 @@ def main(argv: list[str] | None = None) -> int:
 
     home_dir = Path(args.home).expanduser().resolve() if args.home else default_swarm_home(PACK)
     store = SwarmStore(home_dir)
+    dsh_home = Path(args.dsh_home).expanduser() if args.dsh_home else None
+
+    if args.command == "models":
+        return _run_models_command(args, store, dsh_home)
 
     if args.command == "watch":
         serve_watch(
@@ -448,7 +1235,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    dsh_home = Path(args.dsh_home).expanduser() if args.dsh_home else None
     read_only_swarm_cmds = {"swarms", "diagnose", "export", "archive", "reset", "ticker", "wake-in", "timers"}
     try:
         mgr = SwarmManager(

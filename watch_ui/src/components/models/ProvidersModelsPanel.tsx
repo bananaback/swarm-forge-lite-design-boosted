@@ -14,6 +14,7 @@ import {
   validateProviderDraft,
   workerModelChoices,
   MAX_PROVIDERS,
+  SUPPORTED_PROVIDER_API,
   type DraftModel,
   type ProviderDraft,
 } from "../../lib/modelsCatalog";
@@ -357,13 +358,8 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                       />
                     </label>
                     <label className="pm-field">
-                      <span>API (optional)</span>
-                      <input
-                        type="text"
-                        value={editing.draft.api}
-                        placeholder="openai-completions"
-                        onChange={(e) => patchDraft({ api: e.target.value })}
-                      />
+                      <span>API</span>
+                      <span className="badge">{SUPPORTED_PROVIDER_API}</span>
                     </label>
                     <label className="pm-field">
                       <span>Base URL</span>
@@ -454,7 +450,7 @@ export function ProvidersModelsPanel({ open, onClose, initialCatalog = null }: P
                   </div>
                   <div className="pm-actions">
                     <span className="field-hint">
-                      Env ref name only — never an API key value. https:// required (http:// localhost/127.0.0.1 only).
+                      Env ref name only; never a key value. https:// (or http:// localhost/127.0.0.1).
                     </span>
                     <span className="spacer" />
                     <button type="button" className="btn small primary" disabled={busy} onClick={saveEditing}>

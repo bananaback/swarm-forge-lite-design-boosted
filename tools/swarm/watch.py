@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import gzip
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit, urlunsplit
 from swarm.board import DEFAULT_CHANNEL
 from swarm.diagnostics import diagnose_swarm
 from swarm.manager import SwarmManager
+from swarm.models import KNOWN_PROVIDER_APIS, provider_overlay_revision
 from swarm.resources import create_resource_state, list_activity, list_resources
 from swarm.store import SwarmStore, is_safe_id, normalize_stale_workers
 
@@ -789,167 +791,16 @@ def _validate_url_field(value: Any, path: str, errors: list[dict[str, str]]) -> 
     return ""
 
 
-def _validate_overlay_document(raw: Any) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, str]]]:
-    """Validate an overlay document; returns (providers, defaultModel, fieldErrors)."""
-    errors: list[dict[str, str]] = []
-    providers: dict[str, Any] = {}
-    default_model: dict[str, Any] | None = None
-    if not isinstance(raw, dict):
-        return {}, None, [{"path": "", "message": "body must be an object"}]
-    for key in raw:
-        if key not in {"version", "defaultModel", "providers"}:
-            errors.append({"path": str(key), "message": "unsupported field"})
-    if "version" in raw and raw.get("version") != _PROVIDER_OVERLAY_VERSION:
-        errors.append({"path": "version", "message": "version must be 1"})
-    providers_raw = raw.get("providers", {})
-    if not isinstance(providers_raw, dict):
-        errors.append({"path": "providers", "message": "providers must be an object keyed by provider id"})
-        providers_raw = {}
-    if len(providers_raw) > 64:
-        errors.append({"path": "providers", "message": "too many providers (max 64)"})
-    for pid, cfg in providers_raw.items():
-        pname = str(pid or "").strip()
-        base_path = f"providers.{pid}"
-        if not _PROVIDER_NAME_RE.match(pname) or ".." in pname:
-            errors.append({"path": base_path, "message": "invalid provider id (letters/digits/._-; max 64)"})
-            continue
-        if not isinstance(cfg, dict):
-            errors.append({"path": base_path, "message": "provider config must be an object"})
-            continue
-        out: dict[str, Any] = {}
-        for key in cfg:
-            if key not in _PROVIDER_ALLOWED_FIELDS:
-                lk = str(key).lower()
-                if any(h in lk for h in _SECRET_KEY_HINTS):
-                    errors.append({"path": f"{base_path}.{key}", "message": "secret-bearing field not allowed; use apiKeyEnv reference"})
-                else:
-                    errors.append({"path": f"{base_path}.{key}", "message": "unsupported field"})
-        if "displayName" in cfg:
-            text = str(cfg.get("displayName") or "").strip()
-            if len(text) > 120 or _has_control(text):
-                errors.append({"path": f"{base_path}.displayName", "message": "must be a single-line string <=120 chars"})
-            else:
-                out["displayName"] = text
-        if "api" in cfg:
-            text = str(cfg.get("api") or "").strip()
-            if len(text) > 64 or _has_control(text):
-                errors.append({"path": f"{base_path}.api", "message": "must be a string <=64 chars"})
-            elif text:
-                out["api"] = text
-        if "baseURL" in cfg:
-            url = _validate_url_field(cfg.get("baseURL"), f"{base_path}.baseURL", errors)
-            if url:
-                out["baseURL"] = url
-        if "apiKeyEnv" in cfg:
-            env_name = str(cfg.get("apiKeyEnv") or "").strip()
-            if env_name and not _ENV_VAR_RE.match(env_name):
-                errors.append({"path": f"{base_path}.apiKeyEnv", "message": "must be an environment variable NAME (letters/digits/_), not a literal key"})
-            elif env_name:
-                out["apiKeyEnv"] = env_name
-        if "reasoning" in cfg:
-            text = str(cfg.get("reasoning") or "").strip()
-            if len(text) > 32 or _has_control(text):
-                errors.append({"path": f"{base_path}.reasoning", "message": "must be a short string <=32 chars"})
-            elif text:
-                out["reasoning"] = text
-        raw_models = cfg.get("models")
-        if not isinstance(raw_models, list):
-            errors.append({"path": f"{base_path}.models", "message": "models must be a non-empty list"})
-            raw_models = []
-        elif not raw_models:
-            errors.append({"path": f"{base_path}.models", "message": "models must be a non-empty list"})
-        elif len(raw_models) > 128:
-            errors.append({"path": f"{base_path}.models", "message": "too many models (max 128)"})
-        models: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        for idx, item in enumerate(raw_models):
-            mpath = f"{base_path}.models[{idx}]"
-            if not isinstance(item, dict):
-                errors.append({"path": mpath, "message": "model entry must be an object"})
-                continue
-            for key in item:
-                if key not in _MODEL_ALLOWED_FIELDS:
-                    lk = str(key).lower()
-                    if any(h in lk for h in _SECRET_KEY_HINTS):
-                        errors.append({"path": f"{mpath}.{key}", "message": "secret-bearing field not allowed"})
-                    else:
-                        errors.append({"path": f"{mpath}.{key}", "message": "unsupported field"})
-            mid = str(item.get("id") or "").strip()
-            if not mid or not _MODEL_ID_RE.match(mid) or ".." in mid:
-                errors.append({"path": f"{mpath}.id", "message": "id is required (1-128 chars, no whitespace/control/colon)"})
-            elif ":" in mid:
-                errors.append({"path": f"{mpath}.id", "message": "model id must not contain ':'"})
-            elif mid in seen_ids:
-                errors.append({"path": f"{mpath}.id", "message": "duplicate model id"})
-            else:
-                seen_ids.add(mid)
-            mname = str(item.get("name") or mid).strip()
-            if not mname or len(mname) > 120 or _has_control(mname):
-                errors.append({"path": f"{mpath}.name", "message": "name must be a single-line string <=120 chars"})
-            entry: dict[str, Any] = {"id": mid, "name": mname}
-            for int_field in ("contextWindow", "maxTokens"):
-                val = item.get(int_field)
-                if val is None or val == "":
-                    continue
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val or val <= 0 or val > 10**9:
-                    errors.append({"path": f"{mpath}.{int_field}", "message": "must be a positive integer <= 1e9"})
-                else:
-                    entry[int_field] = int(val)
-            efforts_raw = item.get("efforts", item.get("reasoningEfforts"))
-            efforts: list[str] = []
-            if isinstance(efforts_raw, dict):
-                raw_efforts = list(efforts_raw.keys())
-            elif isinstance(efforts_raw, list):
-                raw_efforts = efforts_raw
-            elif efforts_raw is None:
-                raw_efforts = []
-            else:
-                errors.append({"path": f"{mpath}.efforts", "message": "efforts must be a list of strings"})
-                raw_efforts = []
-            if len(raw_efforts) > 32:
-                errors.append({"path": f"{mpath}.efforts", "message": "too many efforts (max 32)"})
-            for eff in raw_efforts:
-                if not isinstance(eff, str):
-                    errors.append({"path": f"{mpath}.efforts", "message": "efforts must be strings"})
-                    continue
-                eff_s = eff.strip()
-                if not eff_s or len(eff_s) > 32 or _has_control(eff_s):
-                    errors.append({"path": f"{mpath}.efforts", "message": "effort must be a non-empty string <=32 chars"})
-                    continue
-                if eff_s not in efforts:
-                    efforts.append(eff_s)
-            entry["efforts"] = efforts
-            if mid and mid not in seen_ids:
-                pass
-            if entry["id"]:
-                models.append(entry)
-        out["models"] = models
-        providers[pname] = out
-    if raw.get("defaultModel") is not None:
-        dm = raw.get("defaultModel")
-        if not isinstance(dm, dict):
-            errors.append({"path": "defaultModel", "message": "defaultModel must be an object or null"})
-        else:
-            for key in dm:
-                if key not in {"provider", "model", "reasoningEffort"}:
-                    errors.append({"path": f"defaultModel.{key}", "message": "unsupported field"})
-            provider = str(dm.get("provider") or "").strip()
-            model = str(dm.get("model") or "").strip()
-            effort = dm.get("reasoningEffort")
-            if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
-                errors.append({"path": "defaultModel.provider", "message": "invalid provider id"})
-            if not model or not _MODEL_ID_RE.match(model) or ":" in model or ".." in model:
-                errors.append({"path": "defaultModel.model", "message": "invalid model id"})
-            dm_out: dict[str, Any] = {"provider": provider, "model": model}
-            if effort is not None and effort != "":
-                eff_s = str(effort).strip()
-                if not eff_s or len(eff_s) > 32 or _has_control(eff_s):
-                    errors.append({"path": "defaultModel.reasoningEffort", "message": "must be a short string <=32 chars"})
-                else:
-                    dm_out["reasoningEffort"] = eff_s
-            default_model = dm_out
-    return providers, default_model, errors
+def _validate_overlay_document(raw: Any) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
+    """Validate an overlay document via the shared models validator (HTTP=CLI parity)."""
+    from swarm.models import validate_provider_overlay_document
 
+    result = validate_provider_overlay_document(raw)
+    normalized = result.get("normalized") or {}
+    providers = normalized.get("providers") if isinstance(normalized.get("providers"), dict) else {}
+    default_model = normalized.get("defaultModel") if isinstance(normalized.get("defaultModel"), dict) else None
+    errors = [dict(e) for e in (result.get("fieldErrors") or []) if isinstance(e, dict)]
+    return providers, default_model, errors
 
 def _write_overlay_document(store: SwarmStore, providers: dict[str, Any], default_model: dict[str, Any] | None) -> Path:
     path = _provider_overlay_path(store)
@@ -981,7 +832,7 @@ def _public_overlay_provider(pid: str, cfg: dict[str, Any], *, base_exists: bool
     out: dict[str, Any] = {
         "id": pid,
         "displayName": str(cfg.get("displayName") or pid),
-        "api": str(cfg.get("api") or ""),
+        "api": str(cfg.get("api") or "") or "openai-completions",
         "baseURL": str(cfg.get("baseURL") or ""),
         "apiKeyEnv": str(cfg.get("apiKeyEnv") or ""),
         "reasoning": str(cfg.get("reasoning") or ""),
@@ -1065,7 +916,7 @@ def _public_base_provider(pid: str, cfg: dict[str, Any], flat_models: list[dict[
     return {
         "id": pid,
         "displayName": safe_str("displayName", 120) or pid,
-        "api": safe_str("api", 64),
+        "api": safe_str("api", 64) or "openai-completions",
         "baseURL": base_url,
         "apiKeyEnv": safe_str("apiKeyEnv", 128),
         "reasoning": safe_str("reasoning", 32),
@@ -1150,9 +1001,40 @@ def _build_models_payload(
                     "sourceProfile": "overlay" if prov.get("source") in {"overlay", "custom"} else "profile",
                 }
             )
-    # Default model: overlay overrides base if set; spec derived only from safe fields.
+    # Default model: overlay overrides base only when it resolves to a real
+    # provider/model and (when listed) a supported reasoning effort.
     base_default = base.get("defaultModel")
-    dm = overlay_default or base_default
+    semantic_errors: list[dict[str, Any]] = []
+    if isinstance(overlay_default, dict):
+        op = str(overlay_default.get("provider") or "")
+        om = str(overlay_default.get("model") or "")
+        matched_dm = next(
+            (
+                m for m in models
+                if m.get("provider") == op and m.get("model") == om
+            ),
+            None,
+        )
+        if matched_dm is None:
+            semantic_errors.append({
+                "path": "defaultModel.model",
+                "code": "unknown_model",
+                "message": f"unknown default model {op}/{om} in merged catalog",
+                "hint": "Use a provider/model from GET /api/models or delete the overlay defaultModel.",
+                "allowed": [str(m.get("id")) for m in models],
+            })
+        else:
+            dm_effort = overlay_default.get("reasoningEffort")
+            dm_efforts = [str(e) for e in (matched_dm.get("efforts") or [])]
+            if dm_effort and dm_efforts and str(dm_effort) not in dm_efforts:
+                semantic_errors.append({
+                    "path": "defaultModel.reasoningEffort",
+                    "code": "bad_effort",
+                    "message": f"unsupported reasoning effort {dm_effort!r} for default model",
+                    "hint": f"Use one of: {', '.join(dm_efforts)} or omit reasoningEffort.",
+                    "allowed": dm_efforts,
+                })
+    dm = (overlay_default if not semantic_errors else None) or base_default
     default_model: dict[str, Any] | None = None
     if isinstance(dm, dict) and dm.get("provider") and dm.get("model"):
         provider = str(dm["provider"])
@@ -1165,9 +1047,16 @@ def _build_models_payload(
             spec += f":{effort}"
         dm_out["spec"] = spec
         base_profile = base_default.get("profile") if isinstance(base_default, dict) else ""
-        dm_out["profile"] = "overlay" if overlay_default else str(base_profile or "")
+        dm_out["profile"] = "overlay" if (overlay_default and not semantic_errors) else str(base_profile or "")
         default_model = dm_out
+    inspected = _overlay_inspect(store) if overlay_override is None else {"valid": True, "errors": []}
+    if semantic_errors:
+        inspected = {
+            "valid": False,
+            "errors": list(inspected.get("errors") or []) + semantic_errors,
+        }
     overlay_public = {
+        "valid": bool(inspected.get("valid")),
         "providers": {
             pid: {
                 **{
@@ -1185,7 +1074,9 @@ def _build_models_payload(
             if isinstance(cfg, dict)
         }
     }
-    if overlay_default:
+    if inspected.get("errors"):
+        overlay_public["errors"] = [{"path": str(e.get("path", "")), "message": str(e.get("message", ""))} for e in inspected.get("errors") or [] if isinstance(e, dict)]
+    if overlay_default and not semantic_errors:
         overlay_public["defaultModel"] = dict(overlay_default)
     workers: list[dict[str, Any]] = []
     try:
@@ -1235,6 +1126,356 @@ def _audit_models_event(action: str, *, provider_ids: list[str] | None = None, m
     except Exception:
         pass
 
+
+_SECRET_FIELD_MESSAGE = (
+    "Use apiKeyEnv with the NAME of an environment variable (e.g. OPENCODE_API_KEY); "
+    "never store the key itself."
+)
+_MODELS_DOCS = "python3 tools/sf.py swarm models schema"
+# Single source of truth for the provider protocol allow-list (see #2648).
+_ALLOWED_PROVIDER_APIS = KNOWN_PROVIDER_APIS
+
+
+def _overlay_revision(store: SwarmStore) -> str:
+    """Stable content hash for optimistic concurrency (ETag / If-Match).
+
+    Delegates to the shared models helper so HTTP and CLI emit identical tokens.
+    """
+    return provider_overlay_revision(board_home=store.home_dir)
+
+
+def _revision_mismatch(self_headers: Any, current: str) -> str | None:
+    raw = self_headers.get("If-Match") or self_headers.get("X-Overlay-Revision")
+    if not raw:
+        return None
+    token = str(raw).strip()
+    if token.startswith("W/"):
+        token = token[2:].strip()
+    token = token.strip('"').strip()
+    if token.startswith("sha256:"):
+        token = token[len("sha256:"):]
+    if token == current:
+        return None
+    return current
+
+
+def _closest(value: str, choices: Iterable[str], *, n: int = 1) -> list[str]:
+    try:
+        return difflib.get_close_matches(str(value), [str(c) for c in choices], n=n, cutoff=0.55)
+    except Exception:
+        return []
+
+
+def _enrich_model_errors(
+    errors: list[dict[str, Any]],
+    *,
+    providers: Iterable[str] = (),
+    models: Iterable[str] = (),
+    workers: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Attach machine codes, expected/allowed values, examples and hints."""
+    out: list[dict[str, Any]] = []
+    provider_list = list(providers)
+    model_list = list(models)
+    worker_list = list(workers)
+    for raw in errors:
+        item = dict(raw)
+        path = str(item.get("path") or "")
+        msg = str(item.get("message") or "")
+        low = msg.lower()
+        code = item.get("code")
+        if not code:
+            if "secret-bearing" in low or "literal keys/headers" in low:
+                code = "secret_field_forbidden"
+                item["message"] = _SECRET_FIELD_MESSAGE
+                item["expected"] = "apiKeyEnv name only (no key material/headers)"
+                item["example"] = {"apiKeyEnv": "PROVIDER_API_KEY"}
+                item["suggestion"] = _SECRET_FIELD_MESSAGE
+            elif "unsupported field" in low or "unsupported top-level field" in low or "unknown field" in low:
+                code = "unknown_field"
+                if ".models[" in path:
+                    allowed_fields = sorted(_MODEL_ALLOWED_FIELDS)
+                elif path and "." not in path:
+                    allowed_fields = ["version", "defaultModel", "providers"]
+                else:
+                    allowed_fields = sorted(_PROVIDER_ALLOWED_FIELDS)
+                item["allowed"] = allowed_fields
+                field_name = path.rsplit(".", 1)[-1] if path else ""
+                close = difflib.get_close_matches(field_name, allowed_fields, n=1, cutoff=0.45)
+                if close:
+                    item["suggestion"] = f"Did you mean {close[0]!r}? Remove unknown fields or use one of: {', '.join(allowed_fields)}."
+                    item["candidate"] = close[0]
+                else:
+                    item["suggestion"] = "Remove unknown fields or use the allowed field list."
+            elif ("baseurl" in path.lower() or path.lower().endswith(".url")) or "url" in low:
+                if "credential" in low or "query" in low or "fragment" in low:
+                    code = "url_credentials_or_query"
+                    item["suggestion"] = "Use a clean base URL with no userinfo, query string, or fragment."
+                else:
+                    code = "url_scheme"
+                    item["allowed"] = ["https://...", "http://localhost", "http://127.0.0.1"]
+                    item["example"] = "https://api.example.com/v1"
+                    item["suggestion"] = "Use https:// (or http://localhost / http://127.0.0.1 for local mocks)."
+                item["expected"] = "https://<host>/<path> (or http://localhost|127.0.0.1)"
+            elif "apikeyenv" in low or "environment variable name" in low:
+                code = "invalid_api_key_env"
+                item["expected"] = "^[A-Za-z_][A-Za-z0-9_]*$ (env var NAME, not a literal key)"
+                item["example"] = "OPENCODE_API_KEY"
+                item["suggestion"] = "Set apiKeyEnv to the NAME of an environment variable, e.g. OPENCODE_API_KEY."
+            elif "duplicate model id" in low:
+                code = "duplicate_model_id"
+                item["suggestion"] = "Model ids must be unique within a provider."
+            elif "invalid provider id" in low:
+                code = "invalid_id"
+                item["expected"] = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                item["example"] = "my-provider"
+            elif "model id" in low or "models[" in path and ".id" in path:
+                code = "invalid_id"
+                item["expected"] = "1-128 chars, no whitespace/control/NUL/':'"
+                item["example"] = "deepseek-v4.1-flash"
+            elif "too many" in low or "cap" in low:
+                code = "cap_exceeded"
+                item["allowed"] = {"providers": 64, "models": 128, "efforts": 32}
+            elif "defaultmodel" in path and ("unknown" in low):
+                code = "unknown_model"
+                if model_list:
+                    item["allowed"] = model_list
+            elif "effort" in low:
+                code = "bad_effort"
+                item["suggestion"] = "Use one of the model's configured efforts (or omit effort)."
+            elif "models must be a non-empty list" in low or "id is required" in low or "name must be" in low or "must be a" in low:
+                code = "invalid_value"
+            elif "unknown worker" in low or "killed" in low or "selector" in low:
+                code = "unknown_worker"
+                item.setdefault("allowed", worker_list)
+            elif "unknown model" in low:
+                code = "unknown_model"
+                item.setdefault("allowed", model_list)
+            elif "unknown provider" in low or "provider" in path and "invalid" in low:
+                code = "unknown_provider"
+                item.setdefault("allowed", provider_list)
+            else:
+                code = "invalid_value"
+        # Add closest-match suggestion for unknown provider/model/worker names without leaking values.
+        if code in {"unknown_provider", "unknown_model", "unknown_worker"}:
+            candidate = ""
+            if code == "unknown_model":
+                # path/model message may hold provider/model; derive only when safe from path context
+                candidate = str(item.get("candidate") or "")
+                choices = model_list
+            elif code == "unknown_provider":
+                candidate = str(item.get("candidate") or "")
+                choices = provider_list
+            else:
+                candidate = str(item.get("candidate") or "")
+                choices = worker_list
+            if candidate and choices:
+                close = _closest(candidate, choices)
+                if close:
+                    item["suggestion"] = f"Did you mean {close[0]!r}?"
+        item.setdefault("code", code)
+        resolved = str(item.get("code") or "")
+        if resolved == "secret_field_forbidden":
+            item["message"] = _SECRET_FIELD_MESSAGE
+            item.setdefault("expected", "apiKeyEnv name only (no key material/headers)")
+            item.setdefault("example", {"apiKeyEnv": "PROVIDER_API_KEY"})
+            item.setdefault("suggestion", _SECRET_FIELD_MESSAGE)
+        if resolved == "api_unsupported" and not item.get("suggestion"):
+            item["suggestion"] = "openai-completions"
+        if resolved == "unknown_worker" and worker_list and not item.get("allowed"):
+            item["allowed"] = worker_list
+            candidate = str(item.get("candidate") or "")
+            if candidate:
+                close = difflib.get_close_matches(candidate, worker_list, n=1, cutoff=0.45)
+                if close and not item.get("suggestion"):
+                    item["suggestion"] = f"Did you mean {close[0]!r}?"
+        if resolved == "unknown_model" and model_list and not item.get("allowed"):
+            item["allowed"] = model_list
+        if resolved == "unknown_provider" and provider_list and not item.get("allowed"):
+            item["allowed"] = provider_list
+        out.append(item)
+    return out
+
+
+def _models_errors_hint(errors: list[dict[str, Any]]) -> str:
+    codes = {str(e.get("code")) for e in errors}
+    if "secret_field_forbidden" in codes:
+        return _SECRET_FIELD_MESSAGE
+    if "invalid_api_key_env" in codes:
+        return "Use apiKeyEnv = environment variable NAME (e.g. OPENCODE_API_KEY), never a literal key."
+    if "url_scheme" in codes or "url_credentials_or_query" in codes:
+        return "Use a clean https:// URL (http://localhost or http://127.0.0.1 allowed); no userinfo/query/fragment."
+    if "bad_effort" in codes:
+        return "Check the model's available efforts in GET /api/models or /api/models/schema."
+    if "unknown_model" in codes or "unknown_provider" in codes:
+        return "Fetch GET /api/models (or /api/models/schema) for valid providers/models/workers, then retry."
+    if not errors:
+        return "Request is valid."
+    return "Fix the fieldErrors and retry; GET /api/models/schema lists allowed fields, caps, URLs and examples."
+
+
+def _models_warnings(
+    store: SwarmStore,
+    manager: Any | None,
+    overlay_doc: dict[str, Any],
+    catalog: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Non-fatal advisories to prevent silently ineffective provider configs."""
+    warnings: list[dict[str, Any]] = []
+    overlay_providers = overlay_doc.get("providers") if isinstance(overlay_doc.get("providers"), dict) else {}
+    if not overlay_providers:
+        return warnings
+    try:
+        base = _base_model_catalog(manager)
+        base_cfgs = base.get("providerConfigs") if isinstance(base.get("providerConfigs"), dict) else {}
+    except Exception:
+        base_cfgs = {}
+    env_map = os.environ
+    worker_models = [str(w.get("model") or "") for w in catalog.get("workers") or [] if isinstance(w, dict)]
+    default_model = catalog.get("defaultModel") or {}
+    for pid, cfg in overlay_providers.items():
+        if not isinstance(cfg, dict):
+            continue
+        env_name = str(cfg.get("apiKeyEnv") or "").strip()
+        if env_name and env_name not in env_map:
+            warnings.append({
+                "code": "api_key_env_unset",
+                "path": f"providers.{pid}.apiKeyEnv",
+                "message": f"Environment variable {env_name} is not set in the watcher environment; set it before switching workers to this provider.",
+                "suggestion": f"Export {env_name} in the watch service environment (or choose an existing apiKeyEnv name).",
+            })
+        if pid in base_cfgs:
+            base_cfg = base_cfgs.get(pid, {}).get("config") if isinstance(base_cfgs.get(pid), dict) else {}
+            changed = [
+                key for key in ("displayName", "api", "baseURL", "apiKeyEnv", "reasoning", "models")
+                if key in cfg and base_cfg.get(key) != cfg.get(key)
+            ]
+            warnings.append({
+                "code": "overwrite_profile_provider",
+                "path": f"providers.{pid}",
+                "message": f"Overlay overrides profile provider {pid!r}" + (f" (changed: {', '.join(changed)})" if changed else "") + "; delete_provider reverts to profile base.",
+                "fields": changed,
+            })
+        models = [m for m in (cfg.get("models") or []) if isinstance(m, dict)]
+        used_by_worker = any(m.startswith(f"{pid}/") for m in worker_models)
+        provider_is_default = isinstance(default_model, dict) and default_model.get("provider") == pid
+        if not used_by_worker and not provider_is_default:
+            warnings.append({
+                "code": "unused_overlay_provider",
+                "path": f"providers.{pid}",
+                "message": f"Provider {pid!r} is not used by any worker or the defaultModel yet.",
+                "suggestion": "Use POST /api/models/switch with selector+model to assign it to workers.",
+            })
+        for m in models:
+            mid = str(m.get("id") or "")
+            full_id = f"{pid}/{mid}"
+            if not mid:
+                continue
+            if not any(wm == full_id or wm.startswith(full_id + ":") for wm in worker_models) and not (
+                isinstance(default_model, dict)
+                and default_model.get("provider") == pid
+                and default_model.get("model") == mid
+            ):
+                if not any(wm.startswith(f"{pid}/") for wm in worker_models) and not provider_is_default:
+                    continue
+                warnings.append({
+                    "code": "unused_overlay_model",
+                    "path": f"providers.{pid}.models.{mid}",
+                    "message": f"Model {full_id!r} is not assigned to any worker or the defaultModel yet.",
+                })
+    return warnings
+
+
+def _overlay_diff(current: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    cur_p = current.get("providers") if isinstance(current.get("providers"), dict) else {}
+    new_p = new.get("providers") if isinstance(new.get("providers"), dict) else {}
+    return {
+        "providersAdded": sorted(set(new_p) - set(cur_p)),
+        "providersRemoved": sorted(set(cur_p) - set(new_p)),
+        "providersUpdated": sorted(k for k in set(cur_p) & set(new_p) if cur_p.get(k) != new_p.get(k)),
+        "defaultModelChanged": (current.get("defaultModel") or None) != (new.get("defaultModel") or None),
+    }
+
+
+def _overlay_inspect(store: SwarmStore) -> dict[str, Any]:
+    """Current overlay validity/errors without mutating; uses models.inspect when available."""
+    try:
+        from swarm.models import inspect_provider_overlay
+
+        inspected = inspect_provider_overlay(board_home=store.home_dir)
+        return {
+            "valid": bool(inspected.get("valid")),
+            "errors": list(inspected.get("errors") or []),
+            "overlay": inspected.get("overlay") or {"version": 1, "defaultModel": None, "providers": {}},
+        }
+    except Exception:
+        path = _provider_overlay_path(store)
+        if not path.is_file():
+            return {"valid": True, "errors": [], "overlay": {"version": 1, "defaultModel": None, "providers": {}}}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return {"valid": False, "errors": [{"path": "", "message": str(exc)}], "overlay": {"version": 1, "defaultModel": None, "providers": {}}}
+        providers, dm, errors = _validate_overlay_document(raw)
+        if errors:
+            return {"valid": False, "errors": errors, "overlay": {"version": 1, "defaultModel": None, "providers": {}}}
+        return {"valid": True, "errors": [], "overlay": {"version": 1, "defaultModel": dm, "providers": providers}}
+
+
+def _save_replace_warnings(current: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
+    warnings: list[dict[str, Any]] = []
+    cur_p = current.get("providers") if isinstance(current.get("providers"), dict) else {}
+    new_p = new.get("providers") if isinstance(new.get("providers"), dict) else {}
+    removed = sorted(k for k in cur_p if k not in new_p)
+    overwritten = sorted(k for k in cur_p if k in new_p and cur_p.get(k) != new_p.get(k))
+    if removed or overwritten:
+        parts = []
+        if removed:
+            parts.append("removed: " + ", ".join(removed))
+        if overwritten:
+            parts.append("overwritten: " + ", ".join(overwritten))
+        warnings.append({
+            "code": "providers_replaced",
+            "path": "providers",
+            "message": "save replaced existing overlay providers (" + "; ".join(parts) + ").",
+            "removed": removed,
+            "overwritten": overwritten,
+            "hint": "use upsert_provider/set-provider to modify one provider without removing others",
+        })
+    if current.get("defaultModel") != new.get("defaultModel"):
+        warnings.append({
+            "code": "default_model_dropped",
+            "path": "defaultModel",
+            "message": "save cleared or changed the overlay defaultModel.",
+            "hint": "use upsert_provider/set-provider to preserve the existing defaultModel",
+        })
+    return warnings
+
+
+def _models_schema(store: SwarmStore, watch_state: _WatchState, manager: Any | None) -> dict[str, Any]:
+    """Return the shared agent-facing schema plus live catalog/revision context.
+
+    HTTP, CLI, and docs share ``swarm.models.model_config_schema()`` so every
+    valid example validates and every documented field/limit matches runtime.
+    """
+    from swarm.models import model_config_schema
+    catalog = _build_models_payload(store, watch_state, manager)
+    revision = _overlay_revision(store)
+    schema = dict(model_config_schema())
+    schema.update(
+        {
+            "ok": True,
+            "revision": revision,
+            "catalog": {
+                "providers": [p.get("id") for p in catalog.get("providers") or [] if isinstance(p, dict)],
+                "models": [m.get("id") for m in catalog.get("models") or [] if isinstance(m, dict)],
+                "workers": [w.get("name") for w in catalog.get("workers") or [] if isinstance(w, dict)],
+                "defaultModel": catalog.get("defaultModel"),
+                "revision": revision,
+            },
+        }
+    )
+    return schema
 
 def _resolve_models_manager(store: SwarmStore, existing: Any | None) -> Any:
     if existing is not None:
@@ -1330,13 +1571,17 @@ def create_watch_server(
                     return False
             return True
 
-        def _send_json(self, status: int, data: Any, *, head: bool = False) -> None:
+        def _send_json(
+            self, status: int, data: Any, *, head: bool = False, headers: dict[str, str] | None = None
+        ) -> None:
             raw_body = json.dumps(data).encode("utf-8")
             use_gzip = len(raw_body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding"))
             body = gzip.compress(raw_body, compresslevel=6, mtime=0) if use_gzip else raw_body
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            for hname, hval in (headers or {}).items():
+                self.send_header(str(hname), str(hval))
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
@@ -1726,12 +1971,126 @@ def create_watch_server(
                 return False
             return True
 
-        def _models_errors(self, errors: list[dict[str, str]]) -> None:
+        def _models_errors(
+            self,
+            errors: list[dict[str, Any]],
+            *,
+            providers: Iterable[str] = (),
+            models: Iterable[str] = (),
+            workers: Iterable[str] = (),
+        ) -> None:
+            enriched = _enrich_model_errors(errors, providers=providers, models=models, workers=workers)
+            try:
+                from swarm.models import field_error_hint as _shared_hint, next_steps_for_error as _shared_next
+            except Exception:
+                _shared_hint = None
+                _shared_next = None
+            for item in enriched:
+                if not item.get("hint"):
+                    if _shared_hint is not None:
+                        try:
+                            item["hint"] = _shared_hint(str(item.get("path") or ""), str(item.get("message") or ""), str(item.get("code") or "") or None)
+                        except Exception:
+                            item["hint"] = str(item.get("suggestion") or item.get("message") or "Fix this field.")
+                    else:
+                        item["hint"] = str(item.get("suggestion") or item.get("message") or "Fix this field.")
             summary = "validation failed"
+            if enriched:
+                path0 = str(enriched[0].get("path") or "")
+                summary = f"{path0}: {enriched[0].get('message')}" if path0 else str(enriched[0].get("message") or summary)
+            next_steps = []
+            if _shared_next is not None:
+                try:
+                    next_steps = _shared_next(str(enriched[0].get("code") or enriched[0].get("message") or ""))
+                except Exception:
+                    next_steps = []
+            if not next_steps:
+                next_steps = [f"Inspect schema/examples: `{_MODELS_DOCS}`."]
+            self._send_json(400, {
+                "ok": False,
+                "error": summary,
+                "hint": _models_errors_hint(enriched),
+                "docs": _MODELS_DOCS,
+                "fieldErrors": enriched,
+                "nextSteps": next_steps,
+            })
+
+        def _handle_models_validate(self, payload: dict[str, Any], mgr: Any | None) -> None:
+            """Dry-run validation; never mutates/touches the overlay file."""
+            current_inspect = _overlay_inspect(store)
+            current = current_inspect.get("overlay") or {"version": 1, "defaultModel": None, "providers": {}}
+            errors: list[dict[str, Any]] = []
+            warnings: list[dict[str, Any]] = []
+            if "action" in payload:
+                action = str(payload.get("action") or "").strip()
+                if action != "validate":
+                    self._models_errors([{"path": "action", "code": "bad_action", "message": "action must be validate for this endpoint", "allowed": ["validate"]}])
+                    return
+                allowed_keys = {"action", "providers", "defaultModel", "version"}
+            else:
+                allowed_keys = {"providers", "defaultModel", "version"}
+            for key in payload:
+                if key not in allowed_keys:
+                    errors.append({"path": str(key), "code": "unknown_field", "message": "unsupported field"})
             if errors:
-                # Messages never include submitted values; keep the response safe.
-                summary = str(errors[0].get("message") or summary)
-            self._send_json(400, {"error": summary, "fieldErrors": errors})
+                self._models_errors(errors)
+                return
+            if "providers" not in payload:
+                self._models_errors([{"path": "providers", "code": "missing_field", "message": "providers is required"}])
+                return
+            providers, default_model, errors = _validate_overlay_document({
+                "version": payload.get("version", _PROVIDER_OVERLAY_VERSION),
+                "providers": payload.get("providers"),
+                "defaultModel": payload.get("defaultModel"),
+            })
+            if not errors and default_model is not None:
+                overlay_doc = {"version": _PROVIDER_OVERLAY_VERSION, "defaultModel": default_model, "providers": providers}
+                preview = _build_models_payload(store, watch_state, mgr, overlay_override=overlay_doc)
+                matched = next((m for m in preview.get("models") or [] if isinstance(m, dict) and m.get("provider") == default_model.get("provider") and m.get("model") == default_model.get("model")), None)
+                if matched is None:
+                    errors.append({"path": "defaultModel.model", "code": "unknown_model", "message": "unknown default model in merged catalog"})
+                else:
+                    dm_effort = default_model.get("reasoningEffort")
+                    dm_efforts = [str(e) for e in (matched.get("efforts") or [])]
+                    if dm_effort and dm_efforts and dm_effort not in dm_efforts:
+                        errors.append({"path": "defaultModel.reasoningEffort", "code": "bad_effort", "message": "unsupported reasoning effort for default model", "allowed": dm_efforts})
+            if errors:
+                enriched = _enrich_model_errors(errors)
+                summary = "validation failed"
+                if enriched:
+                    path0 = str(enriched[0].get("path") or "")
+                    summary = f"{path0}: {enriched[0].get('message')}" if path0 else str(enriched[0].get("message") or summary)
+                for item in enriched:
+                    if not item.get("hint"):
+                        item["hint"] = str(item.get("suggestion") or item.get("message") or "Fix this field.")
+                self._send_json(400, {
+                    "ok": False,
+                    "valid": False,
+                    "error": summary,
+                    "hint": _models_errors_hint(enriched),
+                    "docs": _MODELS_DOCS,
+                    "fieldErrors": enriched,
+                    "warnings": warnings,
+                    "nextSteps": [f"Inspect schema/examples: `{_MODELS_DOCS}`."],
+                })
+                return
+            overlay_doc = {"version": _PROVIDER_OVERLAY_VERSION, "defaultModel": default_model, "providers": providers}
+            catalog = _build_models_payload(store, watch_state, mgr, overlay_override=overlay_doc)
+            warnings = _models_warnings(store, mgr, overlay_doc, catalog)
+            model_count = sum(len(cfg.get("models") or []) for cfg in providers.values())
+            self._send_json(200, {
+                "ok": True,
+                "valid": True,
+                "normalized": overlay_doc,
+                "providerCount": len(providers),
+                "modelCount": model_count,
+                "defaultModel": default_model,
+                "fieldErrors": [],
+                "warnings": warnings,
+                "diff": _overlay_diff(current, overlay_doc),
+                "hint": "Request is valid; POST /api/models/config with the same body (and optional If-Match) to apply.",
+                "docs": _MODELS_DOCS,
+            })
 
         def _handle_models_post(self, route: str) -> None:
             if not self._models_preflight():
@@ -1743,13 +2102,17 @@ def create_watch_server(
                 mgr = _resolve_models_manager(store, post_manager)
             except Exception:
                 mgr = None
+            if route == "/api/models/validate":
+                self._handle_models_validate(payload, mgr)
+                return
             if route == "/api/models/config":
                 action = str(payload.get("action") or "").strip()
-                if action not in {"save", "delete_provider", "reset"}:
-                    self._models_errors([{"path": "action", "message": "action must be save, delete_provider, or reset"}])
+                if action not in {"save", "delete_provider", "reset", "upsert_provider"}:
+                    self._models_errors([{"path": "action", "code": "bad_action", "message": "action must be save, upsert_provider, delete_provider, or reset", "allowed": ["save", "upsert_provider", "delete_provider", "reset"]}])
                     return
                 allowed_keys = {
                     "save": {"action", "providers", "defaultModel"},
+                    "upsert_provider": {"action", "provider", "config"},
                     "delete_provider": {"action", "provider"},
                     "reset": {"action"},
                 }[action]
@@ -1804,6 +2167,11 @@ def create_watch_server(
                                 ])
                                 return
                         with store.locked():
+                            cur_rev = _overlay_revision(store)
+                            if _revision_mismatch(self.headers, cur_rev) is not None:
+                                self._send_json(409, {"ok": False, "error": "overlay changed", "code": "revision_conflict", "revision": cur_rev, "hint": "Re-fetch GET /api/models and retry", "docs": _MODELS_DOCS, "fieldErrors": [{"path": "", "code": "revision_conflict", "message": "overlay changed", "hint": "Re-fetch GET /api/models and retry"}]})
+                                return
+                            prev_overlay = _load_overlay_document(store)
                             path = _write_overlay_document(store, providers, default_model)
                         hosts = []
                         for cfg in providers.values():
@@ -1819,14 +2187,69 @@ def create_watch_server(
                             base_url_hosts=hosts,
                         )
                         catalog = _build_models_payload(store, watch_state, mgr)
+                        revision = _overlay_revision(store)
+                        catalog["revision"] = revision
                         model_count = sum(len(cfg.get("models") or []) for cfg in providers.values())
-                        self._send_json(200, {
+                        save_doc = {"version": 1, "defaultModel": default_model, "providers": providers}
+                        warn = _save_replace_warnings(prev_overlay, save_doc) + _models_warnings(store, mgr, save_doc, catalog)
+                        resp = {
                             "ok": True,
                             "action": "save",
                             "providerCount": len(providers),
                             "modelCount": model_count,
                             "catalog": catalog,
-                        })
+                            "revision": revision,
+                        }
+                        if warn:
+                            resp["warnings"] = warn
+                        self._send_json(200, resp, headers={"ETag": f'"{revision}"', "X-Overlay-Revision": revision})
+                        return
+                    if action == "upsert_provider":
+                        provider = str(payload.get("provider") or "").strip()
+                        cfg = payload.get("config")
+                        if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
+                            self._models_errors([{"path": "provider", "code": "invalid_id", "message": "invalid provider id"}])
+                            return
+                        if not isinstance(cfg, dict):
+                            self._models_errors([{"path": "config", "code": "invalid_type", "message": "must be an object"}])
+                            return
+                        with store.locked():
+                            cur_rev = _overlay_revision(store)
+                            if _revision_mismatch(self.headers, cur_rev) is not None:
+                                self._send_json(409, {"ok": False, "error": "overlay changed", "code": "revision_conflict", "revision": cur_rev, "hint": "Re-fetch GET /api/models and retry", "docs": _MODELS_DOCS, "fieldErrors": [{"path": "", "code": "revision_conflict", "message": "overlay changed", "hint": "Re-fetch GET /api/models and retry"}]})
+                                return
+                            inspected = _overlay_inspect(store)
+                            if not inspected.get("valid"):
+                                errs = inspected.get("errors") or []
+                                self._send_json(400, {"ok": False, "error": "overlay invalid", "code": "overlay_invalid", "hint": "Existing overlay is invalid; repair with full save/apply or reset first", "docs": _MODELS_DOCS, "fieldErrors": [{"path": "overlay", "code": "overlay_invalid", "message": "existing overlay is invalid", "hint": "Existing overlay is invalid; repair with full save/apply or reset first"}], "overlay": {"valid": False, "errors": errs}})
+                                return
+                            doc = inspected.get("overlay") or _load_overlay_document(store)
+                            providers = dict(doc.get("providers") or {})
+                            default_model = doc.get("defaultModel")
+                            providers[provider] = cfg
+                            raw_doc = {"version": _PROVIDER_OVERLAY_VERSION, "providers": providers, "defaultModel": default_model}
+                            providers, default_model, errors = _validate_overlay_document(raw_doc)
+                            if errors:
+                                self._models_errors(errors)
+                                return
+                            if default_model is not None:
+                                preview = _build_models_payload(store, watch_state, mgr, overlay_override={"version": 1, "providers": providers, "defaultModel": default_model})
+                                matched = next((m for m in preview.get("models") or [] if isinstance(m, dict) and m.get("provider") == default_model.get("provider") and m.get("model") == default_model.get("model")), None)
+                                if matched is None:
+                                    self._models_errors([{"path": "defaultModel.model", "code": "unknown_model", "message": "unknown default model in merged catalog"}])
+                                    return
+                            upsert_doc = {"version": 1, "providers": providers, "defaultModel": default_model}
+                            path = _write_overlay_document(store, providers, default_model)
+                        _audit_models_event("upsert_provider", provider_ids=[provider], base_url_hosts=[urlsplit(str(cfg.get("baseURL") or "")).hostname or ""] if cfg.get("baseURL") else [])
+                        catalog = _build_models_payload(store, watch_state, mgr)
+                        revision = _overlay_revision(store)
+                        catalog["revision"] = revision
+                        model_count = sum(len(c.get("models") or []) for c in providers.values())
+                        warn = _models_warnings(store, mgr, upsert_doc, catalog)
+                        resp = {"ok": True, "action": "upsert_provider", "providerCount": len(providers), "modelCount": model_count, "catalog": catalog, "revision": revision}
+                        if warn:
+                            resp["warnings"] = warn
+                        self._send_json(200, resp, headers={"ETag": f'"{revision}"', "X-Overlay-Revision": revision})
                         return
                     if action == "delete_provider":
                         provider = str(payload.get("provider") or "").strip()
@@ -1834,7 +2257,16 @@ def create_watch_server(
                             self._models_errors([{"path": "provider", "message": "invalid provider id"}])
                             return
                         with store.locked():
-                            doc = _load_overlay_document(store)
+                            cur_rev = _overlay_revision(store)
+                            if _revision_mismatch(self.headers, cur_rev) is not None:
+                                self._send_json(409, {"ok": False, "error": "overlay changed", "code": "revision_conflict", "revision": cur_rev, "hint": "Re-fetch GET /api/models and retry", "docs": _MODELS_DOCS, "fieldErrors": [{"path": "", "code": "revision_conflict", "message": "overlay changed", "hint": "Re-fetch GET /api/models and retry"}]})
+                                return
+                            inspected = _overlay_inspect(store)
+                            if not inspected.get("valid"):
+                                errs = inspected.get("errors") or []
+                                self._send_json(400, {"ok": False, "error": "overlay invalid", "code": "overlay_invalid", "hint": "Existing overlay is invalid; repair with full save/apply or reset first", "docs": _MODELS_DOCS, "fieldErrors": [{"path": "overlay", "code": "overlay_invalid", "message": "existing overlay is invalid", "hint": "Existing overlay is invalid; repair with full save/apply or reset first"}], "overlay": {"valid": False, "errors": errs}})
+                                return
+                            doc = inspected.get("overlay") or _load_overlay_document(store)
                             providers = dict(doc.get("providers") or {})
                             default_model = doc.get("defaultModel")
                             providers.pop(provider, None)
@@ -1843,30 +2275,44 @@ def create_watch_server(
                             _write_overlay_document(store, providers, default_model if isinstance(default_model, dict) else None)
                         _audit_models_event("delete_provider", provider_ids=[provider])
                         catalog = _build_models_payload(store, watch_state, mgr)
+                        revision = _overlay_revision(store)
+                        catalog["revision"] = revision
                         model_count = sum(len(cfg.get("models") or []) for cfg in providers.values())
-                        self._send_json(200, {
+                        warn = _models_warnings(store, mgr, {"version": 1, "defaultModel": default_model if isinstance(default_model, dict) else None, "providers": providers}, catalog)
+                        resp = {
                             "ok": True,
                             "action": "delete_provider",
                             "providerCount": len(providers),
                             "modelCount": model_count,
                             "catalog": catalog,
-                        })
+                            "revision": revision,
+                        }
+                        if warn:
+                            resp["warnings"] = warn
+                        self._send_json(200, resp, headers={"ETag": f'"{revision}"', "X-Overlay-Revision": revision})
                         return
                     # reset: delete overlay file without creating a new one
                     with store.locked():
+                        cur_rev = _overlay_revision(store)
+                        if _revision_mismatch(self.headers, cur_rev) is not None:
+                            self._send_json(409, {"ok": False, "error": "overlay changed", "code": "revision_conflict", "revision": cur_rev, "hint": "Re-fetch GET /api/models and retry", "docs": _MODELS_DOCS, "fieldErrors": [{"path": "", "code": "revision_conflict", "message": "overlay changed", "hint": "Re-fetch GET /api/models and retry"}]})
+                            return
                         try:
                             _provider_overlay_path(store).unlink()
                         except FileNotFoundError:
                             pass
                     _audit_models_event("reset")
                     catalog = _build_models_payload(store, watch_state, mgr)
+                    revision = _overlay_revision(store)
+                    catalog["revision"] = revision
                     self._send_json(200, {
                         "ok": True,
                         "action": "reset",
                         "providerCount": 0,
                         "modelCount": 0,
                         "catalog": catalog,
-                    })
+                        "revision": revision,
+                    }, headers={"ETag": f'"{revision}"', "X-Overlay-Revision": revision})
                     return
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(500, {"error": f"Could not save provider config: {type(exc).__name__}"})
@@ -1916,12 +2362,16 @@ def create_watch_server(
                 None,
             )
             if match is None:
-                self._models_errors([{"path": "model", "message": f"unknown model: {parsed.get('provider')}/{parsed.get('model')}"}])
+                self._models_errors([{
+                    "path": "model", "code": "unknown_model",
+                    "message": f"unknown model: {parsed.get('provider')}/{parsed.get('model')}",
+                    "candidate": f"{parsed.get('provider')}/{parsed.get('model')}",
+                }], providers=[p.get("id") for p in catalog.get("providers") or [] if isinstance(p, dict)], models=[m.get("id") for m in catalog.get("models") or [] if isinstance(m, dict)], workers=[w.get("name") for w in catalog.get("workers") or [] if isinstance(w, dict)])
                 return
             effort = parsed.get("reasoningEffort")
             efforts = [str(e) for e in (match.get("efforts") or [])]
             if effort and efforts and effort not in efforts:
-                self._models_errors([{"path": "model", "message": "unsupported reasoning effort for model"}])
+                self._models_errors([{"path": "model", "code": "bad_effort", "message": "unsupported reasoning effort for model", "allowed": efforts}])
                 return
             workers_by_name = {w.get("name"): w for w in catalog.get("workers") or [] if isinstance(w, dict) and w.get("name")}
             if selector == "all" or selector == "*":
@@ -1939,10 +2389,10 @@ def create_watch_server(
                 for target in targets:
                     w = workers_by_name.get(target)
                     if w is None:
-                        self._models_errors([{"path": "selector", "message": f'Unknown worker "{target}"'}])
+                        self._models_errors([{"path": "selector", "code": "unknown_worker", "message": f'Unknown worker "{target}"', "candidate": target}], workers=list(workers_by_name))
                         return
                     if w.get("state") == "killed":
-                        self._models_errors([{"path": "selector", "message": f'Worker "{target}" is killed'}])
+                        self._models_errors([{"path": "selector", "code": "worker_killed", "message": f'Worker "{target}" is killed', "allowed": [n for n, ww in workers_by_name.items() if ww.get("state") != "killed"]}])
                         return
             if mgr is None:
                 self._send_json(500, {"error": "swarm manager unavailable"})
@@ -2034,13 +2484,24 @@ def create_watch_server(
                 self._send_json(500, {"error": f"Could not switch model: {type(exc).__name__}"})
                 return
             _audit_models_event("switch", model_id=f"{parsed.get('provider')}/{parsed.get('model')}", workers=targets)
-            self._send_json(200, {"ok": True, "switched": switched, "resumed": []})
+            resp = {"ok": True, "switched": switched, "resumed": []}
+            working_targets = [
+                t for t in targets
+                if isinstance(workers_by_name.get(t), dict) and workers_by_name[t].get("state") == "working"
+            ]
+            if working_targets:
+                resp["warnings"] = [{
+                    "code": "worker_busy_next_turn",
+                    "path": "selector",
+                    "message": f"Worker(s) {', '.join(working_targets)} are currently working; the new model takes effect on their next turn.",
+                }]
+            self._send_json(200, resp)
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._guard_request(mutation=True):
                 return
             parsed = urlparse(self.path or "/")
-            if parsed.path in {"/api/models/config", "/api/models/switch"}:
+            if parsed.path in {"/api/models/config", "/api/models/switch", "/api/models/validate"}:
                 self._handle_models_post(parsed.path)
                 return
             if parsed.path not in {"/api/post", "/api/say"}:
@@ -2210,13 +2671,29 @@ def create_watch_server(
                     mgr = None
                 try:
                     data_models = _build_models_payload(store, watch_state, mgr)
+                    revision = _overlay_revision(store)
+                    data_models["revision"] = revision
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(500, {"error": f"models error: {type(exc).__name__}"})
                     return
-                self._send_json(200, data_models)
+                self._send_json(200, data_models, headers={"ETag": f'"{revision}"', "X-Overlay-Revision": revision})
                 return
 
-            if route in {"/api/models/config", "/api/models/switch"}:
+            if route == "/api/models/schema":
+                try:
+                    mgr = _resolve_models_manager(store, post_manager)
+                except Exception:
+                    mgr = None
+                try:
+                    schema = _models_schema(store, watch_state, mgr)
+                    revision = schema.get("catalog", {}).get("revision", _overlay_revision(store))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"error": f"models schema error: {type(exc).__name__}"})
+                    return
+                self._send_json(200, schema, headers={"ETag": f'"{revision}"', "X-Overlay-Revision": revision})
+                return
+
+            if route in {"/api/models/config", "/api/models/switch", "/api/models/validate"}:
                 self._send_json(405, {"error": "Method not allowed"})
                 return
 

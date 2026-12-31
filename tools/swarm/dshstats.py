@@ -13,11 +13,14 @@ throughput.  DeepSeek Harness itself computes those in ``dsh-session-stats``:
 Those exact inputs live in the worker's durable DSH session log under
 ``$DSH_HOME/sessions/<cwd-slug>/<session-id>/session.v4.jsonl.zstd`` (the
 ``assistant/message`` event carries a compact ``stream`` of timestamped delta
-runs).  This module mirrors that projection for the latest turn of a worker so
-the board can show DSH's own numbers instead of an invented timer.
+runs).  The native TS runner writes the same dshstats-shaped projection to a
+sidecar at ``$DSH_HOME/native-stats/<session-id>.json`` (or
+``$DSH_RUNNER_STATS_DIR``); ``load_session_stats`` prefers the newer of the
+two sources so native and dsh workers report through the same board fields.
 
-If the session log or the ``zstd`` binary is unavailable, callers get ``None``
-and should display no throughput/TTFT rather than a fabricated value.
+If neither source is available (or the log needs ``zstd`` and it is missing),
+callers get ``None`` and should display no throughput/TTFT rather than a
+fabricated value.
 """
 
 from __future__ import annotations
@@ -34,8 +37,6 @@ _CACHE: dict[tuple[str, int, int, int | None], dict[str, Any] | None] = {}
 _CACHE_LIMIT = 64
 _STATS_DIR_ENV_KEYS = (
     "DSH_RUNNER_STATS_DIR",
-    "SWARM_NATIVE_STATS_DIR",
-    "DSH_NATIVE_STATS_DIR",
 )
 _SIDECAR_REQUIRED = (
     "steps",

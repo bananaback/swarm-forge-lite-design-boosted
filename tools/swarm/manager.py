@@ -1175,13 +1175,15 @@ class SwarmManager:
             return {"swarmId": swarm["id"], "title": swarm["title"]}
 
     def list_models(self, *, all_models: bool = False) -> dict[str, Any]:
-        catalog = public_models_view(
+        """Return the public provider/model catalog.
+
+        ``all_models`` is accepted only for CLI/back-compat: the catalog always
+        contains every discovered model (tagged with ``defaultModel``), so the
+        former conditional branch was a no-op.
+        """
+        return public_models_view(
             discover_models(self.dsh_home, board_home=self.store.home_dir)
         )
-        if not all_models and catalog.get("defaultModel"):
-            # Still return all discovered models for clarity, tagged with defaultModel.
-            return catalog
-        return catalog
 
     def channel(
         self,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -14,7 +15,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from swarm.manager import SwarmManager
-from swarm.store import SwarmStore
+from swarm.store import SwarmStore, now_iso
 from swarm.watch import create_watch_server
 
 
@@ -91,7 +92,7 @@ def _req(port: int, path: str, *, method: str = "GET", body: dict | None = None,
 
 PROVIDER_CFG = {
     "displayName": "Custom Wire",
-    "api": "completions",
+    "api": "openai-completions",
     "baseURL": "https://api.example.com/v1",
     "apiKeyEnv": "CUSTOM_WIRE_API_KEY",
     "reasoning": "low",
@@ -116,7 +117,7 @@ def test_models_get_save_delete_reset_redaction_and_switch(tmp_path: Path, monke
         assert {m["id"] for m in op["models"]} >= {"deepseek-v4.1-flash"}
         assert data["defaultModel"]["spec"] == "opencode-go/deepseek-v4.1-flash:low"
         assert any(w["name"] == "w1" and "model" in w for w in data["workers"])
-        assert data["overlay"] == {"providers": {}}
+        assert data["overlay"].get("providers") == {} and data["overlay"].get("valid") is True
         assert not overlay_file.exists()
 
         # Save overlay (replaces providers/defaultModel atomically) with custom defaultModel.
@@ -214,6 +215,130 @@ def test_models_get_save_delete_reset_redaction_and_switch(tmp_path: Path, monke
         st, reset = _req(port, "/api/models/config", method="POST", body={"action": "reset"})
         assert st == 200 and reset["providerCount"] == 0 and reset["modelCount"] == 0
         assert not overlay_file.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_agent_schema_validate_errors_revision_warnings(tmp_path: Path, monkeypatch) -> None:
+    server, port, store, mgr, thread = _server(tmp_path, monkeypatch)
+    overlay_file = store.home_dir / "provider_models.json"
+    monkeypatch.delenv("CUSTOM_WIRE_API_KEY", raising=False)
+    try:
+        # Schema self-description endpoint (shared models.model_config_schema).
+        st, schema = _req(port, "/api/models/schema")
+        assert st == 200 and schema["ok"] is True and "models schema" in str(schema.get("docs"))
+        assert schema["limits"]["providersMax"] == 64 and schema["limits"]["modelsPerProviderMax"] == 128
+        assert "apiKeyEnv" in schema["fields"]["provider"]["allowedKeys"]
+        assert {"save", "upsert_provider", "delete_provider", "reset"} <= set(schema["actions"])
+        assert schema["examples"]["valid"] and schema["examples"]["invalid"]
+        assert schema["switch"]["example"]
+        # Every schema valid example passes dry-run validation; invalid examples fail.
+        for example in schema["examples"]["valid"]:
+            st, res = _req(port, "/api/models/validate", method="POST", body=example)
+            assert st == 200 and res["ok"] is True and res["valid"] is True, (example, res)
+        for item in schema["examples"]["invalid"]:
+            st, res = _req(port, "/api/models/validate", method="POST", body=item["payload"])
+            assert st == 400 and res["ok"] is False, (item, st, res)
+            codes = {e.get("code") for e in res.get("fieldErrors") or []}
+            assert codes & set(item.get("expectedErrorCodes") or []), (item, res)
+
+        # Validate is mutation-free and returns normalized + warnings + diff.
+        save_body = {
+            "providers": {"custom": PROVIDER_CFG},
+            "defaultModel": {"provider": "custom", "model": "wire-1", "reasoningEffort": "high"},
+        }
+        st, val = _req(port, "/api/models/validate", method="POST", body=save_body)
+        assert st == 200 and val["ok"] is True and val["valid"] is True
+        assert val["normalized"]["providers"]["custom"]["apiKeyEnv"] == "CUSTOM_WIRE_API_KEY"
+        assert not overlay_file.exists()
+        codes = {w["code"] for w in val["warnings"]}
+        assert "api_key_env_unset" in codes
+        assert val["diff"]["providersAdded"] == ["custom"]
+
+        # Validate invalid payload: structured codes/hints; no value echo, 400.
+        bad = {"providers": {"badkey": {"apiKey": "sk-literal-secret", "models": []}}}
+        st, val = _req(port, "/api/models/validate", method="POST", body=bad)
+        assert st == 400 and val["ok"] is False and val["valid"] is False
+        assert "sk-literal-secret" not in json.dumps(val)
+        err = val["fieldErrors"][0]
+        assert err["code"] == "secret_field_forbidden"
+        assert "Use apiKeyEnv with the NAME" in err["message"]
+        assert err.get("hint")
+        assert val["hint"] and "models schema" in str(val["docs"])
+        assert not overlay_file.exists()
+
+        bad_env = {"providers": {"c": {"apiKeyEnv": "sk-literal-secret", "models": [{"id": "m"}]}}}
+        st, val = _req(port, "/api/models/validate", method="POST", body=bad_env)
+        assert st == 400 and val["fieldErrors"][0]["code"] == "invalid_api_key_env"
+        assert val["fieldErrors"][0].get("hint")
+        bad_url = {"providers": {"c": {"baseURL": "https://u:p@host/v1", "models": [{"id": "m"}]}}}
+        st, val = _req(port, "/api/models/validate", method="POST", body=bad_url)
+        assert st == 400 and val["fieldErrors"][0]["code"] == "url_credentials_or_query"
+        bad_action = {"action": "save", "providers": {"c": {"models": [{"id": "m"}]}}}
+        st, res = _req(port, "/api/models/validate", method="POST", body=bad_action)
+        assert st == 400 and res["fieldErrors"][0]["code"] == "bad_action"
+
+        # GET exposes revision + ETag header; If-Match protects against clobbering.
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/models")
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        etag = resp.getheader("ETag")
+        rev = data["revision"]
+        conn.close()
+        assert etag == f'"{rev}"' and bool(rev)
+        stale = "0" * len(rev)
+        cfg_body = {"action": "save", **save_body}
+        st, conflict = _req(port, "/api/models/config", method="POST", body=cfg_body, headers={"If-Match": f'"{stale}"'})
+        assert st == 409 and conflict.get("code") == "revision_conflict" and conflict.get("revision") == rev
+        assert not overlay_file.exists()
+        st, saved = _req(port, "/api/models/config", method="POST", body=cfg_body, headers={"If-Match": f'"{rev}"'})
+        assert st == 200 and saved["revision"] != rev
+        rev2 = saved["revision"]
+        assert overlay_file.exists()
+        st, _ = _req(port, "/api/models/config", method="POST", body={"action": "reset"}, headers={"X-Overlay-Revision": rev2})
+        assert st == 200 and not overlay_file.exists()
+        st, _ = _req(port, "/api/models/config", method="POST", body=cfg_body,
+                     headers={"If-Match": f'"{stale}"'})
+        assert st == 409
+
+        # Switch errors: unknown model/effort/worker suggestions & codes.
+        st, saved = _req(port, "/api/models/config", method="POST", body=cfg_body)
+        assert st == 200
+        st, err = _req(port, "/api/models/switch", method="POST", body={"selector": "w1", "model": "custom/wire-2"})
+        assert st == 400 and err["fieldErrors"][0]["code"] == "unknown_model"
+        st, err = _req(port, "/api/models/switch", method="POST", body={"selector": "w1", "model": "custom/wire-1:ultra"})
+        assert st == 400 and err["fieldErrors"][0]["code"] == "bad_effort"
+        assert err["fieldErrors"][0]["allowed"] == ["low", "high"]
+        st, err = _req(port, "/api/models/switch", method="POST", body={"selector": "ghost", "model": "custom/wire-1"})
+        assert st == 400 and err["fieldErrors"][0]["code"] == "unknown_worker"
+
+        # Warnings: overwrite profile/unset key/unused provider; working worker switch warning.
+        overwrite_doc = {"providers": {
+            "opencode-go": {"displayName": "My Override", "api": "openai-completions", "baseURL": "https://api.example.com/v1", "apiKeyEnv": "X_KEY",
+                            "models": [{"id": "deepseek-v4.1-flash", "name": "x", "contextWindow": 1000, "maxTokens": 100}]},
+            "unused": {"displayName": "Unused", "baseURL": "https://u.example.com/v1", "apiKeyEnv": "UNUSED_KEY",
+                       "models": [{"id": "m", "name": "m"}]},
+        }}
+        st, val = _req(port, "/api/models/validate", method="POST", body=overwrite_doc)
+        assert st == 200 and val["ok"] is True, val
+        wcodes = {w["code"] for w in val["warnings"]}
+        assert {"overwrite_profile_provider", "api_key_env_unset", "unused_overlay_provider"} <= wcodes
+        st, saved = _req(port, "/api/models/config", method="POST", body={"action": "save", **overwrite_doc})
+        assert st == 200 and saved.get("warnings"), saved
+        sw = store.load_swarm(mgr.active_swarm_id, normalize=False)
+        now = now_iso()
+        sw["workers"]["w1"].update({
+            "state": "working", "runnerPid": os.getpid(),
+            "currentRunStartedAt": now, "lastActivityAt": now,
+        })
+        store.save_swarm(sw)
+        st, sw_res = _req(port, "/api/models/switch", method="POST", body={"selector": "w1", "model": "unused/m:low"})
+        assert st == 200 and sw_res["resumed"] == []
+        assert any(w["code"] == "worker_busy_next_turn" for w in sw_res.get("warnings", [])), sw_res
     finally:
         server.shutdown()
         server.server_close()

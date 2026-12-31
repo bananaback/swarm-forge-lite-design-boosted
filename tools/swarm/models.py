@@ -7,10 +7,13 @@ model catalog views.
 from __future__ import annotations
 
 import copy
+import difflib
+import hashlib
 import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -51,6 +54,39 @@ _SECRET_KEY_HINTS = (
     "cookie",
 )
 _MODEL_ID_RE = re.compile(r"^[^\s:\x00-\x1f\x7f]{1,128}$")
+PROVIDER_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+MODEL_ID_RULE = "1..128 chars; no whitespace, control/NUL, or ':' (slashes allowed)"
+API_KEY_ENV_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+URL_RULE = (
+    "https://host/... (or http://localhost / http://127.0.0.1 for local mocks); "
+    "trimmed; no userinfo, query string, fragment, or control/NUL"
+)
+KNOWN_PROVIDER_APIS = (
+    "openai-completions",
+)
+PROVIDER_ALLOWED_FIELDS = tuple(sorted(_PROVIDER_ALLOWED_FIELDS))
+MODEL_ALLOWED_FIELDS = tuple(sorted(_MODEL_ALLOWED_FIELDS))
+OVERLAY_LIMITS = {
+    "providersMax": 64,
+    "modelsPerProviderMax": 128,
+    "bodyMaxBytes": 131072,
+    "providerIdMaxLength": 64,
+    "providerIdPattern": PROVIDER_ID_PATTERN,
+    "modelIdMaxLength": 128,
+    "modelIdRule": MODEL_ID_RULE,
+    "effortsMax": 32,
+    "effortMaxLength": 32,
+    "displayNameMaxLength": 120,
+    "nameMaxLength": 120,
+    "apiMaxLength": 64,
+    "apiKeyEnvMaxLength": 128,
+    "apiKeyEnvPattern": API_KEY_ENV_PATTERN,
+    "reasoningMaxLength": 32,
+    "baseURLMaxLength": 500,
+    "urlRule": URL_RULE,
+    "contextWindowMax": 10**9,
+    "maxTokensMax": 10**9,
+}
 
 
 def default_dsh_home() -> Path:
@@ -592,8 +628,7 @@ def public_models_view(catalog: dict[str, Any]) -> dict[str, Any]:
             if isinstance(display, str) and display:
                 prov["displayName"] = display
             api = cfg.get("api")
-            if isinstance(api, str) and api:
-                prov["api"] = api
+            prov["api"] = api if isinstance(api, str) and api else KNOWN_PROVIDER_APIS[0]
             base_url = _public_url(cfg.get("baseURL") or cfg.get("base_url"))
             if base_url:
                 prov["baseURL"] = base_url
@@ -777,23 +812,295 @@ def _public_url(value: Any) -> str:
         return text.split("?", 1)[0].split("#", 1)[0]
 
 
-def _normalize_overlay_model(provider_id: str, idx: int, item: Any) -> dict[str, Any]:
-    if not isinstance(item, dict):
-        raise ValueError(f"provider {provider_id}: models[{idx}] must be an object")
-    _reject_unknown_fields(
-        item, _MODEL_ALLOWED_FIELDS, f"provider {provider_id}: models[{idx}]"
-    )
-    mid = str(item.get("id") or "").strip()
-    if not mid or not _MODEL_ID_RE.match(mid) or ".." in mid or ":" in mid:
-        raise ValueError(
-            f"provider {provider_id}: models[{idx}].id is required "
-            "(1-128 chars, no whitespace/control/colon)"
+def _json_type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _suggest_name(value: Any, choices: tuple[str, ...] | list[str]) -> str | None:
+    try:
+        matches = difflib.get_close_matches(str(value), [str(c) for c in choices], n=1, cutoff=0.55)
+    except Exception:
+        return None
+    return matches[0] if matches else None
+
+
+def _field_error(
+    path: str,
+    code: str,
+    message: str,
+    *,
+    hint: str | None = None,
+    expected: Any = None,
+    allowed: Any = None,
+    example: Any = None,
+    suggestion: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "path": path,
+        "code": code,
+        "message": message,
+        "hint": hint if hint is not None else field_error_hint(path, message, code),
+    }
+    if expected is not None:
+        out["expected"] = expected
+    if allowed is not None:
+        out["allowed"] = allowed
+    if example is not None:
+        out["example"] = example
+    if suggestion is not None:
+        out["suggestion"] = suggestion
+    return out
+
+
+def _strict_string(
+    value: Any,
+    path: str,
+    label: str,
+    errors: list[dict[str, Any]],
+) -> str | None:
+    if not isinstance(value, str):
+        errors.append(
+            _field_error(
+                path,
+                "invalid_type",
+                f"must be a string (got {_json_type_name(value)})",
+                hint="Use a JSON string; see `python3 tools/sf.py swarm models schema --json`.",
+            )
         )
-    entry: dict[str, Any] = {"id": mid}
-    mname = str(item.get("name") or mid).strip()
-    if not mname or len(mname) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in mname):
-        raise ValueError(f"provider {provider_id}: models[{idx}].name invalid")
-    entry["name"] = mname
+        return None
+    return value
+
+
+def _validate_url_value(
+    value: Any,
+    path: str,
+    errors: list[dict[str, Any]],
+) -> str | None:
+    text = _strict_string(value, path, "baseURL", errors)
+    if text is None:
+        return None
+    stripped = text.strip()
+    if stripped == "":
+        return ""
+    if len(stripped) > 500 or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        errors.append(
+            _field_error(
+                path,
+                "url_scheme",
+                "must be a single-line URL of at most 500 chars without control/NUL characters",
+            )
+        )
+        return None
+    try:
+        parts = urlsplit(stripped)
+    except ValueError:
+        errors.append(_field_error(path, "url_scheme", "invalid URL"))
+        return None
+    if parts.username is not None or parts.password is not None:
+        errors.append(
+            _field_error(
+                path,
+                "url_credentials_or_query",
+                "must not embed credentials; use apiKeyEnv",
+            )
+        )
+        return None
+    if parts.query or stripped.endswith("?") or "#" in stripped:
+        errors.append(
+            _field_error(
+                path,
+                "url_credentials_or_query",
+                "must not include a query string or fragment",
+            )
+        )
+        return None
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "https" and host:
+        pass
+    elif parts.scheme == "http" and host in {"localhost", "127.0.0.1"}:
+        pass
+    else:
+        errors.append(
+            _field_error(
+                path,
+                "url_scheme",
+                "must use https:// (http://localhost or http://127.0.0.1 allowed for local mocks)",
+            )
+        )
+        return None
+    try:
+        _ = parts.port
+    except ValueError:
+        errors.append(_field_error(path, "url_scheme", "invalid port"))
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))[:500]
+
+
+def _validate_efforts(
+    raw: Any,
+    path: str,
+    errors: list[dict[str, Any]],
+) -> list[str]:
+    efforts: list[str] = []
+    if raw is None:
+        return efforts
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                errors.append(
+                    _field_error(path, "bad_effort", "effort keys must be strings")
+                )
+                continue
+            if value is not None and not isinstance(value, str):
+                errors.append(
+                    _field_error(
+                        path,
+                        "invalid_type",
+                        f"efforts values must be strings or null (got {_json_type_name(value)})",
+                    )
+                )
+                continue
+            efforts.append(key)
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, str):
+                errors.append(
+                    _field_error(
+                        path,
+                        "invalid_type",
+                        f"efforts entries must be strings (got {_json_type_name(item)})",
+                    )
+                )
+                continue
+            efforts.append(item)
+    else:
+        errors.append(
+            _field_error(
+                path,
+                "invalid_type",
+                f"efforts must be a list of strings or an object (got {_json_type_name(raw)})",
+            )
+        )
+        return []
+    if len(efforts) > 32:
+        errors.append(
+            _field_error(
+                path,
+                "cap_exceeded",
+                "too many efforts (max 32)",
+            )
+        )
+        return []
+    cleaned: list[str] = []
+    for effort in efforts:
+        text = effort.strip()
+        if not text or len(text) > 32 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            errors.append(
+                _field_error(
+                    path,
+                    "bad_effort",
+                    "effort must be a non-empty string <=32 chars",
+                )
+            )
+            continue
+        if text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
+def _validate_overlay_model(
+    provider_id: str,
+    idx: int,
+    item: Any,
+    errors: list[dict[str, Any]],
+) -> dict[str, Any]:
+    base_path = f"providers.{provider_id}.models[{idx}]"
+    if not isinstance(item, dict):
+        errors.append(
+            _field_error(base_path, "invalid_type", "model entry must be an object")
+        )
+        return {}
+    for key in item:
+        if key in _MODEL_ALLOWED_FIELDS:
+            continue
+        lowered = str(key).lower()
+        if any(hint in lowered for hint in _SECRET_KEY_HINTS):
+            errors.append(
+                _field_error(
+                    f"{base_path}.{key}",
+                    "secret_field_forbidden",
+                    "secret-bearing field not allowed; use apiKeyEnv reference",
+                )
+            )
+        else:
+            suggestion = _suggest_name(key, sorted(_MODEL_ALLOWED_FIELDS))
+            errors.append(
+                _field_error(
+                    f"{base_path}.{key}",
+                    "unknown_field",
+                    f"unsupported field; allowed model fields: {', '.join(sorted(_MODEL_ALLOWED_FIELDS))}",
+                    allowed=sorted(_MODEL_ALLOWED_FIELDS),
+                    suggestion=suggestion,
+                )
+            )
+    entry: dict[str, Any] = {}
+    raw_id = item.get("id")
+    if not isinstance(raw_id, str):
+        errors.append(
+            _field_error(
+                f"{base_path}.id",
+                "invalid_type" if raw_id is not None else "invalid_id",
+                f"id is required and must be a string (got {_json_type_name(raw_id)})"
+                if raw_id is not None
+                else "id is required (1-128 chars, no whitespace/control/colon)",
+                expected="string id 1..128 chars, no ':'/whitespace",
+                example="my-model",
+            )
+        )
+        mid = ""
+    else:
+        mid = raw_id.strip()
+        if not mid or not _MODEL_ID_RE.match(mid) or ".." in mid or ":" in mid:
+            errors.append(
+                _field_error(
+                    f"{base_path}.id",
+                    "invalid_id",
+                    "id is required (1-128 chars, no whitespace/control/colon)",
+                    expected="1-128 chars, no whitespace/control/NUL/':' (slashes allowed)",
+                    example="org/model-a",
+                )
+            )
+            mid = ""
+    if mid:
+        entry["id"] = mid
+    if "name" in item:
+        raw_name = _strict_string(item.get("name"), f"{base_path}.name", "name", errors)
+        if raw_name is not None:
+            name = raw_name.strip()
+            if not name or len(name) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+                errors.append(
+                    _field_error(
+                        f"{base_path}.name",
+                        "invalid_type",
+                        "name must be a single-line string <=120 chars",
+                    )
+                )
+            else:
+                entry["name"] = name
+    if "name" not in item and mid:
+        entry["name"] = mid
     for int_field in ("contextWindow", "maxTokens"):
         val = item.get(int_field)
         if val is None or val == "":
@@ -805,164 +1112,612 @@ def _normalize_overlay_model(provider_id: str, idx: int, item: Any) -> dict[str,
             or val <= 0
             or val > 10**9
         ):
-            raise ValueError(
-                f"provider {provider_id}: models[{idx}].{int_field} must be a positive integer"
-            )
-        entry[int_field] = int(val)
-    efforts_raw = item.get("efforts", item.get("reasoningEfforts"))
-    efforts: list[str] = []
-    if isinstance(efforts_raw, dict):
-        efforts = [str(k).strip() for k in efforts_raw.keys() if str(k).strip()]
-    elif isinstance(efforts_raw, list):
-        for eff in efforts_raw:
-            if (
-                not isinstance(eff, str)
-                or not eff.strip()
-                or len(eff.strip()) > 32
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in eff)
-            ):
-                raise ValueError(
-                    f"provider {provider_id}: models[{idx}].efforts must be strings"
+            errors.append(
+                _field_error(
+                    f"{base_path}.{int_field}",
+                    "invalid_type",
+                    "must be a positive integer <= 1e9",
+                    expected="positive integer",
+                    example=128000,
                 )
-            efforts.append(eff.strip())
-    elif efforts_raw is not None:
-        raise ValueError(
-            f"provider {provider_id}: models[{idx}].efforts must be a list or object"
-        )
-    if len(efforts) > 32:
-        raise ValueError(f"provider {provider_id}: models[{idx}].efforts has too many entries")
-    entry["efforts"] = list(dict.fromkeys(efforts))
+            )
+        else:
+            entry[int_field] = int(val)
+    efforts_raw = item.get("efforts", item.get("reasoningEfforts"))
+    if "efforts" in item and "reasoningEfforts" in item and item.get("efforts") != item.get("reasoningEfforts"):
+        # Accept either spelling; list form takes precedence, still validate both.
+        _validate_efforts(item.get("reasoningEfforts"), f"{base_path}.efforts", errors)
+    efforts = _validate_efforts(efforts_raw, f"{base_path}.efforts", errors)
+    entry["efforts"] = efforts
     return entry
 
 
-def _normalize_overlay_provider(name: Any, cfg: Any) -> dict[str, Any]:
-    pname = str(name or "").strip()
-    if not _PROVIDER_NAME_RE.match(pname) or ".." in pname:
-        raise ValueError(
-            f"invalid provider name {name!r} (use letters/digits/._-; max 64 chars)"
+def _validate_overlay_provider(
+    provider_id: str,
+    cfg: Any,
+    errors: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    base_path = f"providers.{provider_id}"
+    if not _PROVIDER_NAME_RE.match(provider_id) or ".." in provider_id:
+        errors.append(
+            _field_error(
+                base_path,
+                "invalid_id",
+                "invalid provider id (letters/digits/._-; max 64; no '..')",
+                expected=PROVIDER_ID_PATTERN,
+                example="my-provider",
+            )
         )
+        return {}
     if not isinstance(cfg, dict):
-        raise ValueError(f"provider {pname}: config must be an object")
-    _reject_unknown_fields(cfg, _PROVIDER_ALLOWED_FIELDS, f"provider {pname}")
+        errors.append(
+            _field_error(base_path, "invalid_type", "provider config must be an object")
+        )
+        return {}
+    for key in cfg:
+        if key in _PROVIDER_ALLOWED_FIELDS:
+            continue
+        lowered = str(key).lower()
+        if any(hint in lowered for hint in _SECRET_KEY_HINTS):
+            errors.append(
+                _field_error(
+                    f"{base_path}.{key}",
+                    "secret_field_forbidden",
+                    "secret-bearing field not allowed; use apiKeyEnv reference",
+                )
+            )
+        else:
+            suggestion = _suggest_name(key, sorted(_PROVIDER_ALLOWED_FIELDS))
+            errors.append(
+                _field_error(
+                    f"{base_path}.{key}",
+                    "unknown_field",
+                    f"unsupported field; allowed provider fields: {', '.join(sorted(_PROVIDER_ALLOWED_FIELDS))}",
+                    allowed=sorted(_PROVIDER_ALLOWED_FIELDS),
+                    suggestion=suggestion,
+                )
+            )
     out: dict[str, Any] = {}
     if "displayName" in cfg:
-        text = str(cfg.get("displayName") or "").strip()
-        if len(text) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
-            raise ValueError(
-                f"provider {pname}: displayName must be a single-line string <=120 chars"
-            )
-        out["displayName"] = text
+        raw_display = _strict_string(cfg.get("displayName"), f"{base_path}.displayName", "displayName", errors)
+        if raw_display is not None:
+            display = raw_display.strip()
+            if len(display) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in display):
+                errors.append(
+                    _field_error(
+                        f"{base_path}.displayName",
+                        "invalid_type",
+                        "displayName must be a single-line string <=120 chars",
+                    )
+                )
+            elif display:
+                out["displayName"] = display
+    api_value: str | None = "openai-completions"
     if "api" in cfg:
-        text = str(cfg.get("api") or "").strip()
-        if len(text) > 64 or any(ord(ch) < 32 for ch in text):
-            raise ValueError(f"provider {pname}: api must be a string <=64 chars")
-        if text:
-            out["api"] = text
+        raw_api = cfg.get("api")
+        if not isinstance(raw_api, str):
+            errors.append(
+                _field_error(
+                    f"{base_path}.api",
+                    "invalid_type",
+                    f"api must be a string (got {_json_type_name(raw_api)})",
+                    allowed=list(KNOWN_PROVIDER_APIS),
+                    example="openai-completions",
+                )
+            )
+            api_value = None
+        else:
+            api_text = raw_api.strip()
+            if api_text == "":
+                api_value = "openai-completions"
+            elif api_text not in KNOWN_PROVIDER_APIS:
+                errors.append(
+                    _field_error(
+                        f"{base_path}.api",
+                        "api_unsupported",
+                        "unsupported provider api; only openai-completions is supported",
+                        hint=(
+                            "Only OpenAI-compatible chat completions is supported; omit api or set "
+                            "openai-completions, and point baseURL at any OpenAI-compatible endpoint "
+                            "(e.g. https://api.fireworks.ai/inference/v1 or "
+                            "https://bananaback.cloud.run/b/marin/v1)."
+                        ),
+                        allowed=list(KNOWN_PROVIDER_APIS),
+                        example="openai-completions",
+                        suggestion="openai-completions",
+                    )
+                )
+                api_value = None
+            else:
+                api_value = api_text
+    if api_value is not None:
+        out["api"] = api_value
     if "baseURL" in cfg:
-        url = _safe_overlay_url(cfg.get("baseURL"), field=f"provider {pname}: baseURL")
+        url = _validate_url_value(cfg.get("baseURL"), f"{base_path}.baseURL", errors)
         if url:
             out["baseURL"] = url
     if "apiKeyEnv" in cfg:
-        env_name = str(cfg.get("apiKeyEnv") or "").strip()
-        if env_name and not _ENV_VAR_RE.match(env_name):
-            raise ValueError(
-                f"provider {pname}: apiKeyEnv must be an environment variable NAME "
-                "(letters/digits/_), not a literal key"
+        raw_env = cfg.get("apiKeyEnv")
+        if not isinstance(raw_env, str):
+            errors.append(
+                _field_error(
+                    f"{base_path}.apiKeyEnv",
+                    "invalid_type",
+                    f"apiKeyEnv must be a string (got {_json_type_name(raw_env)})",
+                    hint="Use a JSON string for apiKeyEnv (the NAME of an environment variable).",
+                    expected=API_KEY_ENV_PATTERN,
+                    example="MY_PROVIDER_API_KEY",
+                )
             )
-        if env_name:
-            out["apiKeyEnv"] = env_name
+        else:
+            env_name = raw_env.strip()
+            if not env_name:
+                errors.append(
+                    _field_error(
+                        f"{base_path}.apiKeyEnv",
+                        "invalid_api_key_env",
+                        "apiKeyEnv must be an environment variable NAME; omit apiKeyEnv for keyless providers",
+                        hint=(
+                            "omit apiKeyEnv for keyless providers or use an env NAME like "
+                            "MY_PROVIDER_API_KEY; never paste the key."
+                        ),
+                        expected=API_KEY_ENV_PATTERN,
+                        example="MY_PROVIDER_API_KEY",
+                    )
+                )
+            elif len(env_name) > 128 or not _ENV_VAR_RE.match(env_name):
+                errors.append(
+                    _field_error(
+                        f"{base_path}.apiKeyEnv",
+                        "invalid_api_key_env",
+                        "apiKeyEnv must be an environment variable NAME (letters/digits/_), not a literal key",
+                        expected=API_KEY_ENV_PATTERN,
+                        example="MY_PROVIDER_API_KEY",
+                    )
+                )
+            else:
+                out["apiKeyEnv"] = env_name
     if "reasoning" in cfg:
-        text = str(cfg.get("reasoning") or "").strip()
-        if len(text) > 32 or any(ord(ch) < 32 for ch in text):
-            raise ValueError(f"provider {pname}: reasoning must be a short string")
-        if text:
-            out["reasoning"] = text
-    raw_models = cfg.get("models", [])
-    if raw_models is None:
+        raw_reasoning = _strict_string(cfg.get("reasoning"), f"{base_path}.reasoning", "reasoning", errors)
+        if raw_reasoning is not None:
+            reasoning = raw_reasoning.strip()
+            if len(reasoning) > 32 or any(ord(ch) < 32 or ord(ch) == 127 for ch in reasoning):
+                errors.append(
+                    _field_error(
+                        f"{base_path}.reasoning",
+                        "invalid_type",
+                        "reasoning must be a short string <=32 chars",
+                    )
+                )
+            elif reasoning:
+                out["reasoning"] = reasoning
+    raw_models = cfg.get("models")
+    if not isinstance(raw_models, list) or not raw_models:
+        errors.append(
+            _field_error(
+                f"{base_path}.models",
+                "invalid_type",
+                "models must be a non-empty list",
+                expected="array of 1..128 model objects",
+                example=[{"id": "my-model", "name": "My Model"}],
+            )
+        )
         raw_models = []
-    if not isinstance(raw_models, list):
-        raise ValueError(f"provider {pname}: models must be a list")
-    if not raw_models:
-        raise ValueError(f"provider {pname}: models must be a non-empty list")
-    if len(raw_models) > 128:
-        raise ValueError(f"provider {pname}: too many models (max 128)")
+    elif len(raw_models) > 128:
+        errors.append(
+            _field_error(
+                f"{base_path}.models",
+                "cap_exceeded",
+                "too many models (max 128)",
+            )
+        )
+        raw_models = raw_models[:128]
     models: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(raw_models):
-        model = _normalize_overlay_model(pname, idx, item)
-        if model["id"] in seen_ids:
-            raise ValueError(f"provider {pname}: duplicate model id {model['id']!r}")
-        seen_ids.add(model["id"])
-        models.append(model)
+        model = _validate_overlay_model(provider_id, idx, item, errors)
+        mid = str(model.get("id") or "")
+        if mid and mid in seen_ids:
+            errors.append(
+                _field_error(
+                    f"{base_path}.models[{idx}].id",
+                    "duplicate_model_id",
+                    "duplicate model id",
+                )
+            )
+            continue
+        if mid:
+            seen_ids.add(mid)
+        if model:
+            models.append(model)
     out["models"] = models
+    env_name = out.get("apiKeyEnv")
+    if isinstance(env_name, str) and env is not None and env_name not in env:
+        warnings.append(
+            {
+                "code": "api_key_env_unset",
+                "path": f"{base_path}.apiKeyEnv",
+                "message": (
+                    f"Environment variable {env_name} is not set in the current process environment; "
+                    "set it before switching workers to this provider."
+                ),
+                "suggestion": (
+                    f"Export {env_name} in the watcher/CLI environment (or choose an existing apiKeyEnv name)."
+                ),
+            }
+        )
     return out
 
 
-def _normalize_overlay_default_model(raw: Any) -> dict[str, Any] | None:
+def _validate_overlay_default_model(
+    raw: Any,
+    errors: list[dict[str, Any]],
+) -> dict[str, Any] | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError("defaultModel must be an object or null")
+        errors.append(
+            _field_error("defaultModel", "invalid_type", "defaultModel must be an object or null")
+        )
+        return None
     for key in raw:
         if key not in {"provider", "model", "reasoningEffort"}:
             lowered = str(key).lower()
             if any(hint in lowered for hint in _SECRET_KEY_HINTS):
-                raise ValueError(
-                    f"defaultModel.{key} is not allowed; store only safe provider/model fields"
+                errors.append(
+                    _field_error(
+                        f"defaultModel.{key}",
+                        "secret_field_forbidden",
+                        "secret-bearing field not allowed",
+                    )
                 )
-            raise ValueError(f"defaultModel: unsupported field {key!r}")
-    provider = str(raw.get("provider") or "").strip()
-    model = str(raw.get("model") or "").strip()
-    if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
-        raise ValueError("defaultModel.provider is invalid")
-    if not model or not _MODEL_ID_RE.match(model) or ".." in model or ":" in model:
-        raise ValueError("defaultModel.model is invalid")
-    out: dict[str, Any] = {"provider": provider, "model": model}
-    effort = raw.get("reasoningEffort")
-    if effort is not None and effort != "":
-        effort_s = str(effort).strip()
-        if not effort_s or len(effort_s) > 32 or any(
-            ord(ch) < 32 or ord(ch) == 127 for ch in effort_s
-        ):
-            raise ValueError("defaultModel.reasoningEffort must be a short string")
-        out["reasoningEffort"] = effort_s
+            else:
+                allowed = ["provider", "model", "reasoningEffort"]
+                errors.append(
+                    _field_error(
+                        f"defaultModel.{key}",
+                        "unknown_field",
+                        f"unsupported field; allowed defaultModel fields: {', '.join(allowed)}",
+                        allowed=allowed,
+                        suggestion=_suggest_name(key, allowed),
+                    )
+                )
+    provider_raw = raw.get("provider")
+    provider = _strict_string(provider_raw, "defaultModel.provider", "provider", errors)
+    if provider is not None:
+        provider = provider.strip()
+        if not _PROVIDER_NAME_RE.match(provider) or ".." in provider:
+            errors.append(
+                _field_error(
+                    "defaultModel.provider",
+                    "invalid_id",
+                    "invalid provider id",
+                    expected=PROVIDER_ID_PATTERN,
+                    example="my-provider",
+                )
+            )
+            provider = None
+    model_raw = raw.get("model")
+    model = _strict_string(model_raw, "defaultModel.model", "model", errors)
+    if model is not None:
+        model = model.strip()
+        if not model or not _MODEL_ID_RE.match(model) or ".." in model or ":" in model:
+            errors.append(
+                _field_error(
+                    "defaultModel.model",
+                    "invalid_id",
+                    "invalid model id",
+                    expected=MODEL_ID_RULE,
+                    example="my-model",
+                )
+            )
+            model = None
+    out: dict[str, Any] = {}
+    if provider:
+        out["provider"] = provider
+    if model:
+        out["model"] = model
+    if "reasoningEffort" in raw and raw.get("reasoningEffort") is not None:
+        raw_effort = raw.get("reasoningEffort")
+        if not isinstance(raw_effort, str):
+            errors.append(
+                _field_error(
+                    "defaultModel.reasoningEffort",
+                    "invalid_type",
+                    f"reasoningEffort must be a string (got {_json_type_name(raw_effort)})",
+                    example="high",
+                )
+            )
+        else:
+            effort = raw_effort.strip()
+            if effort:
+                if len(effort) > 32 or any(ord(ch) < 32 or ord(ch) == 127 for ch in effort):
+                    errors.append(
+                        _field_error(
+                            "defaultModel.reasoningEffort",
+                            "bad_effort",
+                            "reasoningEffort must be a short string <=32 chars",
+                        )
+                    )
+                else:
+                    out["reasoningEffort"] = effort
     return out
 
 
-def normalize_provider_overlay(raw: Any) -> dict[str, Any]:
-    """Validate and normalize a provider overlay document."""
+def validate_provider_overlay_document(
+    raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single shared strict validator for overlay documents (HTTP + CLI + manager).
+
+    Returns ``{ok, valid, normalized, fieldErrors, warnings, providerCount,
+    modelCount, defaultModel}``. Never mutates files or echoes rejected secret
+    values.
+    """
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     if raw is None:
-        return {"version": OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+        raw = {"providers": {}}
     if not isinstance(raw, dict):
-        raise ValueError("provider overlay must be a JSON object")
+        errors.append(_field_error("", "invalid_type", "body must be a JSON object"))
+        return {
+            "ok": False,
+            "valid": False,
+            "normalized": None,
+            "fieldErrors": errors,
+            "warnings": warnings,
+            "providerCount": 0,
+            "modelCount": 0,
+            "defaultModel": None,
+        }
     for key in raw:
-        if key not in {"version", "defaultModel", "providers"}:
-            lowered = str(key).lower()
-            if any(hint in lowered for hint in _SECRET_KEY_HINTS):
-                raise ValueError(
-                    f"field {key!r} is not allowed; store only apiKeyEnv references"
+        if key in {"version", "defaultModel", "providers"}:
+            continue
+        if key == "action":
+            # Allow the validate/config route envelopes to pass through directly.
+            if raw.get("action") in {"validate", "save"}:
+                continue
+            errors.append(
+                _field_error(
+                    "action",
+                    "bad_action",
+                    "action must be validate or save for document validation",
+                    allowed=["validate", "save"],
                 )
-            raise ValueError(f"unsupported top-level field {key!r}")
-    version = raw.get("version", OVERLAY_VERSION)
-    if version != OVERLAY_VERSION:
-        raise ValueError(f"unsupported provider overlay version {version!r}")
-    providers_raw = raw.get("providers")
-    if providers_raw is None:
-        providers_raw = {}
+            )
+            continue
+        lowered = str(key).lower()
+        if any(hint in lowered for hint in _SECRET_KEY_HINTS):
+            errors.append(
+                _field_error(
+                    str(key),
+                    "secret_field_forbidden",
+                    "secret-bearing field not allowed; store only apiKeyEnv references",
+                )
+            )
+        else:
+            allowed = ["version", "defaultModel", "providers"]
+            errors.append(
+                _field_error(
+                    str(key),
+                    "unknown_field",
+                    f"unsupported top-level field; allowed: {', '.join(allowed)}",
+                    allowed=allowed,
+                    suggestion=_suggest_name(key, allowed),
+                )
+            )
+    if "version" in raw and raw.get("version") != OVERLAY_VERSION:
+        errors.append(
+            _field_error("version", "invalid_type", "version must be 1", example=1)
+        )
+    if "providers" not in raw:
+        errors.append(
+            _field_error(
+                "providers",
+                "missing_field",
+                "providers is required (object keyed by provider id)",
+                expected="object",
+                example={},
+            )
+        )
+        providers_raw: Any = {}
+    else:
+        providers_raw = raw.get("providers")
     if not isinstance(providers_raw, dict):
-        raise ValueError("providers must be an object keyed by provider name")
+        errors.append(
+            _field_error(
+                "providers",
+                "invalid_type",
+                "providers must be an object keyed by provider id",
+            )
+        )
+        providers_raw = {}
     if len(providers_raw) > 64:
-        raise ValueError("too many providers (max 64)")
-    providers = {
-        str(name).strip(): _normalize_overlay_provider(name, cfg)
-        for name, cfg in providers_raw.items()
-    }
-    default_model = _normalize_overlay_default_model(raw.get("defaultModel"))
+        errors.append(
+            _field_error("providers", "cap_exceeded", "too many providers (max 64)")
+        )
+        providers_raw = dict(list(providers_raw.items())[:64])
+    providers: dict[str, Any] = {}
+    for pid, cfg in providers_raw.items():
+        pname = str(pid or "").strip()
+        provider = _validate_overlay_provider(pname, cfg, errors, warnings, env=env)
+        if provider:
+            providers[pname] = provider
+    default_model = _validate_overlay_default_model(raw.get("defaultModel"), errors)
+    if default_model is not None and isinstance(catalog, Mapping):
+        models = catalog.get("models") if isinstance(catalog.get("models"), list) else []
+        provider_models: dict[str, list[dict[str, Any]]] = {}
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            p = str(item.get("provider") or "")
+            if p:
+                provider_models.setdefault(p, []).append(item)
+        # defaultModel may reference a provider/model declared in the same
+        # overlay document being validated (not only the profile catalog).
+        for p, cfg in providers.items():
+            for item in cfg.get("models") or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                provider_models.setdefault(str(p), []).append(
+                    {
+                        "provider": str(p),
+                        "model": str(item.get("id")),
+                        "id": f"{p}/{item.get('id')}",
+                        "efforts": list(item.get("efforts") or []),
+                    }
+                )
+        dm_provider = str(default_model.get("provider") or "")
+        dm_model = str(default_model.get("model") or "")
+        if dm_provider and dm_model:
+            available_providers = sorted(set(provider_models) | set(providers))
+            if dm_provider not in available_providers:
+                errors.append(
+                    _field_error(
+                        "defaultModel.provider",
+                        "unknown_provider",
+                        "unknown provider in merged catalog",
+                        allowed=available_providers,
+                        suggestion=_suggest_name(dm_provider, available_providers),
+                    )
+                )
+            else:
+                candidates = provider_models.get(dm_provider, [])
+                matched = next(
+                    (m for m in candidates if str(m.get("model") or m.get("id")) == dm_model),
+                    None,
+                )
+                if matched is None:
+                    available_models = [
+                        f"{dm_provider}/{m.get('model') or m.get('id')}" for m in candidates
+                    ]
+                    errors.append(
+                        _field_error(
+                            "defaultModel.model",
+                            "unknown_model",
+                            "unknown default model in merged catalog",
+                            allowed=available_models,
+                            suggestion=_suggest_name(f"{dm_provider}/{dm_model}", available_models),
+                        )
+                    )
+                else:
+                    efforts = [str(e) for e in (matched.get("efforts") or [])]
+                    effort = default_model.get("reasoningEffort")
+                    if effort and efforts and str(effort) not in efforts:
+                        errors.append(
+                            _field_error(
+                                "defaultModel.reasoningEffort",
+                                "bad_effort",
+                                "unsupported reasoning effort for default model",
+                                allowed=efforts,
+                                suggestion=_suggest_name(str(effort), efforts),
+                            )
+                        )
+    ok = len(errors) == 0
+    normalized = (
+        {
+            "version": OVERLAY_VERSION,
+            "defaultModel": default_model,
+            "providers": providers,
+        }
+        if ok
+        else None
+    )
     return {
-        "version": OVERLAY_VERSION,
+        "ok": ok,
+        "valid": ok,
+        "normalized": normalized,
+        "fieldErrors": errors,
+        "warnings": warnings,
+        "providerCount": len(providers),
+        "modelCount": sum(len(p.get("models") or []) for p in providers.values()),
         "defaultModel": default_model,
-        "providers": providers,
     }
+
+
+def normalize_provider_overlay(raw: Any) -> dict[str, Any]:
+    """Validate and normalize a provider overlay document; raises ValueError on invalid input."""
+    result = validate_provider_overlay_document(raw)
+    if not result["ok"] or result["normalized"] is None:
+        first = (result["fieldErrors"] or [{}])[0]
+        path = str(first.get("path") or "")
+        message = str(first.get("message") or "invalid overlay")
+        raise ValueError(f"{path}: {message}" if path else message)
+    return result["normalized"]
+
+
+def overlay_diff(current: Any, new: Any) -> dict[str, Any]:
+    """Summarize provider/defaultModel changes between two overlay documents."""
+    cur = normalize_provider_overlay(current) if current is not None else normalize_provider_overlay({"providers": {}})
+    nxt = normalize_provider_overlay(new) if new is not None else normalize_provider_overlay({"providers": {}})
+    cur_p = cur.get("providers") or {}
+    new_p = nxt.get("providers") or {}
+    return {
+        "providersAdded": sorted(set(new_p) - set(cur_p)),
+        "providersRemoved": sorted(set(cur_p) - set(new_p)),
+        "providersUpdated": sorted(k for k in set(cur_p) & set(new_p) if cur_p.get(k) != new_p.get(k)),
+        "defaultModelChanged": (cur.get("defaultModel") or None) != (nxt.get("defaultModel") or None),
+    }
+
+
+def overlay_save_warnings(current: Any, new: Any, *, env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+    """Non-blocking warnings for full-replace save (never includes values)."""
+    warnings: list[dict[str, Any]] = []
+    cur = normalize_provider_overlay(current) if current is not None else normalize_provider_overlay({"providers": {}})
+    nxt = normalize_provider_overlay(new)
+    cur_p = cur.get("providers") or {}
+    new_p = nxt.get("providers") or {}
+    removed = sorted(set(cur_p) - set(new_p))
+    overwritten = sorted(
+        k for k in set(cur_p) & set(new_p) if cur_p.get(k) != new_p.get(k)
+    )
+    if removed or overwritten:
+        parts = []
+        if removed:
+            parts.append(f"removed: {', '.join(removed)}")
+        if overwritten:
+            parts.append(f"overwritten: {', '.join(overwritten)}")
+        warnings.append(
+            {
+                "code": "providers_replaced",
+                "path": "providers",
+                "message": "Full save replaces overlay providers (" + "; ".join(parts) + ")",
+                "hint": "Use upsert_provider/set-provider to modify one provider without removing others.",
+                "removed": removed,
+                "overwritten": overwritten,
+            }
+        )
+    old_default = cur.get("defaultModel")
+    new_default = nxt.get("defaultModel")
+    if old_default is not None and old_default != new_default:
+        warnings.append(
+            {
+                "code": "default_model_dropped",
+                "path": "defaultModel",
+                "message": "Full save cleared or changed the overlay defaultModel",
+                "hint": "Include defaultModel in the save body or use upsert_provider/set-provider.",
+            }
+        )
+    if env is not None:
+        for pid, cfg in new_p.items():
+            env_name = cfg.get("apiKeyEnv")
+            if isinstance(env_name, str) and env_name and env_name not in env:
+                warnings.append(
+                    {
+                        "code": "api_key_env_unset",
+                        "path": f"providers.{pid}.apiKeyEnv",
+                        "message": (
+                            f"Environment variable {env_name} is not set in the current process environment; "
+                            "set it before switching workers to this provider."
+                        ),
+                    }
+                )
+    return warnings
 
 
 def load_provider_overlay(
@@ -982,6 +1737,130 @@ def load_provider_overlay(
         if strict:
             raise ValueError(f"invalid provider overlay {overlay_path}: {exc}") from exc
         return {"version": OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+
+
+def provider_overlay_revision(
+    path: Path | str | None = None,
+    *,
+    board_home: Path | str | None = None,
+) -> str:
+    """Stable revision token for the overlay file contents (missing file = hash of empty bytes)."""
+    overlay_path = provider_overlay_path(board_home=board_home, path=path)
+    try:
+        raw = overlay_path.read_bytes()
+    except OSError:
+        raw = b""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def inspect_provider_overlay(
+    path: Path | str | None = None,
+    *,
+    board_home: Path | str | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect the overlay without mutating it.
+
+    Returns ``{exists, valid, errors, revision, overlay}`` where ``overlay`` is
+    always normalized (empty providers on a malformed file) and ``errors``
+    carries ``{path, message}`` entries when the on-disk file is invalid. This
+    lets GET/status/CLI surface a broken overlay instead of silently treating it
+    as empty.
+    """
+    overlay_path = provider_overlay_path(board_home=board_home, path=path)
+    revision = provider_overlay_revision(path=path, board_home=board_home)
+    empty = {"version": OVERLAY_VERSION, "defaultModel": None, "providers": {}}
+    if not overlay_path.is_file():
+        return {
+            "exists": False,
+            "valid": True,
+            "errors": [],
+            "revision": revision,
+            "overlay": empty,
+        }
+    try:
+        raw = json.loads(overlay_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            "exists": True,
+            "valid": False,
+            "errors": [{"path": "", "code": "invalid_json", "message": str(exc)}],
+            "revision": revision,
+            "overlay": empty,
+        }
+    structural = validate_provider_overlay_document(raw)
+    if not structural["ok"] or structural["normalized"] is None:
+        return {
+            "exists": True,
+            "valid": False,
+            "errors": structural["fieldErrors"],
+            "revision": revision,
+            "overlay": empty,
+        }
+    normalized = structural["normalized"]
+    semantic_errors: list[dict[str, Any]] = []
+    if catalog is not None:
+        semantic_errors = validate_provider_overlay_document(
+            raw, catalog=catalog
+        )["fieldErrors"]
+    elif normalized.get("defaultModel") is not None:
+        # Without a base catalog, still validate a defaultModel that references
+        # an overlay-defined provider/model/effort.
+        dm = normalized["defaultModel"]
+        provider = normalized["providers"].get(str(dm.get("provider") or ""))
+        if provider is not None:
+            match = next(
+                (
+                    m
+                    for m in provider.get("models") or []
+                    if isinstance(m, dict) and m.get("id") == dm.get("model")
+                ),
+                None,
+            )
+            if match is None:
+                semantic_errors.append(
+                    _field_error(
+                        "defaultModel.model",
+                        "unknown_model",
+                        "unknown default model in overlay providers",
+                        allowed=[
+                            f"{dm.get('provider')}/{m.get('id')}"
+                            for m in provider.get("models") or []
+                            if isinstance(m, dict)
+                        ],
+                    )
+                )
+            else:
+                efforts = [str(e) for e in (match.get("efforts") or [])]
+                effort = dm.get("reasoningEffort")
+                if effort and efforts and str(effort) not in efforts:
+                    semantic_errors.append(
+                        _field_error(
+                            "defaultModel.reasoningEffort",
+                            "bad_effort",
+                            "unsupported reasoning effort for default model",
+                            allowed=efforts,
+                            suggestion=_suggest_name(str(effort), efforts),
+                        )
+                    )
+    if semantic_errors:
+        overlay = copy.deepcopy(normalized)
+        if any(str(e.get("path") or "").startswith("defaultModel") for e in semantic_errors):
+            overlay["defaultModel"] = None
+        return {
+            "exists": True,
+            "valid": False,
+            "errors": semantic_errors,
+            "revision": revision,
+            "overlay": overlay,
+        }
+    return {
+        "exists": True,
+        "valid": True,
+        "errors": [],
+        "revision": revision,
+        "overlay": normalized,
+    }
 
 
 def save_provider_overlay(
@@ -1023,7 +1902,7 @@ def upsert_overlay_provider(
     current = normalize_provider_overlay(overlay)
     providers = dict(current["providers"])
     pname = str(provider_id or "").strip()
-    providers[pname] = _normalize_overlay_provider(pname, config)
+    providers[pname] = config
     return normalize_provider_overlay(
         {
             "version": OVERLAY_VERSION,
@@ -1045,6 +1924,649 @@ def remove_overlay_provider(overlay: Any, provider_id: str) -> dict[str, Any]:
             "providers": providers,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Agent-facing schema, guide, and guided-error helpers
+# ---------------------------------------------------------------------------
+
+_SECRET_FIELD_HINT = (
+    "Use `apiKeyEnv` with the NAME of an environment variable "
+    "(e.g. OPENCODE_API_KEY); never store the key/header value itself."
+)
+
+MODEL_CONFIG_HINTS: dict[str, str] = {
+    "secret_field_forbidden": _SECRET_FIELD_HINT,
+    "invalid_api_key_env": (
+        "apiKeyEnv must be an environment variable NAME like MY_PROVIDER_API_KEY "
+        "(letters/digits/underscore, starting with a letter or underscore); omit apiKeyEnv for "
+        "keyless providers; never paste the key."
+    ),
+    "api_unsupported": (
+        "Only OpenAI-compatible chat completions is supported; omit api or set "
+        "openai-completions, and point baseURL at any OpenAI-compatible endpoint "
+        "(e.g. https://api.fireworks.ai/inference/v1 or https://bananaback.cloud.run/b/marin/v1)."
+    ),
+    "url_scheme": (
+        "baseURL must use https://host/... (http://localhost or http://127.0.0.1 is allowed "
+        "for local mocks only); no file:/javascript:/data: URLs."
+    ),
+    "url_credentials_or_query": (
+        "baseURL must not contain userinfo (user:pass@), a query string, or a fragment; "
+        "put credentials in an env var referenced by apiKeyEnv."
+    ),
+    "unknown_field": (
+        "Remove the field. Allowed provider fields: displayName, api, baseURL, apiKeyEnv, "
+        "reasoning, models. Allowed model fields: id, name, contextWindow, maxTokens, efforts. "
+        "Allowed defaultModel fields: provider, model, reasoningEffort."
+    ),
+    "invalid_id": (
+        "Provider id: letters/digits/._- starting with a letter/digit, max 64, no '..'. "
+        "Model id: 1..128 chars, no whitespace/control/NUL/':' (slashes allowed)."
+    ),
+    "duplicate_model_id": "Model ids must be unique within one provider; rename or remove the duplicate.",
+    "cap_exceeded": (
+        "Caps: at most 64 providers, 128 models per provider, 32 efforts per model, "
+        "128 KB request body; shorten or split the config."
+    ),
+    "missing_field": "Add the required field; see `python3 tools/sf.py swarm models schema --json` for examples.",
+    "invalid_type": (
+        "Use the expected JSON type (strings for names/env/ids, positive integers for "
+        "contextWindow/maxTokens, arrays for models/efforts); see `python3 tools/sf.py swarm models schema --json`."
+    ),
+    "invalid_value": "Use the expected value/type; see `python3 tools/sf.py swarm models schema --json`.",
+    "bad_action": (
+        "Use action `save` (full overlay replace), `upsert_provider` (one provider), "
+        "`delete_provider`, `reset`, or `validate`."
+    ),
+    "unknown_provider": (
+        "Run `python3 tools/sf.py swarm models list --json` and use an existing provider id "
+        "or add it with `set-provider` first."
+    ),
+    "unknown_model": (
+        "Run `python3 tools/sf.py swarm models list --json` and pick an existing provider/model "
+        "(add `:effort` only when the model lists that effort)."
+    ),
+    "bad_effort": (
+        "Pick an effort listed in that model's `efforts`, or omit `:effort`; "
+        "check `python3 tools/sf.py swarm models list --json`."
+    ),
+    "unknown_worker": (
+        "Run `GET /api/models` or `python3 tools/sf.py swarm models list --json` to see selectable "
+        "workers; use selector `all` for every non-killed worker."
+    ),
+    "conflict": (
+        "The overlay changed since you read it; GET /api/models (or `swarm models list --json`), "
+        "reapply your change, and retry with the new revision."
+    ),
+    "bad_selector": (
+        "Selector must be one worker name, a comma-separated list of worker names, or `all`."
+    ),
+    "invalid_spec": "Model spec must be `provider/model[:effort]` (example: my-provider/my-model:high).",
+    "invalid_json": "Send a valid JSON object (UTF-8) with Content-Type: application/json.",
+    "unsupported_media_type": "Set `Content-Type: application/json` on POST requests.",
+    "overlay_invalid": (
+        "The on-disk provider_models.json is invalid; fix it with `models apply`/`set-provider` "
+        "or `models reset` to remove the overlay."
+    ),
+    "providers_replaced": (
+        "Use `models set-provider` (or action upsert_provider) to modify one provider without "
+        "removing others; `save`/`apply` replaces the whole overlay provider map."
+    ),
+    "default_model_dropped": (
+        "Include defaultModel in the save body or use `models set-provider` to preserve it."
+    ),
+}
+
+
+def field_error_code(path: str, message: str = "") -> str:
+    """Best-effort stable error code from a validation path/message (for CLI/HTTP fieldErrors)."""
+    low_path = str(path or "").lower()
+    text = f"{path} {message}".lower()
+    if "unsupported provider api" in text or "api_unsupported" in text:
+        return "api_unsupported"
+    if (
+        "must be a string" in text
+        or "must be a json object" in text
+        or "must be an object" in text
+        or "efforts values must be" in text
+        or "efforts entries must be" in text
+        or "efforts must be" in text
+    ):
+        return "invalid_type"
+    if "apikeyenv" in low_path or "environment variable name" in text:
+        return "invalid_api_key_env"
+    if "baseurl" in low_path or "url" in low_path:
+        if (
+            "must not embed credentials" in text
+            or "must not include a query" in text
+            or "query string or fragment" in text
+            or "userinfo" in text
+            or "query" in text
+            or "fragment" in text
+        ):
+            return "url_credentials_or_query"
+        if "https" in text or "invalid url" in text or "single-line url" in text:
+            return "url_scheme"
+        if "port" in text:
+            return "url_scheme"
+    if any(
+        hint in text
+        for hint in (
+            "secret-bearing",
+            "secret",
+            "literal key",
+            "literal api",
+            "literal credential",
+            "not allowed; store only",
+        )
+    ) or any(
+        key in low_path for key in ("apikey", "api_key", "header", "authorization", "token", "password", "secret", "cookie")
+    ):
+        return "secret_field_forbidden"
+    if "duplicate model id" in text:
+        return "duplicate_model_id"
+    if "too many providers" in text or "too many models" in text or "too many efforts" in text:
+        return "cap_exceeded"
+    if "effort" in low_path:
+        return "bad_effort"
+    if "unsupported field" in text or "unsupported top-level field" in text or "unknown field" in text:
+        return "unknown_field"
+    if "unsupported reasoning effort" in text or "effort" in text and (
+        "not allowed" in text or "unsupported" in text or "must be strings" in text
+    ):
+        return "bad_effort"
+    if "unknown model" in text:
+        return "unknown_model"
+    if "unknown provider" in text or "unknown default model" in text:
+        return "unknown_provider"
+    if "unknown worker" in text or "worker" in text and "unknown" in text:
+        return "unknown_worker"
+    if "selector" in low_path or "selector" in text:
+        return "bad_selector"
+    if "action" in low_path or "action" in text:
+        return "bad_action"
+    if "model spec" in text or "invalid model spec" in text:
+        return "invalid_spec"
+    if "model id" in text:
+        return "invalid_id"
+    if "invalid provider" in text or "invalid provider name" in text or "model id" in text and (
+        "required" in text or "invalid" in text or "colon" in text or "duplicate" in text
+    ) or "id is required" in text or "provider id" in text and "invalid" in text:
+        return "invalid_id"
+    if "models must be" in text or "model entry" in text or "must be an object" in text:
+        return "invalid_type"
+    if "is required" in text or "must be" in text and "required" in text:
+        return "missing_field"
+    return "validation_error"
+
+
+def field_error_hint(path: str, message: str = "", code: str | None = None) -> str:
+    """Actionable hint for one validation error (never echoes the offending value)."""
+    resolved = code or field_error_code(path, message)
+    hint = MODEL_CONFIG_HINTS.get(resolved)
+    if hint is None:
+        hint = (
+            "Fix the field value and rerun; see `python3 tools/sf.py swarm models schema --json` "
+            "for field rules and valid examples."
+        )
+    # Path-specific refinements when the generic code is broad.
+    low_path = str(path).lower()
+    if low_path.endswith("baseurl") or ".baseurl" in low_path:
+        if resolved in {"url_scheme", "url_credentials_or_query"}:
+            hint = MODEL_CONFIG_HINTS["url_credentials_or_query"] + " " + MODEL_CONFIG_HINTS["url_scheme"]
+    if low_path.endswith("apikeyenv") or ".apikeyenv" in low_path:
+        hint = MODEL_CONFIG_HINTS["invalid_api_key_env"]
+    return hint
+
+
+def next_steps_for_error(code_or_message: str = "") -> list[str]:
+    """Short ordered next steps shown by CLI/HTTP guided errors."""
+    text = str(code_or_message or "").lower()
+    docs = "python3 tools/sf.py swarm models schema --json"
+    steps = [f"Inspect the schema and valid examples: `{docs}`."]
+    if any(k in text for k in ("unknown model", "unknown_model", "bad_effort", "effort", "unknown provider", "unknown_provider")):
+        steps.insert(
+            0,
+            "List existing providers/models and efforts: `python3 tools/sf.py swarm models list --json`.",
+        )
+    elif "unknown worker" in text or "unknown_worker" in text or "selector" in text:
+        steps.insert(
+            0,
+            "List selectable workers via `GET /api/models` (workers[]) or `python3 tools/sf.py swarm models list --json`.",
+        )
+    elif any(k in text for k in ("secret", "apikeyenv", "api_key_env")):
+        steps.insert(
+            0,
+            "Put the credential in an environment variable and reference its NAME with apiKeyEnv.",
+        )
+    elif any(k in text for k in ("conflict", "revision")):
+        steps.insert(
+            0,
+            "Read the current overlay/revision (`python3 tools/sf.py swarm models list --json`) and reapply.",
+        )
+    elif any(k in text for k in ("overlay", "invalid json", "malformed")):
+        steps.insert(
+            0,
+            "Repair the overlay with `python3 tools/sf.py swarm models apply --file cfg.json` or `models reset`.",
+        )
+    steps.append("Validate before writing: `python3 tools/sf.py swarm models validate --file cfg.json --json`.")
+    return steps
+
+
+def model_config_schema() -> dict[str, Any]:
+    """Self-describing schema/rules/examples for agent-facing provider/model config."""
+    valid_examples = [
+        {
+            "version": 1,
+            "providers": {
+                "my-provider": {
+                    "displayName": "My Provider",
+                    "api": "openai-completions",
+                    "baseURL": "https://api.example.com/v1",
+                    "apiKeyEnv": "MY_PROVIDER_API_KEY",
+                    "reasoning": "low",
+                    "models": [
+                        {
+                            "id": "my-model",
+                            "name": "My Model",
+                            "contextWindow": 128000,
+                            "maxTokens": 32000,
+                            "efforts": ["low", "high"],
+                        }
+                    ],
+                }
+            },
+            "defaultModel": {
+                "provider": "my-provider",
+                "model": "my-model",
+                "reasoningEffort": "high",
+            },
+        },
+        {
+            "version": 1,
+            "providers": {
+                "local-mock": {
+                    "displayName": "Local Mock",
+                    "api": "openai-completions",
+                    "baseURL": "http://127.0.0.1:8000/v1",
+                    "apiKeyEnv": "LOCAL_MOCK_API_KEY",
+                    "models": [
+                        {"id": "mock-model", "name": "Mock Model", "contextWindow": 65536, "maxTokens": 8192}
+                    ],
+                }
+            },
+            "defaultModel": None,
+        },
+        {
+            "version": 1,
+            "providers": {
+                "namespaced": {
+                    "displayName": "Namespaced Models",
+                    "api": "openai-completions",
+                    "baseURL": "https://models.example.org/v1",
+                    "apiKeyEnv": "NAMESPACED_API_KEY",
+                    "models": [
+                        {
+                            "id": "org/model-a",
+                            "name": "Model A",
+                            "contextWindow": 200000,
+                            "maxTokens": 16384,
+                            "efforts": ["off", "low", "high"],
+                        },
+                        {
+                            "id": "org/model-b",
+                            "name": "Model B",
+                            "contextWindow": 200000,
+                            "maxTokens": 16384,
+                            "efforts": ["low"],
+                        },
+                    ],
+                }
+            },
+            "defaultModel": {"provider": "namespaced", "model": "org/model-a"},
+        },
+        {
+            "version": 1,
+            "providers": {
+                "second-provider": {
+                    "displayName": "Second Provider",
+                    "api": "openai-completions",
+                    "baseURL": "https://second.example.net/v1",
+                    "apiKeyEnv": "SECOND_PROVIDER_API_KEY",
+                    "reasoning": "high",
+                    "models": [
+                        {
+                            "id": "second-model",
+                            "name": "Second Model",
+                            "contextWindow": 512000,
+                            "maxTokens": 64000,
+                            "efforts": ["low", "high"],
+                        }
+                    ],
+                }
+            },
+            "defaultModel": None,
+        },
+    ]
+    invalid_examples = [
+        {
+            "description": "Literal API key instead of apiKeyEnv reference",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "apiKey": "literal-key-not-allowed",
+                        "models": [{"id": "m"}],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["secret_field_forbidden"],
+        },
+        {
+            "description": "apiKeyEnv holds a literal key instead of an env var NAME",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "apiKeyEnv": "not-an-env-name",
+                        "models": [{"id": "m"}],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["invalid_api_key_env"],
+        },
+        {
+            "description": "baseURL with embedded credentials or query",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "baseURL": "https://user:pass@example.com/v1?foo=bar",
+                        "models": [{"id": "m"}],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["url_credentials_or_query", "url_scheme"],
+        },
+        {
+            "description": "Model id contains a colon (ambiguous in provider/model[:effort])",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "models": [{"id": "bad:model"}],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["invalid_id"],
+        },
+        {
+            "description": "Unknown/secret-looking provider field",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "headers": {"Authorization": "literal-header-not-allowed"},
+                        "models": [{"id": "m"}],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["secret_field_forbidden"],
+        },
+        {
+            "description": "Empty models list",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "models": [],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["invalid_value", "invalid_type", "cap_exceeded"],
+        },
+        {
+            "description": "Unsupported provider api value (only openai-completions is supported)",
+            "payload": {
+                "version": 1,
+                "providers": {
+                    "p": {
+                        "api": "unsupported-api",
+                        "models": [{"id": "m"}],
+                    }
+                },
+            },
+            "expectedErrorCodes": ["api_unsupported"],
+        },
+    ]
+    return {
+        "schemaVersion": 1,
+        "docs": "python3 tools/sf.py swarm models schema --json",
+        "summary": (
+            "Provider/model overlay config API: validate with `models validate` (or POST /api/models/validate) "
+            "then apply atomically with `models apply`/`set-provider` (or POST /api/models/config). "
+            "No secret values are accepted; reference credentials only by env var NAME in apiKeyEnv."
+        ),
+        "limits": dict(OVERLAY_LIMITS),
+        "fields": {
+            "provider": {
+                "allowedKeys": list(PROVIDER_ALLOWED_FIELDS),
+                "required": ["models"],
+                "descriptions": {
+                    "displayName": "Human-friendly label shown in the UI/GET catalog.",
+                    "api": "Wire protocol; one of apiValues (defaults to openai-completions for new providers).",
+                    "baseURL": URL_RULE,
+                    "apiKeyEnv": "Environment variable NAME holding the API key; never the key value.",
+                    "reasoning": "Default reasoning effort label (e.g. low/high).",
+                    "models": "Non-empty list of model objects (max 128).",
+                },
+                "rules": {
+                    "id": {
+                        "pattern": PROVIDER_ID_PATTERN,
+                        "maxLength": 64,
+                        "note": "Provider map key; no '/', ':', whitespace, control, or '..'.",
+                        "example": "my-provider",
+                    },
+                    "displayName": {"maxLength": 120, "singleLine": True, "example": "My Provider"},
+                    "api": {
+                        "allowed": list(KNOWN_PROVIDER_APIS),
+                        "defaultForNewProviders": "openai-completions",
+                        "note": "Must be `openai-completions`; omitted defaults to it; any other value is rejected with `api_unsupported`.",
+                    },
+                    "baseURL": {"rule": URL_RULE, "example": "https://api.example.com/v1"},
+                    "apiKeyEnv": {
+                        "pattern": API_KEY_ENV_PATTERN,
+                        "maxLength": 128,
+                        "example": "MY_PROVIDER_API_KEY",
+                    },
+                    "reasoning": {"maxLength": 32, "example": "low"},
+                    "models": {"minItems": 1, "maxItems": 128},
+                },
+            },
+            "model": {
+                "allowedKeys": list(MODEL_ALLOWED_FIELDS),
+                "required": ["id"],
+                "descriptions": {
+                    "id": "Model id sent to the provider; unique within the provider; no ':'/whitespace.",
+                    "name": "Display name (defaults to id).",
+                    "contextWindow": "Positive integer token context window (<= 1e9).",
+                    "maxTokens": "Positive integer max output tokens (<= 1e9).",
+                    "efforts": "Optional ordered list of allowed reasoning efforts (max 32; unique strings).",
+                },
+                "rules": {
+                    "id": {"rule": MODEL_ID_RULE, "maxLength": 128, "example": "my-model"},
+                    "name": {"maxLength": 120, "singleLine": True, "example": "My Model"},
+                    "contextWindow": {"type": "positive integer", "max": 10**9, "example": 128000},
+                    "maxTokens": {"type": "positive integer", "max": 10**9, "example": 32000},
+                    "efforts": {
+                        "type": "array of strings",
+                        "maxItems": 32,
+                        "itemMaxLength": 32,
+                        "unique": True,
+                        "example": ["low", "high"],
+                        "note": "reasoningEfforts is accepted as an input alias and normalized to efforts.",
+                    },
+                },
+            },
+            "defaultModel": {
+                "allowedKeys": ["provider", "model", "reasoningEffort"],
+                "required": ["provider", "model"],
+                "rules": {
+                    "provider": {"note": "Must exist in merged catalog (profile + overlay)."},
+                    "model": {"note": "Must exist under provider in merged catalog."},
+                    "reasoningEffort": {
+                        "note": "When the model lists efforts, this value must be one of them."
+                    },
+                },
+            },
+        },
+        "actions": {
+            "save": {
+                "required": ["action", "providers"],
+                "optional": ["defaultModel"],
+                "description": "Full replace of overlay providers/defaultModel; omitted providers are removed from overlay (reverting to profile base or deleting custom providers).",
+                "example": {
+                    "action": "save",
+                    "providers": valid_examples[0]["providers"],
+                    "defaultModel": valid_examples[0]["defaultModel"],
+                },
+            },
+            "upsert_provider": {
+                "required": ["action", "provider", "config"],
+                "description": "Read-modify-write one overlay provider while preserving other overlay providers and defaultModel.",
+                "example": {
+                    "action": "upsert_provider",
+                    "provider": "my-provider",
+                    "config": valid_examples[0]["providers"]["my-provider"],
+                },
+            },
+            "delete_provider": {
+                "required": ["action", "provider"],
+                "description": "Remove one overlay provider (reverts to profile base or removes custom provider); no file is created if none exists.",
+                "example": {"action": "delete_provider", "provider": "my-provider"},
+            },
+            "reset": {
+                "required": ["action"],
+                "description": "Remove the overlay file entirely; profile catalog remains unchanged.",
+                "example": {"action": "reset"},
+            },
+            "validate": {
+                "required": ["providers"],
+                "optional": ["version", "defaultModel"],
+                "description": "Dry-run validation of a full overlay document; never creates or mutates the overlay.",
+                "example": valid_examples[0],
+            },
+        },
+        "switch": {
+            "selectorGrammar": "worker name | comma-separated worker names | all | *",
+            "modelSpec": "provider/model[:effort]",
+            "example": {"selector": "all", "model": "my-provider/my-model:high"},
+            "rules": [
+                "provider/model must exist in the merged catalog (profile + overlay).",
+                "When the model lists efforts, :effort must be one of them (omit to use provider/model default).",
+                "`all` selects every non-killed worker and rejects when none exist; killed/unknown workers are rejected.",
+                "Switching writes worker model patches only: no board post, no wake/spawn, no runner backend change.",
+            ],
+        },
+        "apiValues": list(KNOWN_PROVIDER_APIS),
+        "warningsLegend": {
+            "api_key_env_unset": "Overlay provider apiKeyEnv NAME is not set in the watcher environment; set it before switching workers.",
+            "api_unsupported": "Provider `api` must be `openai-completions`; other protocols are not supported.",
+            "overwriting_profile_provider": "Overlay provider overrides fields/models of an existing profile provider.",
+            "unused_overlay_provider": "Overlay provider has no models or is not referenced by workers/defaultModel.",
+            "defaultmodel_effort_not_allowed": "Overlay defaultModel reasoningEffort is not listed in that model's efforts.",
+            "worker_busy_next_turn": "Worker is currently working; the model switch takes effect on its next turn.",
+        },
+        "examples": {
+            "valid": valid_examples,
+            "invalid": invalid_examples,
+        },
+        "commonErrors": [
+            {"code": code, "message": code.replace("_", " "), "hint": hint}
+            for code, hint in MODEL_CONFIG_HINTS.items()
+        ],
+        "cli": {
+            "list": "python3 tools/sf.py swarm models list --json",
+            "schema": "python3 tools/sf.py swarm models schema --json",
+            "guide": "python3 tools/sf.py swarm models guide",
+            "validate": "python3 tools/sf.py swarm models validate --file cfg.json --json",
+            "apply": "python3 tools/sf.py swarm models apply --file cfg.json --json",
+            "set_provider": "python3 tools/sf.py swarm models set-provider my-provider --file provider.json --json",
+            "delete_provider": "python3 tools/sf.py swarm models delete-provider my-provider --json",
+            "reset": "python3 tools/sf.py swarm models reset --json",
+            "switch": "python3 tools/sf.py swarm models switch --selector all --model my-provider/my-model:high --json",
+            "docs": "python3 tools/sf.py swarm models schema --json",
+            "exitCodes": {"0": "ok", "2": "validation error", "3": "revision conflict", "1": "runtime error"},
+        },
+        "http": {
+            "list": "GET /api/models",
+            "schema": "GET /api/models/schema",
+            "validate": "POST /api/models/validate",
+            "config": "POST /api/models/config",
+            "switch": "POST /api/models/switch",
+            "headers": {
+                "contentType": "application/json required on POST (415 otherwise)",
+                "revision": "Optional If-Match / X-Overlay-Revision on write actions; stale revision -> 409",
+            },
+        },
+        "errorContract": {
+            "httpStatus": 400,
+            "cliExitCode": 2,
+            "shape": {
+                "ok": False,
+                "error": "summary string",
+                "fieldErrors": [{"path": "providers.p.baseURL", "message": "...", "hint": "..."}],
+                "nextSteps": ["..."],
+                "docs": ["python3 tools/sf.py swarm models schema"],
+            },
+            "note": "Validation errors never echo rejected secret values.",
+        },
+    }
+
+
+def model_config_guide() -> str:
+    """Short plain-text guide for agents using the provider/model config CLI/API."""
+    return """Providers & Models config guide (agents)
+
+1) Discover what exists and the exact rules:
+   python3 tools/sf.py swarm models list --json
+   python3 tools/sf.py swarm models schema --json
+
+2) Add or edit one provider safely (read-modify-write, preserves other providers):
+   python3 tools/sf.py swarm models set-provider my-provider --file provider.json --json
+   provider.json is just the provider object:
+   {"displayName":"My Provider","api":"openai-completions",
+    "baseURL":"https://api.example.com/v1","apiKeyEnv":"MY_PROVIDER_API_KEY",
+    "models":[{"id":"my-model","name":"My Model","contextWindow":128000,
+               "maxTokens":32000,"efforts":["low","high"]}]}
+
+3) Validate any change before writing (never mutates):
+   python3 tools/sf.py swarm models validate --file overlay.json --json
+   CLI exits: 0 ok, 2 validation error, 3 revision conflict, 1 runtime error.
+
+4) Full overlay replace (overwrites the whole providers/defaultModel map):
+   python3 tools/sf.py swarm models apply --file overlay.json --json
+   Prefer set-provider for single-provider edits; use --dry-run to preview.
+
+5) Remove/reset:
+   python3 tools/sf.py swarm models delete-provider my-provider --json
+   python3 tools/sf.py swarm models reset --json
+
+6) Switch worker model (validated; no wake/spawn; takes effect next turn):
+   python3 tools/sf.py swarm models switch --selector all --model my-provider/my-model:high --json
+
+Rules that prevent silent bad configs:
+- Never store API keys/headers; use apiKeyEnv with the NAME of an env var (e.g. MY_PROVIDER_API_KEY).
+- baseURL must be https:// (http://localhost or http://127.0.0.1 only for local mocks), no userinfo/query/fragment.
+- Provider id: letters/digits/._- (max 64, no '..'). Model id: 1..128 chars, no ':'/whitespace.
+- models must be non-empty; ids unique per provider; caps: 64 providers, 128 models/provider, 128 KB body.
+- Errors return fieldErrors[{path,message,hint}] + nextSteps; fix the hinted field and rerun validate.
+- HTTP equivalents: GET /api/models, GET /api/models/schema, POST /api/models/validate,
+  POST /api/models/config (actions save|upsert_provider|delete_provider|reset), POST /api/models/switch.
+- Malformed on-disk overlays are surfaced (overlay.valid=false/errors) and fall back to profile defaults;
+  repair with apply/set-provider or reset.
+"""
 
 
 def _dsh_provider_from_overlay(

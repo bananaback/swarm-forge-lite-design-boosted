@@ -17,17 +17,26 @@ if str(TOOLS) not in sys.path:
 
 from swarm.manager import SwarmManager
 from swarm.models import (
+    MODEL_CONFIG_HINTS,
     discover_models,
     dump_yaml,
+    field_error_code,
+    field_error_hint,
+    inspect_provider_overlay,
     load_provider_overlay,
     merge_overlay_catalog,
+    model_config_guide,
+    model_config_schema,
+    next_steps_for_error,
     normalize_provider_overlay,
     parse_cordis_yaml,
     provider_overlay_path,
+    provider_overlay_revision,
     public_models_view,
     remove_overlay_provider,
     save_provider_overlay,
     upsert_overlay_provider,
+    validate_provider_overlay_document,
     write_model_patch,
 )
 from swarm.store import SwarmStore
@@ -489,3 +498,304 @@ def test_overlay_default_model_effort_must_match_model_efforts(tmp_path: Path):
     merged_valid = merge_overlay_catalog(base_catalog, valid)
     assert merged_valid["defaultModel"]["spec"] == "custom/c1:high"
     assert merged_valid["defaultModel"]["profile"] == "overlay"
+
+
+def test_model_config_schema_guide_hints_and_inspect(tmp_path: Path):
+    schema = model_config_schema()
+    for key in (
+        "schemaVersion",
+        "docs",
+        "limits",
+        "fields",
+        "actions",
+        "switch",
+        "apiValues",
+        "warningsLegend",
+        "examples",
+        "commonErrors",
+        "cli",
+        "http",
+        "errorContract",
+    ):
+        assert key in schema
+    assert schema["limits"]["providersMax"] == 64
+    assert schema["limits"]["modelsPerProviderMax"] == 128
+    assert schema["limits"]["bodyMaxBytes"] == 131072
+    assert "openai-completions" in schema["apiValues"]
+    assert set(schema["actions"]) == {
+        "save",
+        "upsert_provider",
+        "delete_provider",
+        "reset",
+        "validate",
+    }
+    assert schema["examples"]["valid"]
+    for example in schema["examples"]["valid"]:
+        normalized = normalize_provider_overlay(example)
+        assert normalized["providers"]
+        # Round-trip through save/load on a temp board.
+        save_provider_overlay(example, board_home=tmp_path / "schema-board")
+        assert load_provider_overlay(board_home=tmp_path / "schema-board", strict=True) == normalized
+    for example in schema["examples"]["invalid"]:
+        with pytest.raises(ValueError):
+            normalize_provider_overlay(example["payload"])
+    # Schema/guide never embed credential-shaped sample strings.
+    text = json.dumps(schema) + model_config_guide()
+    for pattern in ("sk-", "Bearer "):
+        assert pattern not in text
+    assert "models schema --json" in schema["docs"]
+    assert "set-provider" in model_config_guide()
+    assert "fieldErrors" in model_config_guide()
+
+    # Stable error-code mapping + actionable hints (no value echo).
+    assert field_error_code("providers.p.apiKey", "secret-bearing field not allowed") == "secret_field_forbidden"
+    assert field_error_code("providers.p.apiKeyEnv", "must be an environment variable NAME (letters/digits/_), not a literal key") == "invalid_api_key_env"
+    assert field_error_code("providers.p.baseURL", "must not embed credentials; use apiKeyEnv") == "url_credentials_or_query"
+    assert field_error_code("providers.p.baseURL", "must use https:// (http://localhost or http://127.0.0.1 allowed for local mocks)") == "url_scheme"
+    assert field_error_code("providers.p.baseURL", "must not include query string or fragment") == "url_credentials_or_query"
+    assert field_error_code("providers.p.unknown", "unsupported field") == "unknown_field"
+    assert field_error_code("providers.p.models[0].id", "id is required (1-128 chars, no whitespace/control/colon)") == "invalid_id"
+    assert field_error_code("providers.p.models[0].id", "model id must not contain ':'") == "invalid_id"
+    assert field_error_code("providers.p.models[0].id", "duplicate model id") == "duplicate_model_id"
+    assert field_error_code("providers", "too many providers (max 64)") == "cap_exceeded"
+    assert field_error_code("providers.p.models[0].efforts", "too many efforts (max 32)") == "cap_exceeded"
+    assert field_error_code("providers.p.models[0].efforts", "effort must be a non-empty string <=32 chars") == "bad_effort"
+    assert field_error_code("model", "unknown model: p/m") == "unknown_model"
+    assert field_error_code("defaultModel.model", "unknown default model in merged catalog") == "unknown_provider"
+    assert field_error_code("model", "unsupported reasoning effort for model") == "bad_effort"
+    assert field_error_code("selector", 'Unknown worker "x"') == "unknown_worker"
+    assert field_error_code("selector", "selector is required") == "bad_selector"
+    assert field_error_code("action", "action must be save, delete_provider, or reset") == "bad_action"
+    assert field_error_code("model", "invalid model spec (expected provider/model[:effort])") == "invalid_spec"
+
+    hint = field_error_hint("providers.p.apiKey", "secret-bearing field not allowed")
+    assert "apiKeyEnv" in hint and "never store the key" in hint.lower()
+    hint_env = field_error_hint("providers.p.apiKeyEnv", "must be an environment variable NAME")
+    assert "MY_PROVIDER_API_KEY" in hint_env
+    hint_url = field_error_hint("providers.p.baseURL", "must not embed credentials; use apiKeyEnv")
+    assert "https://" in hint_url and "query" in hint_url
+    assert "allowed provider fields" in MODEL_CONFIG_HINTS["unknown_field"].lower()
+    unknown_hint = field_error_hint("providers.p.whatever", "unsupported field")
+    assert "displayName" in unknown_hint and "efforts" in unknown_hint
+    steps = next_steps_for_error("unknown model")
+    assert any("models list --json" in step for step in steps)
+    assert any("validate --file" in step for step in steps)
+
+    # Inspect/revision surface malformed overlays without mutating anything.
+    board = tmp_path / "inspect-board"
+    inspected = inspect_provider_overlay(board_home=board)
+    assert inspected == {
+        "exists": False,
+        "valid": True,
+        "errors": [],
+        "revision": provider_overlay_revision(board_home=board),
+        "overlay": {"version": 1, "defaultModel": None, "providers": {}},
+    }
+    rev_empty = inspected["revision"]
+    board.mkdir()
+    (board / "provider_models.json").write_text("{broken", encoding="utf-8")
+    bad = inspect_provider_overlay(board_home=board)
+    assert bad["exists"] is True and bad["valid"] is False and bad["errors"]
+    assert bad["overlay"]["providers"] == {}
+    assert bad["revision"] != rev_empty
+    save_provider_overlay({"providers": {"custom": _custom_provider()}}, board_home=board)
+    good = inspect_provider_overlay(board_home=board)
+    assert good["valid"] is True and "custom" in good["overlay"]["providers"]
+    assert good["revision"] != bad["revision"]
+    assert provider_overlay_revision(board_home=board) == good["revision"]
+
+
+def test_shared_strict_validator_api_types_efforts_and_catalog_checks():
+    # Omitted api defaults to openai-completions; only that protocol is accepted.
+    ok = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m"}]}}}
+    )
+    assert ok["ok"] is True
+    assert ok["normalized"]["providers"]["p"]["api"] == "openai-completions"
+
+    for bad_api in (
+        "chat-completions",
+        "openai-responses",
+        "anthropic-messages",
+        "google-generative-ai",
+        "made-up-protocol",
+    ):
+        res = validate_provider_overlay_document(
+            {"providers": {"p": {"api": bad_api, "models": [{"id": "m"}]}}}
+        )
+        assert res["ok"] is False
+        err = res["fieldErrors"][0]
+        assert err["path"] == "providers.p.api"
+        assert err["code"] == "api_unsupported"
+        assert err["allowed"] == ["openai-completions"]
+        assert err["suggestion"] == "openai-completions"
+        assert "openai-completions" in err["hint"]
+        assert bad_api not in json.dumps(res)
+
+    # Strict types: no str()/bool coercion for string fields.
+    type_cases = [
+        ({"providers": {"p": {"displayName": 123, "models": [{"id": "m"}]}}}, "providers.p.displayName"),
+        ({"providers": {"p": {"api": 42, "models": [{"id": "m"}]}}}, "providers.p.api"),
+        ({"providers": {"p": {"baseURL": 42, "models": [{"id": "m"}]}}}, "providers.p.baseURL"),
+        ({"providers": {"p": {"apiKeyEnv": 42, "models": [{"id": "m"}]}}}, "providers.p.apiKeyEnv"),
+        ({"providers": {"p": {"reasoning": True, "models": [{"id": "m"}]}}}, "providers.p.reasoning"),
+        ({"providers": {"p": {"models": [{"id": "m", "name": 123}]}}}, "providers.p.models[0].name"),
+        ({"providers": {"p": {"models": [{"id": 123}]}}}, "providers.p.models[0].id"),
+        ({"providers": {"p": {"models": [{"id": "m"}]}}, "defaultModel": {"provider": 1, "model": "m"}}, "defaultModel.provider"),
+        ({"providers": {"p": {"models": [{"id": "m"}]}}, "defaultModel": {"provider": "p", "model": 1}}, "defaultModel.model"),
+        ({"providers": {"p": {"models": [{"id": "m", "efforts": ["low"]}]}}, "defaultModel": {"provider": "p", "model": "m", "reasoningEffort": 42}}, "defaultModel.reasoningEffort"),
+    ]
+    for payload, path in type_cases:
+        res = validate_provider_overlay_document(payload)
+        assert res["ok"] is False, payload
+        err = next(e for e in res["fieldErrors"] if e["path"] == path)
+        assert err["code"] == "invalid_type", (path, err)
+        assert "must be a string" in err["message"]
+
+    # Empty/literal apiKeyEnv rejected; efforts dict values must be str/null.
+    empty_env = validate_provider_overlay_document(
+        {"providers": {"p": {"apiKeyEnv": "", "models": [{"id": "m"}]}}}
+    )
+    assert empty_env["fieldErrors"][0]["code"] == "invalid_api_key_env"
+    assert "omit apiKeyEnv" in empty_env["fieldErrors"][0]["hint"]
+    bad_efforts = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m", "efforts": {"low": {"x": 1}}}]}}}
+    )
+    assert bad_efforts["fieldErrors"][0]["code"] == "invalid_type"
+    list_efforts = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m", "efforts": [1, "low"]}]}}}
+    )
+    assert list_efforts["fieldErrors"][0]["code"] == "invalid_type"
+    good_efforts = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m", "efforts": {"off": None, "low": "low"}}]}}}
+    )
+    assert good_efforts["ok"] is True
+    assert good_efforts["normalized"]["providers"]["p"]["models"][0]["efforts"] == ["off", "low"]
+
+    # Unknown fields list allowed values + did-you-mean suggestions.
+    typo = validate_provider_overlay_document(
+        {"providers": {"p": {"baseUrl": "https://x.example/v1", "models": [{"id": "m", "context_window": 10}]}}}
+    )
+    assert typo["ok"] is False
+    by_path = {e["path"]: e for e in typo["fieldErrors"]}
+    assert by_path["providers.p.baseUrl"]["code"] == "unknown_field"
+    assert "baseURL" in by_path["providers.p.baseUrl"]["allowed"]
+    assert by_path["providers.p.baseUrl"]["suggestion"] == "baseURL"
+    assert by_path["providers.p.models[0].context_window"]["suggestion"] == "contextWindow"
+
+    # Duplicate model ids + provider/model caps.
+    dup = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m"}, {"id": "m"}]}}}
+    )
+    assert dup["fieldErrors"][0]["code"] == "duplicate_model_id"
+    many = {"providers": {f"p{i}": {"models": [{"id": "m"}]} for i in range(65)}}
+    cap = validate_provider_overlay_document(many)
+    assert cap["fieldErrors"][0]["code"] == "cap_exceeded"
+
+    # Catalog checks for defaultModel provider/model/effort.
+    catalog = {
+        "models": [
+            {"provider": "p", "model": "m", "efforts": ["low", "high"]},
+            {"provider": "other", "model": "m2", "efforts": []},
+        ]
+    }
+    unknown_provider = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m"}]}}, "defaultModel": {"provider": "nope", "model": "m"}},
+        catalog=catalog,
+    )
+    assert unknown_provider["fieldErrors"][0]["code"] == "unknown_provider"
+    assert "p" in unknown_provider["fieldErrors"][0]["allowed"]
+    unknown_model = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m"}]}}, "defaultModel": {"provider": "p", "model": "nope"}},
+        catalog=catalog,
+    )
+    assert unknown_model["fieldErrors"][0]["code"] == "unknown_model"
+    assert "p/m" in unknown_model["fieldErrors"][0]["allowed"]
+    bad_effort = validate_provider_overlay_document(
+        {"providers": {"p": {"models": [{"id": "m"}]}}, "defaultModel": {"provider": "p", "model": "m", "reasoningEffort": "xhigh"}},
+        catalog=catalog,
+    )
+    assert bad_effort["fieldErrors"][0]["code"] == "bad_effort"
+    assert bad_effort["fieldErrors"][0]["allowed"] == ["low", "high"]
+
+    # Warnings are non-blocking and name-only.
+    warned = validate_provider_overlay_document(
+        {"providers": {"p": {"apiKeyEnv": "UNSET_PROVIDER_KEY", "models": [{"id": "m"}]}}},
+        env={},
+    )
+    assert warned["ok"] is True
+    assert warned["warnings"][0]["code"] == "api_key_env_unset"
+    assert "UNSET_PROVIDER_KEY" in warned["warnings"][0]["message"]
+    assert "sk-" not in json.dumps(warned)
+
+
+def test_inspect_overlay_semantic_default_model_validation(tmp_path: Path):
+    board = tmp_path / "semantic-board"
+    board.mkdir()
+    overlay_path = board / "provider_models.json"
+    overlay_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "defaultModel": {"provider": "ghost", "model": "nope"},
+                "providers": {
+                    "p1": {
+                        "displayName": "P1",
+                        "api": "openai-completions",
+                        "baseURL": "https://p1.example/v1",
+                        "models": [{"id": "m1", "efforts": ["low", "high"]}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalog = {
+        "models": [
+            {"provider": "p1", "model": "m1", "efforts": ["low", "high"]},
+            {"provider": "base", "model": "bm", "efforts": ["low"]},
+        ]
+    }
+    res = inspect_provider_overlay(board_home=board, catalog=catalog)
+    assert res["valid"] is False
+    assert res["errors"][0]["code"] == "unknown_provider"
+    assert res["overlay"]["defaultModel"] is None
+    assert "p1" in res["overlay"]["providers"]
+
+    # Bad effort against catalog model.
+    overlay_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "defaultModel": {"provider": "p1", "model": "m1", "reasoningEffort": "extreme"},
+                "providers": {"p1": {"models": [{"id": "m1", "efforts": ["low", "high"]}]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_effort = inspect_provider_overlay(board_home=board, catalog=catalog)
+    assert bad_effort["valid"] is False
+    assert bad_effort["errors"][0]["code"] == "bad_effort"
+    assert bad_effort["errors"][0]["allowed"] == ["low", "high"]
+    assert bad_effort["overlay"]["defaultModel"] is None
+
+    # Without a base catalog, overlay-defined defaultModel is still checked.
+    no_catalog = inspect_provider_overlay(board_home=board)
+    assert no_catalog["valid"] is False
+    assert no_catalog["errors"][0]["code"] == "bad_effort"
+
+    # Valid overlay reports valid true and keeps defaultModel.
+    overlay_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "defaultModel": {"provider": "p1", "model": "m1", "reasoningEffort": "high"},
+                "providers": {"p1": {"models": [{"id": "m1", "efforts": ["low", "high"]}]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    good = inspect_provider_overlay(board_home=board, catalog=catalog)
+    assert good["valid"] is True
+    assert good["errors"] == []
+    assert good["overlay"]["defaultModel"]["reasoningEffort"] == "high"

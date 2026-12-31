@@ -10,13 +10,6 @@ import type {
   WorkerInfo,
 } from "../../src/types";
 
-/** Measure elapsed wall-clock milliseconds for a synchronous function. */
-export function measureMs(fn: () => void, iterations = 1): number {
-  const start = performance.now();
-  for (let i = 0; i < iterations; i += 1) fn();
-  return (performance.now() - start) / iterations;
-}
-
 export function makePost(seq: number, overrides: Partial<Post> = {}): Post {
   return {
     seq,

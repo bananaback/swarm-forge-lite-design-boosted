@@ -154,7 +154,7 @@ def test_sidecar_env_override_and_sanitized_session_id(tmp_path: Path, monkeypat
 
 
 def test_newer_sidecar_wins_and_falls_back_to_log(tmp_path: Path, monkeypatch) -> None:
-    for key in ("DSH_RUNNER_STATS_DIR", "SWARM_NATIVE_STATS_DIR", "DSH_NATIVE_STATS_DIR"):
+    for key in ("DSH_RUNNER_STATS_DIR",):
         monkeypatch.delenv(key, raising=False)
     dsh_home = tmp_path / "dsh"
     session_id = "session-both"
