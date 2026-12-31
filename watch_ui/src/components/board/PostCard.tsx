@@ -61,6 +61,7 @@ function stripCodeAndUrls(text: string): string {
 const LINE_PREFIX = /^(?:\s*(?:[>#*+\-]+|\d+[.)])\s*)*\s*/;
 const LEADING_MENTION = /^@#?[A-Za-z0-9][A-Za-z0-9_-]*/;
 const LEADING_SEPARATOR = /^[\s,;&/:]+/;
+const LEADING_STATUS = /^(?:\[(?:done|blocked|error|verified|standby|room-update)\]\s*)+/i;
 
 /**
  * Classify a post for operator highlights (#1843):
@@ -97,7 +98,7 @@ export function operatorPostHighlight(
       }
       const token = LEADING_MENTION.exec(lead);
       if (!token) break;
-      lead = lead.slice(token[0].length).replace(LEADING_SEPARATOR, "");
+      lead = lead.slice(token[0].length).replace(LEADING_SEPARATOR, "").replace(LEADING_STATUS, "").replace(LEADING_SEPARATOR, "");
     }
   }
   return null;

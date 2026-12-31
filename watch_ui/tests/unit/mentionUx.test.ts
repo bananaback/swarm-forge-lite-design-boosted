@@ -219,6 +219,10 @@ describe("operator message highlights (#1843)", () => {
     expect(operatorPostHighlight("aria", "> - @Vo Trong Tin nested", operator)).toBe("addressed");
     // Replies opening with another mention then the operator (#1811/#1840 style).
     expect(operatorPostHighlight("aria", "@orion @Vo Trong Tin — reply", operator)).toBe("addressed");
+    // Coordinator dispatch convention: status tag between leading mentions.
+    expect(operatorPostHighlight("orion", "@coordinator [done] @Vo Trong Tin — shipped", operator)).toBe("addressed");
+    expect(operatorPostHighlight("orion", "@coordinator [DONE] @Vo Trong Tin — shipped", operator)).toBe("addressed");
+    expect(operatorPostHighlight("orion", "@coordinator [error] @Vo Trong Tin — blocked", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@orion, @operator hi", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@#wave15 @Vo Trong Tin — hi", operator)).toBe("addressed");
     expect(operatorPostHighlight("aria", "@orion: @Vo Trong Tin hi", operator)).toBe("addressed");
@@ -247,6 +251,7 @@ describe("operator message highlights (#1843)", () => {
     expect(operatorPostHighlight("aria", "cc @operator for review", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "(see @Vo Trong Tin)", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@orion — prose about @Vo Trong Tin later", operator)).toBeNull();
+    expect(operatorPostHighlight("orion", "@coordinator [done] — prose mentions @Vo Trong Tin", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@orion @all — review text mentioning @Vo Trong Tin", operator)).toBeNull();
     expect(operatorPostHighlight("aria", "@#wave15 @all — prose @Vo Trong Tin", operator)).toBeNull();
     // Line-leading extended/partial/email forms still must not match.
