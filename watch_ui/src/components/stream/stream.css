@@ -157,6 +157,30 @@
   background: var(--inset, #0c0c0e);
 }
 
+.ev.reasoning_delta {
+  background: var(--inset, #0c0c0e);
+  border-left-color: #a78bfa;
+}
+.ev.reasoning_delta .ev-kind {
+  color: #a78bfa;
+}
+.ev.assistant_delta {
+  border-left-color: #38bdf8;
+}
+.ev.assistant_delta .ev-kind {
+  color: #38bdf8;
+}
+.ev.assistant_delta pre::after,
+.ev.reasoning_delta pre::after {
+  content: "▍";
+  margin-left: 1px;
+  color: #38bdf8;
+  animation: stream-blink 1s steps(2, start) infinite;
+}
+@keyframes stream-blink {
+  to { visibility: hidden; }
+}
+
 .ev.tool_call .ev-kind {
   color: #38bdf8;
 }

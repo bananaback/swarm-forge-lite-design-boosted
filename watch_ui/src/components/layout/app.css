@@ -244,31 +244,6 @@
   color: var(--text, #ededf0);
   background: var(--surface-hover, #181a22);
 }
-.col-toggle {
-  position: absolute;
-  right: -9px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 18px;
-  height: 46px;
-  z-index: 30;
-  background: var(--surface, #121318);
-  color: var(--text-2, #a1a1aa);
-  border: 1px solid var(--border-hi, #2e313d);
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 14px;
-  line-height: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-}
-.col-toggle:hover {
-  color: var(--text, #ededf0);
-  border-color: var(--text-3, #6a6d78);
-  background: var(--surface-hover, #181a22);
-}
 
 /* ---------- Right pane (Stream | Files) ---------- */
 .right-pane {
@@ -356,9 +331,6 @@
 .right-resize:hover,
 .right-resize.dragging {
   background: rgba(96, 165, 250, 0.35);
-}
-.right-collapsed-hint {
-  display: none;
 }
 @media (max-width: 980px) {
   .right-resize {

@@ -105,9 +105,12 @@ def test_native_worker_selection_and_command_execution(tmp_path: Path, monkeypat
         import json, os, sys
         argv = sys.argv[1:]
         with open(os.environ["ARGV_LOG"], "w") as fh:
-            json.dump(argv, fh)
+            json.dump({"argv": argv, "stream": os.environ.get("DSH_RUNNER_STREAM_DELTAS")}, fh)
         prompt = sys.stdin.read()
         print(json.dumps({"type": "session", "sessionId": "ses-native"}), flush=True)
+        print(json.dumps({"type": "assistant_delta", "turn": 1, "step": 1, "text": "nat"}), flush=True)
+        print(json.dumps({"type": "assistant_delta", "turn": 1, "step": 1, "text": "ive"}), flush=True)
+        print(json.dumps({"type": "text", "turn": 1, "step": 1, "text": "native:" + prompt.strip()}), flush=True)
         print(json.dumps({"type": "final", "sessionId": "ses-native",
                           "reason": {"kind": "completed"}, "text": "native:" + prompt.strip()}), flush=True)
     """)
@@ -116,14 +119,21 @@ def test_native_worker_selection_and_command_execution(tmp_path: Path, monkeypat
     monkeypatch.setenv("SWARM_NATIVE_NODE", str(fake_node))
     monkeypatch.setenv("SWARM_NATIVE_CLI", str(fake_cli))
 
+    native_log = tmp_path / "native_events.jsonl"
     res = run_dsh_turn(
         cwd=tmp_path, prompt="hi", worker="bundle", board_home=board_home,
         session_id="ses-native", max_retries=0, turn_timeout_s=5.0,
+        log_path=native_log,
     )
     assert res["ok"] is True and res["backend"] == "native"
     assert res["telemetry"].get("backend") == "native"
     assert res["telemetry"]["finalText"] == "native:hi"
-    argv = json.loads(argv_log.read_text())
+    logged = [json.loads(line) for line in native_log.read_text().splitlines()]
+    assert [e["type"] for e in logged].count("assistant_delta") == 2
+    assert not any(str(e.get("type", "")).endswith("_delta") for e in res["telemetry"]["events"])
+    meta = json.loads(argv_log.read_text())
+    assert meta["stream"] == "1"
+    argv = meta["argv"]
     assert argv[0] == str(fake_cli)
     assert argv[1:] == [
         "--profile", "headless", "--json", "--session-id", "ses-native",

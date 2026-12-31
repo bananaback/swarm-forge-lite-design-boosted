@@ -294,6 +294,65 @@ function normalizeEvents(raw: unknown): WorkerEvent[] {
   return out;
 }
 
+const DELTA_TYPES = new Set(["assistant_delta", "reasoning_delta"]);
+const MAX_STREAM_TEXT = 200_000;
+
+/** Remove live delta drafts matching a turn/step (all when omitted). */
+function dropStreamDrafts(events: WorkerEvent[], turn?: number, step?: number): void {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (!ev || !DELTA_TYPES.has(String(ev.type || ""))) continue;
+    if (turn !== undefined && ev.turn !== turn) continue;
+    if (step !== undefined && ev.step !== step) continue;
+    events.splice(i, 1);
+  }
+}
+
+/**
+ * Append one event, coalescing live streaming chunks into one draft card per
+ * (type, turn, step). Committed thinking/text blocks supersede the draft so
+ * content is never duplicated and the event ring spends only one slot on it.
+ */
+function appendCoalesced(events: WorkerEvent[], event: WorkerEvent): void {
+  const type = String(event.type || "");
+  if (DELTA_TYPES.has(type)) {
+    let idx = -1;
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const prev = events[i];
+      if (prev && prev.type === type && prev.turn === event.turn && prev.step === event.step) {
+        idx = i;
+        break;
+      }
+    }
+    const prev = idx >= 0 ? events[idx] : undefined;
+    let text = (typeof prev?.text === "string" ? prev.text : "") + (typeof event.text === "string" ? event.text : "");
+    if (text.length > MAX_STREAM_TEXT) text = "…" + text.slice(-MAX_STREAM_TEXT);
+    const next: WorkerEvent = { ...event, text };
+    if (idx >= 0) events[idx] = next;
+    else events.push(next);
+    return;
+  }
+  if (type === "thinking" || type === "text" || type === "tool_call" || type === "tool_result") {
+    dropStreamDrafts(events, event.turn, event.step);
+    events.push(event);
+    return;
+  }
+  if (type === "status") {
+    if (event.phase === "turn_end") dropStreamDrafts(events);
+    else if (event.phase === "step_end") dropStreamDrafts(events, event.turn, event.step);
+    events.push(event);
+    return;
+  }
+  if (type === "final" || type === "error") dropStreamDrafts(events);
+  events.push(event);
+}
+
+function coalesceEvents(raw: readonly WorkerEvent[]): WorkerEvent[] {
+  const out: WorkerEvent[] = [];
+  for (const event of raw) appendCoalesced(out, event);
+  return out;
+}
+
 /**
  * Create an isolated watch store (tests / multiple boards).
  */
@@ -686,7 +745,8 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
     if (!worker) return;
     const all = normalizeEvents(payload.events);
     const existing = draft.workerDrafts.get(worker);
-    const capped = all.length > maxEvents ? all.slice(-maxEvents) : all.slice();
+    const merged = coalesceEvents(all);
+    const capped = merged.length > maxEvents ? merged.slice(-maxEvents) : merged;
     if (existing) {
       // worker_init is authoritative for the stream tail and total; an
       // identical reconnect is a no-op (no version bump, no flush).
@@ -733,7 +793,7 @@ export function createWatchStore(options: WatchStoreOptions = {}): WatchStore {
       draft.workerDrafts.set(worker, entry);
     }
     const working = ensureWritableEvents(entry);
-    for (const event of incoming) working.push(event);
+    for (const event of incoming) appendCoalesced(working, event);
     entry.events = working;
     entry.total += incoming.length;
     // Keep memory bounded even before the next flush trims to maxEvents.

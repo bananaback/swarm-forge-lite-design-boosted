@@ -122,10 +122,10 @@ export const RightPane = memo(function RightPane({
         className={`right-resize${dragging ? " dragging" : ""}`}
         role="separator"
         aria-orientation="vertical"
-        aria-label="Resize right pane"
+        aria-label="Resize"
         aria-valuenow={width}
         tabIndex={0}
-        title="Drag to resize right pane"
+        title="Resize pane"
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={finishDrag}
@@ -134,13 +134,13 @@ export const RightPane = memo(function RightPane({
         onKeyDown={onKeyDown}
       />
       <div className="right-head">
-        <div className="right-tabs" role="tablist" aria-label="Right pane tabs">
+        <div className="right-tabs" role="tablist" aria-label="Right tabs">
           <button
             type="button"
             role="tab"
             aria-selected={tab === "stream"}
             className={`right-tab${tab === "stream" ? " active" : ""}`}
-            title="Live worker stream"
+            title="Stream"
             onClick={() => onTabChange("stream")}
           >
             ⚡ Stream
@@ -150,13 +150,13 @@ export const RightPane = memo(function RightPane({
             role="tab"
             aria-selected={tab === "files"}
             className={`right-tab${tab === "files" ? " active" : ""}`}
-            title="Workspace files (read-only)"
+            title="Workspace files"
             onClick={() => onTabChange("files")}
           >
             📁 Files
           </button>
         </div>
-        <button className="right-icon-btn" type="button" title="Collapse right pane" onClick={onClose}>
+        <button className="right-icon-btn" type="button" title="Close pane" onClick={onClose}>
           ✕
         </button>
       </div>

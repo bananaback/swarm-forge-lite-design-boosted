@@ -8,7 +8,6 @@ export interface UsageLike {
   inputTokens?: number | null;
   cacheReadTokens?: number | null;
   cacheWriteTokens?: number | null;
-  [key: string]: unknown;
 }
 
 /** 24h HH:MM:SS in local time; "" for empty/invalid input. */

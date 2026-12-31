@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import type { OperatorInfo, TimerInfo, WorkerInfo } from "../../types";
-import { operatorNameAliases } from "../../lib/boardMarkdown";
+import { agentColor } from "../../lib/boardMarkdown";
+import { fmtCacheHit, fmtCountdown, fmtElapsed, fmtTtft } from "../../lib/format";
 import "./resources.css";
 import {
   selectOperator,
@@ -11,38 +12,6 @@ import {
   watchStore,
 } from "../../state/watchStore";
 import { useWatchStore } from "../../state/useStore";
-
-const AGENT_PALETTE = [
-  "#22d3ee",
-  "#fbbf24",
-  "#a78bfa",
-  "#fb923c",
-  "#60a5fa",
-  "#f472b6",
-  "#818cf8",
-  "#facc15",
-  "#c084fc",
-  "#f87171",
-];
-
-function agentColor(name: string | null | undefined, operator?: OperatorInfo | null): string {
-  if (!name) return "#a1a1aa";
-  if (
-    operator &&
-    operatorNameAliases(operator).some((alias) => alias.toLowerCase() === name.toLowerCase())
-  ) {
-    return operator.color || "#34d399";
-  }
-  if (name === "coordinator") return "#e4e4e7";
-  if (name === "sentinel") return "#f59e0b";
-  if (name === "system") return "#71717a";
-  let h = 2166136261;
-  for (let i = 0; i < name.length; i++) {
-    h ^= name.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return AGENT_PALETTE[(h >>> 0) % AGENT_PALETTE.length] ?? "#a1a1aa";
-}
 
 function stateDotColor(state: string): string {
   switch (state) {
@@ -57,35 +26,6 @@ function stateDotColor(state: string): string {
     default:
       return "#52525b";
   }
-}
-
-function fmtElapsed(iso: string | null | undefined, now: number): string {
-  if (!iso) return "";
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return "";
-  const sec = Math.max(0, Math.floor((now - t) / 1000));
-  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
-}
-
-function fmtCountdown(iso: string | null | undefined, now: number): string {
-  if (!iso) return "timer";
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return "timer";
-  const sec = Math.max(0, Math.ceil((t - now) / 1000));
-  return sec < 60 ? `in ${sec}s` : `in ${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
-}
-
-function fmtTtft(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined) return "";
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
-}
-
-function fmtCacheHit(usage: WorkerInfo["usage"]): string {
-  if (!usage) return "";
-  const input = usage.inputTokens || 0;
-  const read = usage.cacheReadTokens || 0;
-  const denom = input + read;
-  return denom > 0 ? `${Math.round((read / denom) * 100)}%` : "";
 }
 
 function useNow(intervalMs: number | null): number {
@@ -126,21 +66,21 @@ const WorkerCard = memo(function WorkerCard({
     metrics.push({
       key: "tok",
       text: `${w.tokPerSec} t/s`,
-      title: "DSH session-stats decode throughput: decodeTokens / decodeMs",
+      title: "decode tok/s (excl. TTFT; incl. reasoning)",
     });
   }
   if (isWorking && w.ttftMs !== null && w.ttftMs !== undefined) {
     metrics.push({
       key: "ttft",
       text: `TTFT ${fmtTtft(w.ttftMs)}`,
-      title: "DSH session-stats TTFT: step start to first token delta chunk",
+      title: "step start → first token",
     });
   }
   if (hit) {
     metrics.push({
       key: "cache",
       text: `${hit} hit`,
-      title: "cacheReadTokens / (inputTokens + cacheReadTokens)",
+      title: "cacheRead/(input+cacheRead)",
     });
   }
   metrics.push({
@@ -181,7 +121,7 @@ const WorkerCard = memo(function WorkerCard({
       {wbTag ? <div className="wb-pill mono">{wbTag}</div> : null}
       <div className="worker-model mono">{w.model}</div>
       {standbyNote ? (
-        <div className="standby-note" title="Out-of-band standby status (not posted to the board; wakes nobody)">
+        <div className="standby-note" title="standby (not posted; wakes nobody)">
           💤 standby: {standbyNote}
         </div>
       ) : null}
@@ -261,7 +201,7 @@ export function WorkersPane({
             <button
               type="button"
               className="link-btn"
-              title="Show or hide killed workers"
+              title="Killed"
               onClick={toggleKilled}
             >
               {showKilled ? "Hide killed" : `Killed (${killed.length})`}

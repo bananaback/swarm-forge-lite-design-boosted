@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { OperatorInfo, WorkerEvent, WorkerInfo } from "../../types";
-import { operatorNameAliases } from "../../lib/boardMarkdown";
+import { agentColor } from "../../lib/boardMarkdown";
+import { fmtCacheHit, fmtElapsed, fmtTok, fmtTtft } from "../../lib/format";
 import {
   selectOperator,
   selectSelectedWorker,
@@ -25,72 +26,17 @@ const eventIds = new WeakMap<WorkerEvent, number>();
 let nextEventId = 1;
 
 function stableEventKey(worker: string, event: WorkerEvent): string {
+  // Live streaming drafts replace their object on each delta; keep one stable
+  // key so React updates the text in place instead of remounting the card.
+  if (event.type === "assistant_delta" || event.type === "reasoning_delta") {
+    return `${worker}:stream:${event.type}:${event.turn ?? ""}:${event.step ?? ""}`;
+  }
   let id = eventIds.get(event);
   if (id === undefined) {
     id = nextEventId++;
     eventIds.set(event, id);
   }
   return `${worker}:${event.ts ?? ""}:${event.turn ?? ""}:${event.step ?? ""}:${event.type ?? ""}:${id}`;
-}
-
-const AGENT_PALETTE = [
-  "#22d3ee",
-  "#fbbf24",
-  "#a78bfa",
-  "#fb923c",
-  "#60a5fa",
-  "#f472b6",
-  "#818cf8",
-  "#facc15",
-  "#c084fc",
-  "#f87171",
-];
-
-function agentColor(name: string | null | undefined, operator?: OperatorInfo | null): string {
-  if (!name) return "#a1a1aa";
-  if (
-    operator &&
-    operatorNameAliases(operator).some((alias) => alias.toLowerCase() === name.toLowerCase())
-  ) {
-    return operator.color || "#34d399";
-  }
-  if (name === "coordinator") return "#e4e4e7";
-  if (name === "sentinel") return "#f59e0b";
-  if (name === "system") return "#71717a";
-  let h = 2166136261;
-  for (let i = 0; i < name.length; i++) {
-    h ^= name.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return AGENT_PALETTE[(h >>> 0) % AGENT_PALETTE.length] ?? "#a1a1aa";
-}
-
-function fmtElapsed(iso: string | null | undefined, now: number): string {
-  if (!iso) return "";
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return "";
-  const sec = Math.max(0, Math.floor((now - t) / 1000));
-  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
-}
-
-function fmtTtft(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined) return "";
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
-}
-
-function fmtTok(n: number | null | undefined): string {
-  if (!n) return "0";
-  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return String(n);
-}
-
-function fmtCacheHit(usage: WorkerInfo["usage"]): string {
-  if (!usage) return "";
-  const input = usage.inputTokens || 0;
-  const read = usage.cacheReadTokens || 0;
-  const denom = input + read;
-  return denom > 0 ? `${Math.round((read / denom) * 100)}%` : "";
 }
 
 function useNow(intervalMs: number | null): number {
@@ -249,14 +195,14 @@ export const StreamPanel = memo(function StreamPanel({
       metrics.push({
         key: "tok",
         text: `${worker.tokPerSec} tok/s`,
-        title: "DSH session-stats decode throughput: decodeTokens / decodeMs",
+        title: "decode tok/s (excl. TTFT; incl. reasoning)",
       });
     }
     if (isWorking && worker.ttftMs !== null && worker.ttftMs !== undefined) {
       metrics.push({
         key: "ttft",
         text: `TTFT ${fmtTtft(worker.ttftMs)}`,
-        title: "DSH session-stats TTFT: step start to first token delta chunk",
+        title: "step start → first token",
       });
     }
     const hit = fmtCacheHit(worker.usage);
@@ -264,7 +210,7 @@ export const StreamPanel = memo(function StreamPanel({
       metrics.push({
         key: "cache",
         text: `${hit} cache`,
-        title: "cacheReadTokens / (inputTokens + cacheReadTokens)",
+        title: "cacheRead/(input+cacheRead)",
       });
     }
     if (worker.usage && worker.usage.totalTokens) {
@@ -291,7 +237,7 @@ export const StreamPanel = memo(function StreamPanel({
           {workerOptions.length > 0 && onSelectWorker ? (
             <select
               className="stream-worker-select"
-              aria-label="Select worker to stream"
+              aria-label="Worker"
               value={effectiveSelected ?? ""}
               onChange={(e) => {
                 const value = e.target.value;
@@ -321,7 +267,7 @@ export const StreamPanel = memo(function StreamPanel({
       <div className="stream-scroll" ref={scrollRef} onScroll={onScroll}>
         <div className="stream-list">
           {!effectiveSelected ? (
-            <div className="empty">Select a worker to stream live blocks.</div>
+            <div className="empty">Select a worker to stream.</div>
           ) : visible.length === 0 ? (
             <div className="empty">No events yet for {effectiveSelected}.</div>
           ) : (
@@ -339,7 +285,7 @@ export const StreamPanel = memo(function StreamPanel({
         type="button"
         className={`jump-btn${autoScroll ? "" : " show"}`}
         onClick={jumpToLatest}
-        title="Scroll to latest event"
+        title="Latest"
       >
         ↓ Latest
       </button>

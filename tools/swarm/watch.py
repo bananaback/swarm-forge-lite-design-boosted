@@ -1845,8 +1845,9 @@ def create_watch_server(
                     return
 
             last_ping = time.monotonic()
+            poll_s = 0.12 if events_only else 0.25
             while True:
-                time.sleep(0.25)
+                time.sleep(poll_s)
                 if self._sse_client_gone():
                     return
                 # Check swarm JSON updates (skipped for events_only worker streams)

@@ -325,6 +325,10 @@ def apply_json_event(
                 if event.get("reason", {}).get("error") is not None:
                     record["error"] = event["reason"].get("error")
                 telemetry["error"] = err
+    elif ev_type in {"assistant_delta", "reasoning_delta"}:
+        # Live-streaming chunks are logged to the worker JSONL for the UI, but
+        # are not part of dsh telemetry/outcome accounting (bounded log only).
+        return
     elif ev_type == "error":
         msg = event.get("message")
         if msg is None:
@@ -1104,6 +1108,8 @@ def run_dsh_turn(
                         }
                 try:
                     proc_env = os.environ.copy()
+                    if selected_backend == "native":
+                        proc_env.setdefault("DSH_RUNNER_STREAM_DELTAS", "1")
                     if isinstance(extra_env, dict):
                         for k, v in extra_env.items():
                             if v is not None:

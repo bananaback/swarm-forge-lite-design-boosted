@@ -40,6 +40,10 @@ function eventKind(event: WorkerEvent): string {
   switch (type) {
     case "thinking":
       return "thinking";
+    case "reasoning_delta":
+      return "thinking · live";
+    case "assistant_delta":
+      return "streaming";
     case "tool_call":
       return `tool → ${event.tool || ""}`;
     case "tool_result":
