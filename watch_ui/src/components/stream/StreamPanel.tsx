@@ -147,8 +147,6 @@ export const StreamPanel = memo(function StreamPanel({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const paneRef = useRef<HTMLDivElement | null>(null);
-  const fxRef = useRef<{ pulse(): void; destroy(): void } | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const autoScrollRef = useRef(autoScroll);
   autoScrollRef.current = autoScroll;
@@ -167,33 +165,6 @@ export const StreamPanel = memo(function StreamPanel({
     // even when the underlying events array reference is stable.
     [events, streamVersion, streamTotal, events.length],
   );
-  const activeStreaming = useMemo(
-    () => visible.some((e) => e.type === "assistant_delta" || e.type === "reasoning_delta"),
-    [visible],
-  );
-
-  useEffect(() => {
-    if (!activeStreaming || !paneRef.current) return;
-    let alive = true;
-    const pane = paneRef.current;
-    import("./streamFx")
-      .then((m) => {
-        if (!alive) return;
-        const fx = m.attachStreamFx(pane);
-        fxRef.current = fx;
-        fx.pulse();
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-      fxRef.current?.destroy();
-      fxRef.current = null;
-    };
-  }, [activeStreaming]);
-
-  useEffect(() => {
-    if (activeStreaming) fxRef.current?.pulse();
-  }, [streamVersion, activeStreaming]);
 
   // A worker change starts at the latest event, matching the legacy UI.
   useEffect(() => {
@@ -274,7 +245,7 @@ export const StreamPanel = memo(function StreamPanel({
   }, [workers, effectiveSelected]);
 
   return (
-    <div className="stream-pane" ref={paneRef}>
+    <div className="stream-pane">
       <div className="stream-head">
         <div className="stream-title-row">
           <div className="stream-title" style={{ color: effectiveSelected ? color : undefined }}>
